@@ -328,14 +328,28 @@ export function createApp({ dbFile, licensePath, tls, complianceIssuance = null,
     const setting=getSetting(db,params.g);
     return params.g==='compliance'?{mode:setting.mode}:setting;
   });
-  route('PUT', '/api/settings/:g', ({ params, body }) => {
+  route('PUT', '/api/settings/:g', async ({ params, body }) => {
     need(DEFAULTS[params.g], 'مجموعة غير معروفة');
     if (params.g === 'invoice' && String(body.logo || '').length > 600000) throw new HttpError(400, 'الشعار كبير جدًا (الحد 400 كيلوبايت تقريبًا)');
     if (params.g === 'invoice' && body.logo && !/^data:image\/(png|jpeg|svg\+xml|webp);base64,/.test(body.logo)) throw new HttpError(400, 'صيغة الشعار غير مدعومة');
     if (params.g === 'company' && body.vat_number && !/^3\d{13}3$/.test(body.vat_number)) throw new HttpError(400, 'الرقم الضريبي يجب أن يكون 15 رقمًا يبدأ وينتهي بـ 3');
     if(params.g==='compliance'&&['certificate_pem','private_key_pem'].some(k=>Object.hasOwn(body,k)))throw new HttpError(400,'تدار الشهادة والمفتاح عبر مسار التهيئة المخصص فقط');
     if(params.g==='compliance'&&legacyComplianceCredentialsExist())throw new HttpError(409,'انقل بيانات الاعتماد القديمة إلى مخزن DPAPI قبل تعديل إعدادات الامتثال');
-    if(params.g==='compliance'&&body.mode!=='development')throw new HttpError(409,'لا يمكن تفعيل المحاكاة أو الإنتاج قبل اكتمال تهيئة الجهاز والتوقيع واختبارات SDK');
+    if(params.g==='compliance'){
+      const current=getSetting(db,'compliance').mode;
+      if(!['development','simulation','production'].includes(body.mode))throw new HttpError(400,'بيئة الإصدار غير صالحة');
+      if(body.mode!==current){
+        if(current!=='development')throw new HttpError(409,'لا يمكن تبديل بيئة إصدار مفعلة');
+        if(db.prepare("SELECT 1 FROM invoices WHERE status='issued' OR number IS NOT NULL AND number<>'' LIMIT 1").get())throw new HttpError(409,'يلزم قاعدة إصدار مستقلة خالية من المستندات المحجوزة أو الصادرة لتفعيل البيئة');
+        const profile=issuerProfile();
+        const stored=await complianceSecretStore?.load();
+        const credential=stored?.production_credential;
+        const checks=JSON.parse(complianceValue('onboarding_checks')||'{}');
+        if(!profile?.company_vat_matches||stored?.issuer_id!==profile.local_id||credential?.environment!==body.mode||!credential?.binarySecurityToken||!credential?.secret||!['388:01','381:01','383:01','388:02','381:02','383:02'].every(k=>checks[k]?.passed&&checks[k]?.requestID===stored.compliance_credential?.requestID))throw new HttpError(409,'أكمل تسجيل الوحدة وفحوصات الامتثال وشهادة التشغيل المطابقة');
+        const cert=await storedCredentialState(profile.local_id);
+        if(!cert.issuer_matches||!cert.has_certificate||!cert.has_private_key||!(Date.parse(cert.certificate_expires_at)>Date.now())||!process.env.ZATCA_SDK_COMMAND_CONFIG)throw new HttpError(409,'الشهادة أو المفتاح أو إعداد SDK غير جاهز');
+      }
+    }
     if (params.g === 'company') {
       const old=getSetting(db,'company');if(Object.hasOwn(body,'vat_number')&&old.vat_number!==body.vat_number&&db.prepare("SELECT 1 FROM invoices WHERE status='issued' LIMIT 1").get())throw new HttpError(409,'لا يمكن تغيير هوية المنشأة الضريبية بعد إصدار المستندات');
       setSetting(db, 'company', { ...getSetting(db,'company'), ...validateCompany(body) });
@@ -348,7 +362,7 @@ export function createApp({ dbFile, licensePath, tls, complianceIssuance = null,
     } else if (params.g === 'pos_scale') {
       setSetting(db, params.g, validateScaleSettings({...getSetting(db,params.g),...body}));
     } else if(params.g==='compliance') {
-      setSetting(db,params.g,{...getSetting(db,params.g),...body});
+      setSetting(db,params.g,{mode:body.mode});
     } else setSetting(db, params.g, body);
     const setting=getSetting(db,params.g);
     return params.g==='compliance'?{mode:setting.mode}:setting;
