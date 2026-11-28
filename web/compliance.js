@@ -29,7 +29,7 @@ export async function renderCompliance({api,shell,esc}){
   const acceptanceRows=acceptance.items.map((item,index)=>'<tr><td>'+(index+1)+'</td><td>'+esc(item.label)+'</td><td>'+esc(item.scope)+'</td><td><span class="status draft">قيد التنفيذ</span></td><td>لا يوجد دليل مسجل</td></tr>').join('');
   const csidCard=(csid,type)=>{const c=csid[type];if(!c)return'<p class="hint">'+csidTypeLabels[type]+' غير مطلوب بعد.</p>';return'<dl class="compliance-facts"><div><dt>CSID</dt><dd dir="ltr">'+esc(c.csid)+'</dd></div><div><dt>الحالة</dt><dd><span class="status '+(c.status==='active'?'issued':'draft')+'">'+esc(csidStatusLabels[c.status]||c.status)+'</span></dd></div><div><dt>تاريخ الطلب</dt><dd>'+esc(dateLabel(c.requested_at))+'</dd></div><div><dt>تاريخ الانتهاء</dt><dd>'+esc(dateLabel(c.expires_at))+'</dd></div>'+(c.compliance_csid?'<div><dt>CSID الامتثال المرجعي</dt><dd dir="ltr">'+esc(c.compliance_csid)+'</dd></div>':'')+'</dl>';};
   shell(`<header class="page-heading compliance-heading"><div><span class="eyebrow">مركز قيادة الربط</span><h1>الفوترة والهيئة</h1><p>حالة مستقلة لوحدة الإصدار والاعتماد التنظيمي؛ لا تؤثر على حالة القيود المحاسبية.</p></div><span class="status draft">بيئة ${esc(state.mode)}</span></header>
-  <section class="compliance-alert" role="status"><strong>الإنتاج غير مفعّل</strong><span>الاختبارات السابقة لا تغلق قائمة القبول الجديدة. لا توجد شهادة تشغيل أو اعتماد رسمي موثق.</span></section>
+  <section class="compliance-alert" role="status"><strong>${state.restart_required?'يلزم إعادة تشغيل التطبيق':state.mode==='development'?'الإصدار الرسمي غير مفعّل':'بيئة الإصدار: '+esc(state.mode)}</strong><span>${csid.production?'تم تسجيل شهادة تشغيل؛ لا يثبت ذلك نجاح إصدار فاتورة رسمية.':'لم تستلم شهادة التشغيل بعد.'}</span></section>
   <section class="grid compliance-metrics" aria-label="ملخص حالات الامتثال">
     ${metric('الفواتير المعتمدة',Number(state.counts.cleared)+Number(state.counts.reported),'تخليص وإبلاغ مقبولان')}
     ${metric('الفواتير المعلقة',state.counts.pending,'جاهزة أو قيد الإرسال أو إعادة المحاولة')}
@@ -37,7 +37,7 @@ export async function renderCompliance({api,shell,esc}){
     ${metric('اختبارات القبول',acceptance.passed+' / '+acceptance.total,'لم تسجل أدلة جديدة بعد')}
   </section>
   <section class="grid compliance-two">
-    <article class="card"><div class="section-heading"><h3>بيانات المنشأة ووحدة الإصدار</h3><span class="status draft">${issuer?'ملف محلي غير مسجل لدى الهيئة':'هوية الوحدة غير مهيأة'}</span></div>
+    <article class="card"><div class="section-heading"><h3>بيانات المنشأة ووحدة الإصدار</h3><span class="status draft">${issuer?(state.issuer_configured?'وحدة مسجلة وشهادة محفوظة':'ملف وحدة محلي'):'هوية الوحدة غير مهيأة'}</span></div>
      <dl class="compliance-facts"><div><dt>المنشأة</dt><dd>${esc(state.company.name_ar||'غير مكتمل')}</dd></div><div><dt>الرقم الضريبي</dt><dd dir="ltr">${esc(state.company.vat_number||'غير مكتمل')}</dd></div>${issuer?'<div><dt>معرّف الملف المحلي (ليس EGS رسميًا)</dt><dd dir="ltr">'+esc(issuer.local_id)+'</dd></div><div><dt>نطاق الخادم</dt><dd>'+esc(issuerScopeLabels[issuer.scope]||'غير معروف')+'</dd></div><div><dt>ربط الرقم الضريبي</dt><dd>'+(issuer.company_vat_matches?'مطابق':'غير مطابق؛ أوقف التهيئة وراجع بيانات المنشأة')+'</dd></div>':'<div><dt>هوية EGS الرسمية</dt><dd>غير مسجلة</dd></div>'}</dl>
      <p class="hint">هذا سجل محلي مرتبط بوحدة الإصدار على هذا الخادم فقط؛ المعرّف المحلي ليس الرقم التسلسلي الرسمي ولا يُستخدم في CSR. الفرع المستقل يحتاج تثبيتًا ومخزن مفاتيح منفصلين.</p>
      ${state.seller_errors.length?'<ul class="compliance-errors">'+state.seller_errors.map(error=>'<li>'+esc(error)+'</li>').join('')+'</ul>':'<p class="compliance-ok">اجتازت بيانات المنشأة فحوص الحقول المحلية فقط.</p>'}
@@ -63,7 +63,7 @@ export async function renderCompliance({api,shell,esc}){
      </div>
      <p id="compliance-csr-result" role="status"></p>
      ${state.csr_generated?'<div class="compliance-csr-display"><h4>CSR مولد</h4><pre class="csr-pem" dir="ltr">'+esc(state.csr_pem)+'</pre><button type="button" id="compliance-download-csr">تنزيل CSR</button></div>':''}
-     <p class="hint">لن تظهر مفاتيح خاصة أو رموز مصادقة هنا. توليد CSR وتهيئة CSID والتجديد والإلغاء غير متاحة حتى اعتماد تدفق التهيئة الرسمي.</p>
+     <p class="hint">لن تظهر مفاتيح خاصة أو رموز مصادقة هنا. التجديد والإلغاء لم يكتمل تنفيذهما.</p>
     <div class="compliance-alert"><strong>حماية المفتاح والاستعادة</strong><span>يحمي DPAPI المفتاح ضمن حساب Windows الحالي. النسخ العادية تشمل قاعدة البيانات فقط؛ استعادة المفتاح تتطلب نسخة Windows محمية لحساب DPAPI على المضيف والحساب نفسيهما. عند فقدهما، يلزم إعادة تهيئة الوحدة بمفتاح جديد.</span></div>
     </article>
   </section>
@@ -84,8 +84,10 @@ export async function renderCompliance({api,shell,esc}){
      <div class="compliance-actions">
        <label for="compliance-otp">رمز الربط OTP من منصة فاتورة</label><input id="compliance-otp" type="password" inputmode="numeric" autocomplete="off" maxlength="6" pattern="[0-9]{6}" /><button type="button" class="p" id="compliance-request-csid-compliance" ${state.csr_generated && !csid.compliance && issuer && issuer.registration_status==='not_registered'?'':'disabled'} title="طلب CSID الامتثال">طلب CSID الامتثال</button>
        <button type="button" class="p" id="compliance-request-csid-production" ${csid.compliance && csid.compliance.status==='active' && !csid.production && ['388:01','381:01','383:01','388:02','381:02','383:02'].every(k=>csid.checks?.[k]?.passed)?'':'disabled'} title="طلب شهادة التشغيل للبيئة المختارة">طلب CSID الإنتاج</button>
-       <button type="button" class="p" id="compliance-renew-csid" ${csid.certificate_configured && csid.compliance?'':'disabled'} title="طلب تجديد الشهادة (محاكاة)">طلب تجديد</button>
+       <button type="button" class="p" id="compliance-renew-csid" disabled title="التجديد غير متاح بعد">طلب تجديد</button>
      </div>
+     <button type="button" id="activate-issuance" ${!csid.production||state.mode!=='development'?'disabled':''}>تفعيل بيئة الإصدار المسجلة</button>
+     <p id="activate-issuance-result" role="status"></p>
      <h4>فحوصات مستندات الامتثال</h4>
      <div class="table-scroll"><table><thead><tr><th>المستند</th><th>النتيجة</th></tr></thead><tbody>
      ${[['388:01','فاتورة قياسية'],['381:01','إشعار دائن قياسي'],['383:01','إشعار مدين قياسي'],['388:02','فاتورة مبسطة'],['381:02','إشعار دائن مبسط'],['383:02','إشعار مدين مبسط']].map(([k,label])=>'<tr><td>'+esc(label)+'</td><td>'+ (csid.checks?.[k]?.passed?'مقبول':esc(csid.checks?.[k]?.status||'لم يفحص'))+'</td></tr>').join('')}
@@ -195,6 +197,17 @@ document.querySelector('#verify-audit').onclick=async()=>{
 catch(error){result.textContent=error.message;}finally{if(button.isConnected)button.disabled=false;}
   };
 
+  const activateIssuance=document.querySelector('#activate-issuance');
+  if(activateIssuance)activateIssuance.onclick=async()=>{
+    const result=document.querySelector('#activate-issuance-result');
+    if(!confirm('تفعيل بيئة الإصدار المسجلة يتطلب قاعدة إصدار مستقلة وإعادة تشغيل التطبيق. متابعة؟'))return;
+    activateIssuance.disabled=true;
+    try{
+      const outcome=await api('settings/compliance',{method:'PUT',body:{mode:csid.environment}});
+      await renderCompliance({api,shell,esc});
+      document.querySelector('#activate-issuance-result').textContent=outcome.restart_required?'تم حفظ البيئة. أغلق التطبيق وافتحه مجدداً.':'تم حفظ بيئة الإصدار';
+    }catch(error){result.textContent=error.message;activateIssuance.disabled=false;}
+  };
   const saveEnvironment=document.querySelector('#onboarding-environment-save');
   if(saveEnvironment)saveEnvironment.onclick=async()=>{
     const result=document.querySelector('#onboarding-environment-result');
