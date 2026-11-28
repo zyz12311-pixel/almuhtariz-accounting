@@ -84,7 +84,7 @@ function insertInvoice(db, o) {
   const kind=o.invoice_kind||(party&&(party.vat_number||party.entity_type==='business')?'standard':'simplified');
   if(!['standard','simplified'].includes(kind))throw Error('نوع الفاتورة غير صالح');
   const documentCode = o.document_code || (kind === 'simplified' ? '389' : o.type);
-  db.prepare('UPDATE invoices SET invoice_kind=?,document_code=?,supply_date=?,environment=? WHERE id=?').run(kind,documentCode,o.supply_date||null,'development',id);
+  db.prepare('UPDATE invoices SET invoice_kind=?,document_code=?,supply_date=?,environment=? WHERE id=?').run(kind,documentCode,o.supply_date||null,getSetting(db,'compliance').mode,id);
   const st=db.prepare('INSERT INTO invoice_lines(invoice_id,line_no,description,qty,unit_price,vat_rate,net,vat,total,tax_category,exemption_code,exemption_reason,unit_code,item_id,stock_qty_micro,unit_factor_micro,unit_name,warehouse_id,list_price,discount_rate,tracking_json) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)');
   for(const l of o.lines)st.run(id,l.line_no,l.description,l.qty,l.unit_price,l.vat_rate,l.net,l.vat,l.total,l.tax_category,l.exemption_code,l.exemption_reason,l.unit_code,l.item_id||null,l.stock_qty_micro||0,l.unit_factor_micro||1000000,l.unit_name||'',l.warehouse_id||null,l.list_price??l.unit_price,l.discount_rate||0,JSON.stringify(l.tracking||[]));
   for(const g of taxes)db.prepare('INSERT INTO invoice_tax_totals VALUES(?,?,?,?,?,?,?)').run(id,g.tax_category,g.vat_rate,g.exemption_code,g.exemption_reason,g.taxable,g.vat);
@@ -98,7 +98,7 @@ function issueInvoiceAtomic(db, id) {
   if (inv.number || db.prepare('SELECT 1 FROM regulatory_queue WHERE invoice_id=?').get(id)) throw new Error('الفاتورة محجوزة لمسار الامتثال؛ أكمل المسار نفسه');
   if(db.prepare("SELECT 1 FROM invoices i JOIN regulatory_queue q ON q.invoice_id=i.id WHERE i.branch_id=? AND i.status='draft' LIMIT 1").get(inv.branch_id))throw new Error('يوجد إصدار امتثال غير مكتمل في هذا الفرع');
   const co = getSetting(db, 'company');
-  if(getSetting(db,'compliance').mode!=='development')throw Error('الإنتاج والمحاكاة مقفلان حتى تكتمل شهادة الجهاز والتوقيع والتحقق الرسمي');
+  if(getSetting(db,'compliance').mode!=='development')throw Error('يلزم استخدام محرك الإصدار التنظيمي؛ تحقق من تهيئة شهادة التشغيل وأعد تشغيل التطبيق');
   if (!co.name_ar || !/^3\d{13}3$/.test(co.vat_number)) throw new Error('أكمل بيانات الشركة والرقم الضريبي (15 رقمًا يبدأ وينتهي بـ 3) قبل إصدار الفواتير');
   const pos = db.prepare('SELECT * FROM pos_points WHERE id=? AND active=1').get(inv.pos_id);
   if (!pos) throw new Error('نقطة البيع موقوفة؛ اختر نقطة مفعّلة');
@@ -364,7 +364,7 @@ export function finalizeComplianceIssue(db,id,{documentKind,content,qr=null}={})
   if(stockCost.cost>0)entryLines.push(side('5101',stockCost.cost,!cn),side('1401',stockCost.cost,cn));
   db.prepare("UPDATE invoices SET status='issued',qr=? WHERE id=?").run(queue.operation==='reporting'?qr:null,id);
   postEntry(db,{date:inv.issue_date,description:`${cn?'إشعار دائن':'فاتورة'} ${inv.number}`,source_type:'invoice',source_id:id,branch_id:inv.branch_id,lines:entryLines});
-  appendAudit(db,{actor:inv.created_by,event:'invoice.issued.development',entity_type:'invoice',entity_id:id,details:{uuid:inv.uuid,number:inv.number,document_code:inv.document_code,invoice_kind:inv.invoice_kind,hash:inv.hash,delivery:queue.operation==='reporting'?'signed_pending_reporting':'cleared',validation:'official'}});
+  appendAudit(db,{actor:inv.created_by,event:'invoice.issued.'+inv.environment,entity_type:'invoice',entity_id:id,details:{uuid:inv.uuid,number:inv.number,document_code:inv.document_code,invoice_kind:inv.invoice_kind,hash:inv.hash,delivery:queue.operation==='reporting'?'signed_pending_reporting':'cleared',validation:'official'}});
   const installation=db.prepare('SELECT id FROM installation LIMIT 1').get().id,payload=getInvoice(db,id);
   db.prepare('INSERT INTO sync_outbox(event_id,installation_id,aggregate_uuid,event_type,payload,created_at) VALUES(?,?,?,?,?,?)')
     .run(crypto.randomUUID(),installation,inv.uuid,'invoice.issued',JSON.stringify({version:1,installation_id:installation,invoice:payload}),new Date().toISOString());
