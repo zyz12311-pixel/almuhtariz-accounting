@@ -834,24 +834,7 @@ route('POST','/api/compliance/certificate/migrate',async()=>{
     });
   },{owner:true,external:true});
 
-  route('POST','/api/compliance/csid/renew',async({body,user})=>{
-    if(user.role!=='owner')throw new HttpError(403,'تجديد الشهادة للمالك فقط');
-    const profile=issuerProfile();
-    if(!profile)throw new HttpError(409,'أنشئ ملف وحدة الإصدار المحلي أولاً');
-    const certStatus = await storedCredentialState(profile.local_id);
-    if(!certStatus.has_certificate)throw new HttpError(409,'لا توجد شهادة للتجديد');
-
-    // محاكاة تجديد الشهادة - في الواقع يتم إنشاء CSR جديد وإرسال للهيئة
-    const renewalData = {
-      previous_csid: profile.official_identifier,
-      requested_at: new Date().toISOString(),
-      status: 'pending_csr',
-      message: 'تم طلب التجديد؛ يجب إنشاء CSR جديد وتقديمه للهيئة',
-    };
-    db.prepare("INSERT INTO compliance_state(key,value) VALUES('csid_renewal',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value").run(JSON.stringify(renewalData));
-    appendAudit(db,{actor:user.id,event:'compliance.csid_renewal_requested',entity_type:'csid',entity_id:profile.local_id,details:{previous_csid:profile.official_identifier}});
-    return { ok: true, renewal: renewalData };
-  },{owner:true,external:true});
+  route('POST','/api/compliance/csid/renew',()=>{throw new HttpError(501,'مسار التجديد الرسمي غير متاح بعد؛ لم يرسل طلب تجديد');},{owner:true});
 
   route('POST','/api/compliance/csr/generate',async({body,user})=>{
     if(user.role!=='owner')throw new HttpError(403,'إدارة CSR للمالك فقط');
