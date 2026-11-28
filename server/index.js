@@ -733,21 +733,7 @@ route('POST','/api/compliance/certificate/migrate',async()=>{
     if(!certStatus.has_certificate)throw new HttpError(409,'يجب تثبيت الشهادة أولاً قبل طلب CSID');
     if(!certStatus.issuer_matches)throw new HttpError(409,'الشهادة لا تطابق مفتاح الوحدة');
 
-    // محاكاة الحصول على CSID الامتثال من الهيئة
-    const csidData = {
-      csid: `COMPLIANCE-${profile.local_id.slice(0,8).toUpperCase()}-${Date.now().toString(36).toUpperCase()}`,
-      type: 'compliance',
-      requested_at: new Date().toISOString(),
-      expires_at: new Date(Date.now() + 365*24*60*60*1000).toISOString(), // سنة واحدة
-      status: 'active',
-      source: 'simulation',
-    };
-    db.prepare("INSERT INTO compliance_state(key,value) VALUES('csid_compliance',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value").run(JSON.stringify(csidData));
-    // تحديث حالة التسجيل
-    const updatedProfile = {...profile, registration_status: 'registered', official_identifier: csidData.csid, updated_at: new Date().toISOString()};
-    db.prepare("INSERT INTO compliance_state(key,value) VALUES('issuer_profile',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value").run(JSON.stringify(updatedProfile));
-    appendAudit(db,{actor:user.id,event:'compliance.csid_compliance_obtained',entity_type:'csid',entity_id:profile.local_id,details:{csid:csidData.csid,type:'compliance'}});
-    return { ok: true, csid: csidData };
+    throw new HttpError(503,'طلب الشهادة الحقيقي غير مهيأ بعد؛ لا يمكن إنشاء شهادة محلية بديلة عن شهادة الهيئة');
   },{owner:true,external:true});
 
   route('POST','/api/compliance/csid/production',async({body,user})=>{
@@ -758,21 +744,7 @@ route('POST','/api/compliance/certificate/migrate',async()=>{
     const complianceCsid = db.prepare("SELECT value FROM compliance_state WHERE key='csid_compliance'").get()?.value;
     if(!complianceCsid)throw new HttpError(409,'CSID الامتثال غير موجود');
 
-    // محاكاة الحصول على CSID الإنتاج من الهيئة
-    const csidData = {
-      csid: `PRODUCTION-${profile.local_id.slice(0,8).toUpperCase()}-${Date.now().toString(36).toUpperCase()}`,
-      type: 'production',
-      requested_at: new Date().toISOString(),
-      expires_at: new Date(Date.now() + 365*24*60*60*1000).toISOString(), // سنة واحدة
-      status: 'active',
-      source: 'simulation',
-      compliance_csid: JSON.parse(complianceCsid).csid,
-    };
-    db.prepare("INSERT INTO compliance_state(key,value) VALUES('csid_production',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value").run(JSON.stringify(csidData));
-    const updatedProfile = {...profile, official_identifier: csidData.csid, updated_at: new Date().toISOString()};
-    db.prepare("INSERT INTO compliance_state(key,value) VALUES('issuer_profile',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value").run(JSON.stringify(updatedProfile));
-    appendAudit(db,{actor:user.id,event:'compliance.csid_production_obtained',entity_type:'csid',entity_id:profile.local_id,details:{csid:csidData.csid,type:'production'}});
-    return { ok: true, csid: csidData };
+    throw new HttpError(503,'طلب الشهادة الحقيقي غير مهيأ بعد؛ لا يمكن إنشاء شهادة محلية بديلة عن شهادة الهيئة');
   },{owner:true,external:true});
 
   route('POST','/api/compliance/csid/renew',async({body,user})=>{

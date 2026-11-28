@@ -180,7 +180,8 @@ export function prepareComplianceIssue(db,id) { return tx(db,()=>{
     return {id:Number(id),operation:existing.operation,state:existing.state,invoice:inv,company:JSON.parse(snapshot.company),buyer:JSON.parse(snapshot.party),xml:candidate.content,hash:inv.hash,uuid:inv.uuid,number:inv.number};
   }
   if(inv.number||inv.icv||inv.hash)throw Error('بيانات تسلسل الفاتورة محجوزة دون سجل امتثال');
-  if(getSetting(db,'compliance').mode!=='development')throw Error('الإنتاج والمحاكاة مقفلان حتى تكتمل التهيئة والتحققات');
+  const issuanceEnvironment=getSetting(db,'compliance').mode;
+  if(!['development','simulation','production'].includes(issuanceEnvironment))throw Error('بيئة الإصدار غير صالحة');
   const company=getSetting(db,'company');
   if(!company.name_ar||!/^3\d{13}3$/.test(company.vat_number||''))throw Error('أكمل بيانات الشركة والرقم الضريبي قبل الإصدار');
   const pos=db.prepare('SELECT * FROM pos_points WHERE id=? AND active=1').get(inv.pos_id);
@@ -237,7 +238,7 @@ export function prepareComplianceIssue(db,id) { return tx(db,()=>{
   }
   db.prepare("INSERT INTO compliance_state(key,value) VALUES('last_issue_utc',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value").run(new Date(now).toISOString());
   db.prepare('UPDATE invoices SET number=?,issue_date=?,issue_time=?,icv=?,pih=?,hash=?,qr=NULL,due_date=?,payment_terms_days=?,environment=?,issuer_profile_id=? WHERE id=?')
-    .run(number,date,time,icv,pih,hash,due.due_date,due.payment_terms_days,'development',issuerProfileId,id);
+    .run(number,date,time,icv,pih,hash,due.due_date,due.payment_terms_days,issuanceEnvironment,issuerProfileId,id);
   return {id:Number(id),operation,state:'ready',invoice:{...document,due_date:due.due_date,payment_terms_days:due.payment_terms_days},company,buyer,xml,hash,uuid:inv.uuid,number};
 });}
 
