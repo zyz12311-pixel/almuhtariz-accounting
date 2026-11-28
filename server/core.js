@@ -6,7 +6,7 @@ import { calculateLines, taxBreakdown,sumCents } from './money.js';
 import { assertIssueData, assertSupported } from './compliance.js';
 import { validDate } from './dates.js';
 import { appendAudit } from './audit.js';
-import { buildInvoiceXml, candidateHash } from './zatca/xml.js';
+import { buildInvoiceXml, candidateHash, regulatoryCandidateHash } from './zatca/xml.js';
 import { extractZatcaQr } from './zatca/qr.js';
 import { DEFAULTS, CHART } from './defaults.js';
 import {prepareItemLines,postInvoiceStock,baseQuantity} from './inventory.js';
@@ -225,7 +225,7 @@ export function prepareComplianceIssue(db,id) { return tx(db,()=>{
   const taxes=db.prepare('SELECT * FROM invoice_tax_totals WHERE invoice_id=? ORDER BY tax_category,vat_rate,exemption_code').all(id);
   const reference=inv.ref_invoice_id?db.prepare('SELECT number FROM invoices WHERE id=?').get(inv.ref_invoice_id)?.number:null;
   const document={...inv,number,issue_date:date,issue_time:time,icv,pih,ref_number:reference,lines};
-  const hash=candidateHash({invoice:document,company,buyer,taxes});
+  const hash=(issuanceEnvironment==='development'?candidateHash:regulatoryCandidateHash)({invoice:document,company,buyer,taxes});
   const xml=buildInvoiceXml({invoice:document,company,buyer,taxes,includeQr:false});
   const due=resolveInvoiceDue(date,inv.payment_terms_days,inv.due_date),operation=inv.invoice_kind==='standard'?'clearance':'reporting',createdAt=new Date(now).toISOString();
   db.prepare('INSERT INTO invoice_snapshots(invoice_id,company,party) VALUES(?,?,?)').run(id,JSON.stringify(company),JSON.stringify(buyer));
@@ -344,7 +344,7 @@ export function finalizeComplianceIssue(db,id,{documentKind,content,qr=null}={})
   const taxes=db.prepare('SELECT * FROM invoice_tax_totals WHERE invoice_id=? ORDER BY tax_category,vat_rate,exemption_code').all(id);
   const lines=db.prepare('SELECT * FROM invoice_lines WHERE invoice_id=? ORDER BY line_no').all(id);
   const reference=inv.ref_invoice_id?db.prepare('SELECT number FROM invoices WHERE id=?').get(inv.ref_invoice_id)?.number:null;
-  if(candidateHash({invoice:{...inv,ref_number:reference,lines},company,buyer,taxes})!==inv.hash)throw Error('تغيرت بيانات الفاتورة بعد حجز تسلسلها؛ لا يمكن ترحيلها');
+  if((inv.environment==='development'?candidateHash:regulatoryCandidateHash)({invoice:{...inv,ref_number:reference,lines},company,buyer,taxes})!==inv.hash)throw Error('تغيرت بيانات الفاتورة بعد حجز تسلسلها؛ لا يمكن ترحيلها');
   if(documentKind==='signed_xml'){
     const archived=db.prepare("SELECT content,sha256 FROM invoice_documents WHERE invoice_id=? AND kind='signed_xml'").get(id);
     if(archived){if(archived.content!==content||sha256b64(content)!==archived.sha256)throw Error('ملف XML الموقع لا يطابق النسخة المؤرشفة');}

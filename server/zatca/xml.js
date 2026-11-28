@@ -1,3 +1,4 @@
+import { hashZatcaInvoiceC14n11 } from './c14n.js';
 import crypto from 'node:crypto';
 import {scaledInteger} from '../money.js';
 const NS={xmlns:'urn:oasis:names:specification:ubl:schema:xsd:Invoice-2','xmlns:cac':'urn:oasis:names:specification:ubl:schema:xsd:CommonAggregateComponents-2','xmlns:cbc':'urn:oasis:names:specification:ubl:schema:xsd:CommonBasicComponents-2','xmlns:ext':'urn:oasis:names:specification:ubl:schema:xsd:CommonExtensionComponents-2'};
@@ -35,3 +36,4 @@ export function buildInvoiceXml({invoice:i,company,buyer,taxes,includeQr=true}){
  return canonical(e('Invoice',nodes,NS));
 }
 export const candidateHash=input=>crypto.createHash('sha256').update(buildInvoiceXml({...input,includeQr:false}),'utf8').digest('base64');
+export const regulatoryCandidateHash=input=>hashZatcaInvoiceC14n11(buildInvoiceXml({...input,includeQr:false}));

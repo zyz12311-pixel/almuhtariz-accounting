@@ -26,7 +26,7 @@ try{
  const small=calculateLines(Array.from({length:3},()=>({description:'صغير',qty:1,unit_price:'.03',vat_rate:15})).map(x=>({...x,unit_price:'0.03'})));assert.equal(taxBreakdown(small)[0].vat,1);
  const tiny=createInvoice(db,1,{lines:Array.from({length:3},()=>({description:'صغير',qty:1,unit_price:'0.03'}))});assert.equal(getInvoice(db,tiny).vat,1);assert.equal(getInvoice(db,tiny).total,10);assert.ok(trialBalance(db).balanced);
  db.prepare("UPDATE compliance_state SET value=? WHERE key='last_issue_utc'").run(new Date(Date.now()+3600000).toISOString());assert.throws(()=>createInvoice(db,1,{lines}),/ساعة الجهاز/);db.prepare("DELETE FROM compliance_state WHERE key='last_issue_utc'").run();
- setSetting(db,'compliance',{mode:'production'});assert.throws(()=>createInvoice(db,1,{lines}),/الإنتاج والمحاكاة مقفلان/);setSetting(db,'compliance',{mode:'development'});
+ setSetting(db,'compliance',{mode:'production'});assert.throws(()=>createInvoice(db,1,{lines}),/يلزم استخدام محرك الإصدار التنظيمي/);setSetting(db,'compliance',{mode:'development'});
  assert.ok(verifyAudit(db));
 }finally{db.close();}
 let calls=0;const xml='<signed-test-fixture/>',digest=crypto.createHash('sha256').update(xml).digest('base64');const request={operation:'reporting',uuid:'test-fixture',invoiceHash:'test-fixture',xml,officialValidation:{passed:true,xmlSha256:digest}};

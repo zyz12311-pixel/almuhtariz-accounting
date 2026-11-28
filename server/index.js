@@ -43,7 +43,7 @@ import { createWindowsDpapiStore } from './zatca/windows-dpapi.js';
 import { generateAndStoreIssuerKey, getIssuerKeyStatus, IssuerKeyConflict } from './zatca/keys.js';
 import { loadEcdsaCertificate, loadEcdsaPrivateKey } from './zatca/node-crypto.js';
 import { signInvoiceXml } from './zatca/signature.js';
-import { buildInvoiceXml, candidateHash } from './zatca/xml.js';
+import { buildInvoiceXml, candidateHash, regulatoryCandidateHash } from './zatca/xml.js';
 import { createComplianceIssuance } from './zatca/issuance.js';
 import { createTransport, requestOnboarding } from './zatca/transport.js';
 import { extractZatcaQr } from './zatca/qr.js';
@@ -65,7 +65,7 @@ export function createApp({ dbFile, licensePath, tls, complianceIssuance = null,
   );
   if(complianceSecretStore&&['has','save','load'].some(name=>typeof complianceSecretStore[name]!=='function'))throw new TypeError('مخزن أسرار الامتثال غير صالح');
   if(!Number.isSafeInteger(reportingIntervalMs)||reportingIntervalMs<0||reportingIntervalMs>2147483647)throw new TypeError('فاصل دفعات الإبلاغ غير صالح');
-  if(reportingIntervalMs&&!complianceIssuance)throw new TypeError('لا يمكن جدولة الإبلاغ قبل تهيئة مسار الامتثال');
+
   const db = openDb(dbFile), recoveredComplianceWork=recoverInterruptedComplianceWork(db),fails = new Map(), routes = [], jobs=maintenance(dbFile);
   if(recoveredComplianceWork)console.warn(`Recovered ${recoveredComplianceWork} interrupted compliance queue item(s).`);
   const lic = () => evaluate(licensePath, getSetting(db, 'company').vat_number);
@@ -804,7 +804,7 @@ route('POST','/api/compliance/certificate/migrate',async()=>{
           const subtotal=code==='388'?10000:1000,vat=subtotal*15/100,total=subtotal+vat;
           const invoice={number:'COMPLIANCE-'+batch+'-'+kind+'-'+code,uuid:crypto.randomUUID(),issue_date:date,issue_time:time,supply_date:date,invoice_kind:kind,document_code:code,icv:++icv,pih,payment:'cash',subtotal,vat,total,ref_number:code==='388'?null:original,reason:code==='388'?null:'عينة اختبار الامتثال',lines:[{line_no:1,description:'عينة امتثال غير محاسبية',qty:1,unit_price:subtotal,net:subtotal,vat,total,tax_category:'S',vat_rate:15,unit_code:'PCE'}]};
           const xml=buildInvoiceXml({invoice,company,buyer:kind==='standard'?buyer:null,taxes:[{tax_category:'S',vat_rate:15,taxable:subtotal,vat}],includeQr:false});
-          pih=candidateHash({invoice,company,buyer:kind==='standard'?buyer:null,taxes:[{tax_category:'S',vat_rate:15,taxable:subtotal,vat}]});
+          pih=regulatoryCandidateHash({invoice,company,buyer:kind==='standard'?buyer:null,taxes:[{tax_category:'S',vat_rate:15,taxable:subtotal,vat}]});
           documents.push({key:code+':'+(kind==='standard'?'01':'02'),number:invoice.number,xml});
         }
       }
@@ -1002,7 +1002,7 @@ route('POST','/api/compliance/certificate/migrate',async()=>{
   };
   const server = tls ? https.createServer(tls, handler) : http.createServer(handler);
   const syncTimer=setInterval(()=>{try{if(syncInfo(db).enabled)syncBranch(db).catch(()=>{});}catch{}},60000);syncTimer.unref();
-  const reportingTimer=reportingIntervalMs?setInterval(()=>{
+  const reportingTimer=reportingIntervalMs&&complianceIssuanceInstance?setInterval(()=>{
     complianceIssuanceInstance.processQueue(db).then(result=>{
       for(const [operation,items] of Object.entries(result))for(const item of items)if(item.state==='error')console.error(`ZATCA ${operation} retry failed for invoice ${item.id}:`,item.reason);
     }).catch(error=>console.error('ZATCA compliance queue worker failed:',error));
@@ -1051,7 +1051,7 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
     servers.push(httpsServer);
   }
   // خادم HTTP فقط على localhost للجهاز الرئيسي
-  const { server: httpServer } = createApp({ dbFile: path.join(data, 'smartz.db'), licensePath: path.join(data, 'license.json'), tls: undefined });
+  const { server: httpServer } = createApp({ dbFile: path.join(data, 'smartz.db'), licensePath: path.join(data, 'license.json'), tls: undefined, reportingIntervalMs:60000 });
   httpServer.listen(port + 1, '127.0.0.1', () => {
     console.log(`المحترز للمحاسبة يعمل على HTTP (محلي فقط): http://127.0.0.1:${port + 1}`);
   });
