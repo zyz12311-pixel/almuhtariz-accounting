@@ -55,6 +55,11 @@ const network=await networkTransport.submit({operation:'reporting',uuid:'test-uu
 assert.equal(network.state,'retry');
 assert.match(network.reason,/انقطع الاتصال/);
 
-assert.throws(()=>createTransport({environment:'production',binarySecurityToken:'local-test-token',secret:'local-test-secret'}),/مقفل/);
-assert.throws(()=>createTransport({environment:'production',binarySecurityToken:'local-test-token',secret:'local-test-secret',allowProduction:true}),/مقفل/);
+assert.throws(()=>createTransport({environment:'production',binarySecurityToken:'',secret:'local-test-secret'}),/غير مهيأة/);
+assert.throws(()=>createTransport({environment:'production',binarySecurityToken:'local-test-token',secret:'',allowProduction:true}),/غير مهيأة/);
+const production=createTransport({environment:'production',binarySecurityToken:'local-test-token',secret:'local-test-secret',fetchImpl:async(url)=>{
+ assert.equal(url,'https://gw-fatoora.zatca.gov.sa/e-invoicing/core/invoices/clearance/single');
+ return {status:403,json:async()=>({})};
+}});
+assert.equal((await production.submit({operation:'clearance',uuid:'test-uuid',invoiceHash:'test-hash',xml,officialValidation})).state,'blocked');
 console.log('نجحت اختبارات تصنيف النقل الآمن: قبول وتحذيرات ورفض ومصادقة ومهلة وانقطاع');
