@@ -362,11 +362,14 @@ export function createApp({ dbFile, licensePath, tls, complianceIssuance = null,
     } else if (params.g === 'pos_scale') {
       setSetting(db, params.g, validateScaleSettings({...getSetting(db,params.g),...body}));
     } else if(params.g==='compliance') {
-      setSetting(db,params.g,{mode:body.mode});
+      tx(db,()=>{
+        if(body.mode!==getSetting(db,'compliance').mode&&db.prepare("SELECT 1 FROM invoices WHERE status='issued' OR number IS NOT NULL AND number<>'' LIMIT 1").get())throw new HttpError(409,'تغيرت بيانات الإصدار أثناء التهيئة');
+        setSetting(db,params.g,{mode:body.mode});
+      });
     } else setSetting(db, params.g, body);
     const setting=getSetting(db,params.g);
-    return params.g==='compliance'?{mode:setting.mode}:setting;
-  }, { owner: true });
+    return params.g==='compliance'?{mode:setting.mode,restart_required:setting.mode!=='development'&&!complianceIssuanceInstance}:setting;
+  }, { owner: true,external:true });
 
   // ---------- العملاء والأصناف ----------
   route('GET', '/api/parties', () => db.prepare('SELECT * FROM parties ORDER BY name_ar').all());
@@ -574,8 +577,9 @@ export function createApp({ dbFile, licensePath, tls, complianceIssuance = null,
       ...jobs.auditStatus(db),
       production_ready:false,
       official_sdk_validated:false,
-      issuer_configured:false,
-      issuer_status:issuer?'local_profile_unregistered':'unconfigured',
+      issuer_configured:Boolean(issuer?.company_vat_matches&&issuer.registration_status==='registered'&&stored.issuer_matches&&stored.has_certificate&&stored.has_private_key),
+      issuer_status:issuer?(issuer.registration_status==='registered'?'registered':'local_profile_unregistered'):'unconfigured',
+      restart_required:getSetting(db,'compliance').mode!=='development'&&!complianceIssuanceInstance,
       issuer_profile:issuer,
       certificate_configured:stored.issuer_matches&&stored.has_certificate,
       key_configured:stored.issuer_matches&&stored.has_private_key,
