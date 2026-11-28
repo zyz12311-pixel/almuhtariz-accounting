@@ -149,31 +149,23 @@ export function createApp({ dbFile, licensePath, tls, complianceIssuance = null,
       const { validateWithOfficialSdk } = await import('./zatca/runtime-sdk.js');
       return validateWithOfficialSdk(xml, { operation });
     };
-    const complianceMode = getSetting(db, 'compliance').mode;
-    let transport;
-    if (complianceMode === 'development') {
-      transport = createTransport({ environment: 'simulation', binarySecurityToken: '', secret: '' });
-    } else {
-      const profile = issuerProfile();
-      let binarySecurityToken = '';
-      let secret = '';
-      if (profile && profile.official_identifier) {
-        const csidData = complianceMode === 'production'
-          ? db.prepare("SELECT value FROM compliance_state WHERE key='csid_production'").get()?.value
-          : db.prepare("SELECT value FROM compliance_state WHERE key='csid_compliance'").get()?.value;
-        if (csidData) {
-          const parsed = JSON.parse(csidData);
-          binarySecurityToken = parsed.csid || '';
-          secret = parsed.secret || '';
-        }
+    const transport = {async submit(request){
+      const environment=getSetting(db,'compliance').mode;
+      const profile=issuerProfile();
+      const stored=await complianceSecretStore.load();
+      const credentials=stored.production_credential;
+      if(!profile?.company_vat_matches||stored.issuer_id!==profile.local_id||!['simulation','production'].includes(environment)||credentials?.environment!==environment||!credentials.binarySecurityToken||!credentials.secret){
+        return {state:'blocked',reason:'شهادة التشغيل وبيانات المصادقة المطابقة للبيئة غير مهيأة'};
       }
-      transport = createTransport({ environment: complianceMode, binarySecurityToken, secret });
-    }
+      return createTransport({environment,binarySecurityToken:credentials.binarySecurityToken,secret:credentials.secret}).submit(request);
+    }};
     const certificateStatus = async () => {
       const profile = issuerProfile();
       if (!profile) return { state: 'unconfigured', expiresAt: null, message: 'ملف وحدة الإصدار غير مهيأ' };
       const stored = await storedCredentialState(profile.local_id);
       if (!stored.issuer_matches || !stored.has_certificate || !stored.has_private_key) return { state: 'missing', expiresAt: null, message: 'الشهادة أو المفتاح غير مهيأ' };
+      const credentials=(await complianceSecretStore.load()).production_credential;
+      if(credentials?.environment!==getSetting(db,'compliance').mode||!credentials?.binarySecurityToken||!credentials?.secret)return {state:'missing',expiresAt:null,message:'شهادة التشغيل المطابقة للبيئة غير مهيأة'};
       return { state: 'valid', expiresAt: stored.certificate_expires_at, message: 'الشهادة والمفتاح مهيأان محلياً' };
     };
     complianceIssuanceInstance = createComplianceIssuance({ signer, validateXml, transport, certificateStatus });
