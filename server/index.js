@@ -786,6 +786,32 @@ route('POST','/api/compliance/certificate/migrate',async()=>{
     });
   },{owner:true,external:true});
 
+  route('POST','/api/compliance/csid/samples',async()=>{
+    const profile=issuerProfile(),company=getSetting(db,'company');
+    if(!profile?.company_vat_matches||!complianceSecretStore)throw new HttpError(409,'أكمل بيانات المنشأة ووحدة الإصدار');
+    const errors=validateIdentity(company);
+    if(errors.length)throw new HttpError(400,errors.join('؛ '));
+    return onboardingExclusive(async()=>{
+      const stored=await complianceSecretStore.load(),credential=stored.compliance_credential;
+      if(stored.issuer_id!==profile.local_id||credential?.environment!==onboardingEnvironment()||!stored.private_key_pem||!stored.certificate_pem||complianceValue('csid_production'))throw new HttpError(409,'يلزم اعتماد الامتثال قبل توليد العينات');
+      const {INIT_HASH}=await import('./core.js');
+      const {date,time}=nowRiyadh(),batch=crypto.randomUUID().slice(0,8);
+      const buyer={name_ar:'عميل عينة امتثال',vat_number:'300000000000003',street:'شارع العينة',building_number:'1234',district:'حي العينة',city:'الرياض',postal_code:'12345',country_code:'SA'};
+      const documents=[];let pih=INIT_HASH,icv=0;
+      for(const kind of ['standard','simplified']){
+        const original='COMPLIANCE-'+batch+'-'+kind+'-388';
+        for(const code of ['388','381','383']){
+          const subtotal=code==='388'?10000:1000,vat=subtotal*15/100,total=subtotal+vat;
+          const invoice={number:'COMPLIANCE-'+batch+'-'+kind+'-'+code,uuid:crypto.randomUUID(),issue_date:date,issue_time:time,supply_date:date,invoice_kind:kind,document_code:code,icv:++icv,pih,payment:'cash',subtotal,vat,total,ref_number:code==='388'?null:original,reason:code==='388'?null:'عينة اختبار الامتثال',lines:[{line_no:1,description:'عينة امتثال غير محاسبية',qty:1,unit_price:subtotal,net:subtotal,vat,total,tax_category:'S',vat_rate:15,unit_code:'PCE'}]};
+          const xml=buildInvoiceXml({invoice,company,buyer:kind==='standard'?buyer:null,taxes:[{tax_category:'S',vat_rate:15,taxable:subtotal,vat}],includeQr:false});
+          pih=candidateHash({invoice,company,buyer:kind==='standard'?buyer:null,taxes:[{tax_category:'S',vat_rate:15,taxable:subtotal,vat}]});
+          documents.push({key:code+':'+(kind==='standard'?'01':'02'),number:invoice.number,xml});
+        }
+      }
+      return {documents};
+    });
+  },{owner:true,external:true});
+
   route('POST','/api/compliance/csid/check',async({body})=>{
     const profile=issuerProfile();
     if(!profile?.company_vat_matches||!complianceSecretStore)throw new HttpError(409,'وحدة الإصدار غير مهيأة');
