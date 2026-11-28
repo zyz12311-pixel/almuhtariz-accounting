@@ -75,12 +75,12 @@ export async function renderCompliance({api,shell,esc}){
      ${csidCard(csid,'production')}
      ${csid.csid_renewal?'<div class="compliance-alert"><strong>طلب تجديد معلق</strong><span>تم طلب التجديد في '+esc(dateLabel(csid.csid_renewal.requested_at))+' — يجب إنشاء CSR جديد وتقديمه للهيئة.</span></div>':''}
      <div class="compliance-actions">
-       <button type="button" class="p" id="compliance-request-csid-compliance" ${csid.certificate_configured && !csid.compliance && issuer && issuer.registration_status==='not_registered'?'':'disabled'} title="طلب CSID الامتثال (محاكاة)">طلب CSID الامتثال</button>
+       <label for="compliance-otp">رمز الربط OTP من منصة فاتورة</label><input id="compliance-otp" type="password" inputmode="numeric" autocomplete="off" maxlength="6" pattern="[0-9]{6}" /><button type="button" class="p" id="compliance-request-csid-compliance" ${state.csr_generated && !csid.compliance && issuer && issuer.registration_status==='not_registered'?'':'disabled'} title="طلب CSID الامتثال">طلب CSID الامتثال</button>
        <button type="button" class="p" id="compliance-request-csid-production" ${csid.compliance && csid.compliance.status==='active' && !csid.production?'':'disabled'} title="طلب CSID الإنتاج (محاكاة)">طلب CSID الإنتاج</button>
        <button type="button" class="p" id="compliance-renew-csid" ${csid.certificate_configured && csid.compliance?'':'disabled'} title="طلب تجديد الشهادة (محاكاة)">طلب تجديد</button>
      </div>
      <p id="compliance-csid-result" role="status"></p>
-     <p class="hint">جميع عمليات CSID محاكاة — لا يوجد اتصال حقيقي بهيئة ZATCA. CSID الامتثال يُحصل عليه أولاً، ثم CSID الإنتاج.</p>
+     <p class="hint">أدخل رمز الربط بعد إنشاء CSR. الاتصال الحقيقي بالهيئة غير مكتمل بعد.</p>
     </article>
     <article class="card"><div class="section-heading"><h3>اختبارات الامتثال — قائمة القبول الجديدة</h3><p>النتائج السابقة لا تُحتسب ضمن هذه القائمة؛ يلزم دليل مولّد من مسار التطبيق نفسه.</p></div><strong class="compliance-score">${acceptance.passed} / ${acceptance.total}</strong></div>
       <div class="table-scroll"><table><thead><tr><th>#</th><th>معيار القبول</th><th>النطاق</th><th>الحالة</th><th>الدليل</th></tr></thead><tbody>${acceptanceRows}</tbody></table></div>
@@ -186,7 +186,11 @@ catch(error){result.textContent=error.message;}finally{if(button.isConnected)but
     const result=document.querySelector('#compliance-csid-result');
     requestCsidCompliance.disabled=true;result.textContent='يجري طلب CSID الامتثال…';
     try{
-      const outcome=await api('compliance/csid/compliance',{method:'POST',body:{}});
+      const otpInput=document.querySelector('#compliance-otp');
+      const otp=otpInput.value.trim();
+      if(!/^\d{6}$/.test(otp))throw Error('أدخل رمز الربط المكون من ستة أرقام');
+      otpInput.value='';
+      const outcome=await api('compliance/csid/compliance',{method:'POST',body:{otp}});
       await renderCompliance({api,shell,esc});
       document.querySelector('#compliance-csid-result').textContent='تم الحصول على CSID الامتثال: '+outcome.csid.csid;
     }
