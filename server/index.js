@@ -783,7 +783,16 @@ route('POST','/api/compliance/certificate/migrate',async()=>{
     const complianceCsid = db.prepare("SELECT value FROM compliance_state WHERE key='csid_compliance'").get()?.value;
     if(!complianceCsid)throw new HttpError(409,'CSID الامتثال غير موجود');
 
-    throw new HttpError(503,'طلب الشهادة الحقيقي غير مهيأ بعد؛ لا يمكن إنشاء شهادة محلية بديلة عن شهادة الهيئة');
+    return onboardingExclusive(async()=>{
+      if(complianceValue('csid_production'))throw new HttpError(409,'شهادة التشغيل موجودة بالفعل');
+      const stored=await complianceSecretStore.load(), credentials=stored.compliance_credential;
+      const environment=onboardingEnvironment();
+      if(stored.issuer_id!==profile.local_id||credentials?.environment!==environment)throw new HttpError(409,'بيانات الامتثال لا تطابق الوحدة والبيئة');
+      const checks=JSON.parse(complianceValue('onboarding_checks')||'{}');
+      if(!['388:01','381:01','383:01','388:02','381:02','383:02'].every(k=>checks[k]?.requestID===credentials.requestID&&checks[k]?.passed===true))throw new HttpError(409,'أكمل فحوصات الامتثال الستة أولاً');
+      const result=await requestOnboarding({environment,stage:'production',requestId:credentials.requestID,credentials});
+      return saveOnboardingCredential(profile,'production',result,environment);
+    });
   },{owner:true,external:true});
 
   route('POST','/api/compliance/csid/renew',async({body,user})=>{
@@ -820,10 +829,10 @@ route('POST','/api/compliance/certificate/migrate',async()=>{
       organizationUnitName: body.organizationUnitName || company.cr_number || '',
       organizationName: body.organizationName || company.name_ar || 'Almuhtariz',
       countryName: body.countryName || 'SA',
-      invoiceType: body.invoiceType || '0001',
+      invoiceType: body.invoiceType || '1100',
       location: body.location || [company.city, company.district, company.street, company.building_number].filter(Boolean).join(', '),
       industry: body.industry || '01',
-      template: body.template || 'PREZATCA-Code-Signing',
+      template: body.template || (onboardingEnvironment()==='production'?'ZATCA-Code-Signing':'PREZATCA-Code-Signing'),
     };
     const keyPem = (await complianceSecretStore.load()).private_key_pem;
     const { createZatcaCsr } = await import('./zatca/csr.js');
@@ -847,10 +856,10 @@ route('POST','/api/compliance/certificate/migrate',async()=>{
       organizationUnitName: body.organizationUnitName || company.cr_number || '',
       organizationName: body.organizationName || company.name_ar || 'Almuhtariz',
       countryName: body.countryName || 'SA',
-      invoiceType: body.invoiceType || '0001',
+      invoiceType: body.invoiceType || '1100',
       location: body.location || [company.city, company.district, company.street, company.building_number].filter(Boolean).join(', '),
       industry: body.industry || '01',
-      template: body.template || 'PREZATCA-Code-Signing',
+      template: body.template || (onboardingEnvironment()==='production'?'ZATCA-Code-Signing':'PREZATCA-Code-Signing'),
     } : null;
     const result = verifyZatcaCsr(body.csrPem, expected || {});
     return { valid: result.valid, subject: result.subject, san: result.san, template: result.template, publicKeyFingerprint: result.publicKeyFingerprint };
