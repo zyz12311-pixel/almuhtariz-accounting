@@ -729,9 +729,11 @@ route('POST','/api/compliance/certificate/migrate',async()=>{
     const profile=issuerProfile();
     if(!profile)throw new HttpError(409,'أنشئ ملف وحدة الإصدار المحلي أولاً');
     if(profile.registration_status === 'registered')throw new HttpError(409,'الوحدة مسجلة بالفعل؛ لا يمكن طلب CSID الامتثال مجدداً');
-    const certStatus = await storedCredentialState(profile.local_id);
-    if(!certStatus.has_certificate)throw new HttpError(409,'يجب تثبيت الشهادة أولاً قبل طلب CSID');
-    if(!certStatus.issuer_matches)throw new HttpError(409,'الشهادة لا تطابق مفتاح الوحدة');
+    if(typeof body.otp!=='string'||!/^\d{6}$/.test(body.otp))throw new HttpError(400,'رمز الربط يجب أن يتكون من ستة أرقام');
+    const csr=db.prepare("SELECT value FROM compliance_state WHERE key='csr_pem'").get()?.value;
+    if(!csr)throw new HttpError(409,'أنشئ CSR قبل طلب شهادة الامتثال');
+    const issuerKey=await getIssuerKeyStatus(complianceSecretStore,profile.local_id);
+    if(issuerKey?.state!=='generated')throw new HttpError(409,'مفتاح وحدة الإصدار غير مهيأ');
 
     throw new HttpError(503,'طلب الشهادة الحقيقي غير مهيأ بعد؛ لا يمكن إنشاء شهادة محلية بديلة عن شهادة الهيئة');
   },{owner:true,external:true});
