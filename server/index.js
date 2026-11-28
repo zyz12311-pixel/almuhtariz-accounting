@@ -348,6 +348,8 @@ export function createApp({ dbFile, licensePath, tls, complianceIssuance = null,
         if(!profile?.company_vat_matches||stored?.issuer_id!==profile.local_id||credential?.environment!==body.mode||!credential?.binarySecurityToken||!credential?.secret||!['388:01','381:01','383:01','388:02','381:02','383:02'].every(k=>checks[k]?.passed&&checks[k]?.requestID===stored.compliance_credential?.requestID))throw new HttpError(409,'أكمل تسجيل الوحدة وفحوصات الامتثال وشهادة التشغيل المطابقة');
         const cert=await storedCredentialState(profile.local_id);
         if(!cert.issuer_matches||!cert.has_certificate||!cert.has_private_key||!(Date.parse(cert.certificate_expires_at)>Date.now())||!process.env.ZATCA_SDK_COMMAND_CONFIG)throw new HttpError(409,'الشهادة أو المفتاح أو إعداد SDK غير جاهز');
+        const {checkOfficialSdkConfiguration}=await import('./zatca/runtime-sdk.js');
+        try{await checkOfficialSdkConfiguration();}catch(error){throw new HttpError(409,'إعداد SDK غير جاهز: '+error.message);}
       }
     }
     if (params.g === 'company') {

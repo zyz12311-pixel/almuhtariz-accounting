@@ -58,7 +58,7 @@ assert.deepEqual(settings.j,{mode:'development'});
 assert.deepEqual((await signCall('GET','/api/settings/compliance',undefined,ck)).j,{mode:'development'});
 assert.equal((await signCall('GET','/api/compliance/certificate',undefined,accountantCookie)).st,403);
   const saveSettings=await signCall('PUT','/api/settings/compliance',{mode:'development'},ck);
-  assert.deepEqual(saveSettings.j,{mode:'development'});
+  assert.deepEqual(saveSettings.j,{mode:'development',restart_required:false});
   assert.equal((await signCall('PUT','/api/settings/compliance',{mode:'development',private_key_pem:'leak'},ck)).st,400);
   // With migrated legacy certificate (doesn't match key): must return 400
   const withCert=(await signCall('POST',`/api/invoices/${inv}/sign`,{},ck));
