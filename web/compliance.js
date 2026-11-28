@@ -69,6 +69,13 @@ export async function renderCompliance({api,shell,esc}){
   </section>
   <section class="grid compliance-two">
     <article class="card"><div class="section-heading"><h3>CSID — معرفات وحدة الإصدار</h3><span class="status draft">${csid.compliance?'نشط':'غير مطلوب بعد'}</span></div>
+     <label for="onboarding-environment">بيئة التسجيل</label>
+     <select id="onboarding-environment" ${state.csr_generated||csid.compliance?'disabled':''}>
+       <option value="simulation" ${csid.environment!=='production'?'selected':''}>المحاكاة</option>
+       <option value="production" ${csid.environment==='production'?'selected':''}>الإنتاج الرسمي</option>
+     </select>
+     <button type="button" id="onboarding-environment-save" ${state.csr_generated||csid.compliance?'disabled':''}>حفظ البيئة</button>
+     <p id="onboarding-environment-result" role="status"></p>
      <h4>CSID الامتثال</h4>
      ${csidCard(csid,'compliance')}
      <h4>CSID الإنتاج</h4>
@@ -76,11 +83,11 @@ export async function renderCompliance({api,shell,esc}){
      ${csid.csid_renewal?'<div class="compliance-alert"><strong>طلب تجديد معلق</strong><span>تم طلب التجديد في '+esc(dateLabel(csid.csid_renewal.requested_at))+' — يجب إنشاء CSR جديد وتقديمه للهيئة.</span></div>':''}
      <div class="compliance-actions">
        <label for="compliance-otp">رمز الربط OTP من منصة فاتورة</label><input id="compliance-otp" type="password" inputmode="numeric" autocomplete="off" maxlength="6" pattern="[0-9]{6}" /><button type="button" class="p" id="compliance-request-csid-compliance" ${state.csr_generated && !csid.compliance && issuer && issuer.registration_status==='not_registered'?'':'disabled'} title="طلب CSID الامتثال">طلب CSID الامتثال</button>
-       <button type="button" class="p" id="compliance-request-csid-production" ${csid.compliance && csid.compliance.status==='active' && !csid.production?'':'disabled'} title="طلب CSID الإنتاج (محاكاة)">طلب CSID الإنتاج</button>
+       <button type="button" class="p" id="compliance-request-csid-production" ${csid.compliance && csid.compliance.status==='active' && !csid.production && ['388:01','381:01','383:01','388:02','381:02','383:02'].every(k=>csid.checks?.[k]?.passed)?'':'disabled'} title="طلب شهادة التشغيل للبيئة المختارة">طلب CSID الإنتاج</button>
        <button type="button" class="p" id="compliance-renew-csid" ${csid.certificate_configured && csid.compliance?'':'disabled'} title="طلب تجديد الشهادة (محاكاة)">طلب تجديد</button>
      </div>
      <p id="compliance-csid-result" role="status"></p>
-     <p class="hint">أدخل رمز الربط بعد إنشاء CSR. الاتصال الحقيقي بالهيئة غير مكتمل بعد.</p>
+     <p class="hint">اختر البيئة قبل إنشاء CSR، ثم أدخل رمز الربط الصادر للبيئة نفسها.</p>
     </article>
     <article class="card"><div class="section-heading"><h3>اختبارات الامتثال — قائمة القبول الجديدة</h3><p>النتائج السابقة لا تُحتسب ضمن هذه القائمة؛ يلزم دليل مولّد من مسار التطبيق نفسه.</p></div><strong class="compliance-score">${acceptance.passed} / ${acceptance.total}</strong></div>
       <div class="table-scroll"><table><thead><tr><th>#</th><th>معيار القبول</th><th>النطاق</th><th>الحالة</th><th>الدليل</th></tr></thead><tbody>${acceptanceRows}</tbody></table></div>
@@ -181,6 +188,16 @@ document.querySelector('#verify-audit').onclick=async()=>{
 catch(error){result.textContent=error.message;}finally{if(button.isConnected)button.disabled=false;}
   };
 
+  const saveEnvironment=document.querySelector('#onboarding-environment-save');
+  if(saveEnvironment)saveEnvironment.onclick=async()=>{
+    const result=document.querySelector('#onboarding-environment-result');
+    saveEnvironment.disabled=true;
+    try{
+      await api('compliance/onboarding/environment',{method:'PUT',body:{environment:document.querySelector('#onboarding-environment').value}});
+      await renderCompliance({api,shell,esc});
+      document.querySelector('#onboarding-environment-result').textContent='تم حفظ بيئة التسجيل';
+    }catch(error){result.textContent=error.message;saveEnvironment.disabled=false;}
+  };
   const requestCsidCompliance=document.querySelector('#compliance-request-csid-compliance');
   if(requestCsidCompliance)requestCsidCompliance.onclick=async()=>{
     const result=document.querySelector('#compliance-csid-result');
