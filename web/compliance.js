@@ -86,6 +86,13 @@ export async function renderCompliance({api,shell,esc}){
        <button type="button" class="p" id="compliance-request-csid-production" ${csid.compliance && csid.compliance.status==='active' && !csid.production && ['388:01','381:01','383:01','388:02','381:02','383:02'].every(k=>csid.checks?.[k]?.passed)?'':'disabled'} title="طلب شهادة التشغيل للبيئة المختارة">طلب CSID الإنتاج</button>
        <button type="button" class="p" id="compliance-renew-csid" ${csid.certificate_configured && csid.compliance?'':'disabled'} title="طلب تجديد الشهادة (محاكاة)">طلب تجديد</button>
      </div>
+     <h4>فحوصات مستندات الامتثال</h4>
+     <div class="table-scroll"><table><thead><tr><th>المستند</th><th>النتيجة</th></tr></thead><tbody>
+     ${[['388:01','فاتورة قياسية'],['381:01','إشعار دائن قياسي'],['383:01','إشعار مدين قياسي'],['388:02','فاتورة مبسطة'],['381:02','إشعار دائن مبسط'],['383:02','إشعار مدين مبسط']].map(([k,label])=>'<tr><td>'+esc(label)+'</td><td>'+ (csid.checks?.[k]?.passed?'مقبول':esc(csid.checks?.[k]?.status||'لم يفحص'))+'</td></tr>').join('')}
+     </tbody></table></div>
+     <label for="onboarding-check-xml">مستند XML مخصص للامتثال</label>
+     <input id="onboarding-check-xml" type="file" accept=".xml,application/xml,text/xml" ${!csid.compliance||csid.production?'disabled':''}/>
+     <button type="button" id="onboarding-check-submit" ${!csid.compliance||csid.production?'disabled':''}>توقيع وفحص المستند</button>
      <p id="compliance-csid-result" role="status"></p>
      <p class="hint">اختر البيئة قبل إنشاء CSR، ثم أدخل رمز الربط الصادر للبيئة نفسها.</p>
     </article>
@@ -212,6 +219,19 @@ catch(error){result.textContent=error.message;}finally{if(button.isConnected)but
       document.querySelector('#compliance-csid-result').textContent='تم الحصول على CSID الامتثال: '+outcome.csid.csid;
     }
     catch(error){result.textContent=error.message;requestCsidCompliance.disabled=false;}
+  };
+  const checkSubmit=document.querySelector('#onboarding-check-submit');
+  if(checkSubmit)checkSubmit.onclick=async()=>{
+    const result=document.querySelector('#compliance-csid-result');
+    checkSubmit.disabled=true;
+    try{
+      const file=document.querySelector('#onboarding-check-xml').files[0];
+      if(!file||file.size>2000000)throw Error('اختر مستند XML للامتثال لا يتجاوز 2 ميغابايت');
+      if(!confirm('سيتم توقيع مستند الامتثال وإرساله إلى الهيئة في البيئة المختارة. متابعة؟'))return;
+      const outcome=await api('compliance/csid/check',{method:'POST',body:{xml:await file.text()}});
+      await renderCompliance({api,shell,esc});
+      document.querySelector('#compliance-csid-result').textContent=outcome.passed?'قبلت الهيئة مستند الامتثال':'لم يجتز المستند فحص الامتثال';
+    }catch(error){result.textContent=error.message;}finally{if(checkSubmit.isConnected)checkSubmit.disabled=false;}
   };
   const requestCsidProduction=document.querySelector('#compliance-request-csid-production');
   if(requestCsidProduction)requestCsidProduction.onclick=async()=>{
