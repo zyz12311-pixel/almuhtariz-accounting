@@ -287,7 +287,7 @@ export function createApp({ dbFile, licensePath, tls, complianceIssuance = null,
   route('GET','/api/health',()=>({ok:true,db:true,version:appVersion,sync:syncStatus(),license:lic(),activity:getSetting(db,'company').activity||'trade',installation:db.prepare('SELECT id FROM installation LIMIT 1').get()?.id||null}),{open:true});
 
   // ---------- المصادقة ----------
-  route('GET', '/api/state', ({ user }) => ({ setup_needed: !isSetup(), user, version:appVersion, license: lic(), today: nowRiyadh().date, sync: user && user.role!=='staff' ? syncStatus() : null, activity: user ? (user.role==='staff'?'trade':getSetting(db, 'company').activity) : '', installation_id: user ? db.prepare('SELECT id FROM installation LIMIT 1').get().id : null }), { open: true, cashier: true });
+  route('GET', '/api/state', ({ user }) => ({ setup_needed: !isSetup(), user, version:appVersion, compliance_mode:user?getSetting(db,'compliance').mode:null, license: lic(), today: nowRiyadh().date, sync: user && user.role!=='staff' ? syncStatus() : null, activity: user ? (user.role==='staff'?'trade':getSetting(db, 'company').activity) : '', installation_id: user ? db.prepare('SELECT id FROM installation LIMIT 1').get().id : null }), { open: true, cashier: true });
   route('POST', '/api/setup', ({ body }) => {
     if (isSetup()) throw new HttpError(403, 'تم الإعداد مسبقًا');
     need(body.username && String(body.password || '').length >= 8, 'اسم المستخدم مطلوب وكلمة المرور 8 أحرف على الأقل');
