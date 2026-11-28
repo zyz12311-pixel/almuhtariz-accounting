@@ -92,6 +92,9 @@ export async function renderCompliance({api,shell,esc}){
      <div class="table-scroll"><table><thead><tr><th>المستند</th><th>النتيجة</th></tr></thead><tbody>
      ${[['388:01','فاتورة قياسية'],['381:01','إشعار دائن قياسي'],['383:01','إشعار مدين قياسي'],['388:02','فاتورة مبسطة'],['381:02','إشعار دائن مبسط'],['383:02','إشعار مدين مبسط']].map(([k,label])=>'<tr><td>'+esc(label)+'</td><td>'+ (csid.checks?.[k]?.passed?'مقبول':esc(csid.checks?.[k]?.status||'لم يفحص'))+'</td></tr>').join('')}
      </tbody></table></div>
+     <button type="button" id="generate-compliance-samples" ${!csid.compliance||csid.production?'disabled':''}>توليد مستندات الامتثال الستة</button>
+     <button type="button" id="submit-compliance-samples" disabled>توقيع وفحص المستندات الستة</button>
+     <p id="compliance-samples-result" role="status"></p>
      <label for="onboarding-check-xml">مستند XML مخصص للامتثال</label>
      <input id="onboarding-check-xml" type="file" accept=".xml,application/xml,text/xml" ${!csid.compliance||csid.production?'disabled':''}/>
      <button type="button" id="onboarding-check-submit" ${!csid.compliance||csid.production?'disabled':''}>توقيع وفحص المستند</button>
@@ -232,6 +235,35 @@ catch(error){result.textContent=error.message;}finally{if(button.isConnected)but
       document.querySelector('#compliance-csid-result').textContent='تم الحصول على CSID الامتثال: '+outcome.csid.csid;
     }
     catch(error){result.textContent=error.message;requestCsidCompliance.disabled=false;}
+  };
+  let samples=[];
+  const generateSamples=document.querySelector('#generate-compliance-samples');
+  const submitSamples=document.querySelector('#submit-compliance-samples');
+  const sampleResult=document.querySelector('#compliance-samples-result');
+  if(generateSamples)generateSamples.onclick=async()=>{
+    generateSamples.disabled=true;submitSamples.disabled=true;
+    try{
+      const outcome=await api('compliance/csid/samples',{method:'POST',body:{}});
+      samples=outcome.documents;
+      sampleResult.textContent='تم توليد '+samples.length+' مستندات امتثال مستقلة دون تسجيل محاسبي';
+      submitSamples.disabled=samples.length!==6;
+    }catch(error){sampleResult.textContent=error.message;}finally{generateSamples.disabled=false;}
+  };
+  if(submitSamples)submitSamples.onclick=async()=>{
+    if(samples.length!==6||!confirm('إرسال المستندات الستة إلى الهيئة في بيئة التسجيل المختارة؟'))return;
+    submitSamples.disabled=true;generateSamples.disabled=true;
+    let passed=0;const failures=[];
+    try{
+      for(const sample of samples){
+        sampleResult.textContent='يجري فحص '+sample.key;
+        try{
+          const result=await api('compliance/csid/check',{method:'POST',body:{xml:sample.xml}});
+          if(result.passed)passed++;else failures.push(sample.key);
+        }catch(error){failures.push(sample.key+': '+error.message);break;}
+      }
+      await renderCompliance({api,shell,esc});
+      document.querySelector('#compliance-samples-result').textContent='اجتاز '+passed+' من 6'+(failures.length?' — '+failures.join('؛ '):'');
+    }catch(error){sampleResult.textContent=error.message;}finally{if(submitSamples.isConnected){submitSamples.disabled=false;generateSamples.disabled=false;}}
   };
   const checkSubmit=document.querySelector('#onboarding-check-submit');
   if(checkSubmit)checkSubmit.onclick=async()=>{
