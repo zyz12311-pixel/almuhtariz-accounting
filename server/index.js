@@ -45,7 +45,7 @@ import { loadEcdsaCertificate, loadEcdsaPrivateKey } from './zatca/node-crypto.j
 import { signInvoiceXml } from './zatca/signature.js';
 import { buildInvoiceXml, candidateHash } from './zatca/xml.js';
 import { createComplianceIssuance } from './zatca/issuance.js';
-import { createTransport } from './zatca/transport.js';
+import { createTransport, requestOnboarding } from './zatca/transport.js';
 import { extractZatcaQr } from './zatca/qr.js';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
@@ -149,31 +149,23 @@ export function createApp({ dbFile, licensePath, tls, complianceIssuance = null,
       const { validateWithOfficialSdk } = await import('./zatca/runtime-sdk.js');
       return validateWithOfficialSdk(xml, { operation });
     };
-    const complianceMode = getSetting(db, 'compliance').mode;
-    let transport;
-    if (complianceMode === 'development') {
-      transport = createTransport({ environment: 'simulation', binarySecurityToken: '', secret: '' });
-    } else {
-      const profile = issuerProfile();
-      let binarySecurityToken = '';
-      let secret = '';
-      if (profile && profile.official_identifier) {
-        const csidData = complianceMode === 'production'
-          ? db.prepare("SELECT value FROM compliance_state WHERE key='csid_production'").get()?.value
-          : db.prepare("SELECT value FROM compliance_state WHERE key='csid_compliance'").get()?.value;
-        if (csidData) {
-          const parsed = JSON.parse(csidData);
-          binarySecurityToken = parsed.csid || '';
-          secret = parsed.secret || '';
-        }
+    const transport = {async submit(request){
+      const environment=getSetting(db,'compliance').mode;
+      const profile=issuerProfile();
+      const stored=await complianceSecretStore.load();
+      const credentials=stored.production_credential;
+      if(!profile?.company_vat_matches||stored.issuer_id!==profile.local_id||!['simulation','production'].includes(environment)||credentials?.environment!==environment||!credentials.binarySecurityToken||!credentials.secret){
+        return {state:'blocked',reason:'شهادة التشغيل وبيانات المصادقة المطابقة للبيئة غير مهيأة'};
       }
-      transport = createTransport({ environment: complianceMode, binarySecurityToken, secret });
-    }
+      return createTransport({environment,binarySecurityToken:credentials.binarySecurityToken,secret:credentials.secret}).submit(request);
+    }};
     const certificateStatus = async () => {
       const profile = issuerProfile();
       if (!profile) return { state: 'unconfigured', expiresAt: null, message: 'ملف وحدة الإصدار غير مهيأ' };
       const stored = await storedCredentialState(profile.local_id);
       if (!stored.issuer_matches || !stored.has_certificate || !stored.has_private_key) return { state: 'missing', expiresAt: null, message: 'الشهادة أو المفتاح غير مهيأ' };
+      const credentials=(await complianceSecretStore.load()).production_credential;
+      if(credentials?.environment!==getSetting(db,'compliance').mode||!credentials?.binarySecurityToken||!credentials?.secret)return {state:'missing',expiresAt:null,message:'شهادة التشغيل المطابقة للبيئة غير مهيأة'};
       return { state: 'valid', expiresAt: stored.certificate_expires_at, message: 'الشهادة والمفتاح مهيأان محلياً' };
     };
     complianceIssuanceInstance = createComplianceIssuance({ signer, validateXml, transport, certificateStatus });
@@ -709,6 +701,36 @@ route('POST','/api/compliance/certificate/migrate',async()=>{
     return {migrated:true,configured:true};
   },{owner:true,external:true});
 
+  // Onboarding credentials remain in the issuer-bound DPAPI store.
+  const onboardingEnvironment=()=>complianceValue('onboarding_environment')||'simulation';
+  let onboardingBusy=false;
+  async function onboardingExclusive(fn){
+    if(onboardingBusy)throw new HttpError(409,'يوجد طلب ربط قيد التنفيذ');
+    onboardingBusy=true;try{return await fn();}finally{onboardingBusy=false;}
+  }
+  async function saveOnboardingCredential(profile,stage,result,environment){
+    const stored=await complianceSecretStore.load();
+    if(stored.issuer_id!==profile.local_id)throw new HttpError(409,'هوية مخزن الاعتماد غير مطابقة');
+    let pem=Buffer.from(result.binarySecurityToken,'base64').toString('utf8');
+    if(!pem.includes('-----BEGIN CERTIFICATE-----'))pem='-----BEGIN CERTIFICATE-----\n'+Buffer.from(result.binarySecurityToken,'base64').toString('base64').match(/.{1,64}/g).join('\n')+'\n-----END CERTIFICATE-----';
+    const cert=loadEcdsaCertificate(pem);
+    const pub=crypto.createPublicKey(loadEcdsaPrivateKey(stored.private_key_pem).nodeKey).export({format:'der',type:'spki'});
+    if(!pub.equals(cert.publicKey.export({format:'der',type:'spki'})))throw new HttpError(409,'الشهادة المستلمة لا تطابق مفتاح الوحدة');
+    const metadata={csid:String(result.requestID),status:'active',requested_at:new Date().toISOString(),environment};
+    await complianceSecretStore.save({...stored,certificate_pem:pem,[stage+'_credential']:{binarySecurityToken:result.binarySecurityToken,secret:result.secret,requestID:result.requestID,environment}});
+    tx(db,()=>{
+      db.prepare("INSERT INTO compliance_state(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value").run('csid_'+stage,JSON.stringify(metadata));
+      const updated={...profile,registration_status:'registered',official_identifier:String(result.requestID)};
+      db.prepare("UPDATE compliance_state SET value=? WHERE key='issuer_profile'").run(JSON.stringify(updated));
+    });
+    return {ok:true,csid:metadata};
+  }
+  route('PUT','/api/compliance/onboarding/environment',({body})=>{
+    if(!['simulation','production'].includes(body.environment))throw new HttpError(400,'بيئة الربط غير صالحة');
+    if(onboardingBusy||complianceValue('csid_compliance')||complianceValue('csr_pem'))throw new HttpError(409,'اختر البيئة قبل إنشاء CSR');
+    db.prepare("INSERT INTO compliance_state(key,value) VALUES('onboarding_environment',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value").run(body.environment);
+    return {environment:body.environment};
+  },{owner:true});
   // ---------- CSID Management (Task 08) ----------
   route('GET','/api/compliance/csid',async()=>{
     const profile=issuerProfile();
@@ -717,8 +739,10 @@ route('POST','/api/compliance/certificate/migrate',async()=>{
     const productionCsid = db.prepare("SELECT value FROM compliance_state WHERE key='csid_production'").get()?.value;
     const certStatus = await storedCredentialState(profile.local_id);
     return {
-      compliance: complianceCsid ? JSON.parse(complianceCsid) : null,
-      production: productionCsid ? JSON.parse(productionCsid) : null,
+      environment:onboardingEnvironment(),
+      checks:JSON.parse(complianceValue('onboarding_checks')||'{}'),
+      compliance: complianceCsid ? (({csid,status,requested_at,environment})=>({csid,status,requested_at,environment}))(JSON.parse(complianceCsid)) : null,
+      production: productionCsid ? (({csid,status,requested_at,environment})=>({csid,status,requested_at,environment}))(JSON.parse(productionCsid)) : null,
       certificate_configured: certStatus.has_certificate,
       certificate_expires_at: certStatus.certificate_expires_at || null,
     };
@@ -735,7 +759,41 @@ route('POST','/api/compliance/certificate/migrate',async()=>{
     const issuerKey=await getIssuerKeyStatus(complianceSecretStore,profile.local_id);
     if(issuerKey?.state!=='generated')throw new HttpError(409,'مفتاح وحدة الإصدار غير مهيأ');
 
-    throw new HttpError(503,'طلب الشهادة الحقيقي غير مهيأ بعد؛ لا يمكن إنشاء شهادة محلية بديلة عن شهادة الهيئة');
+    if(!profile.company_vat_matches||!complianceSecretStore)throw new HttpError(409,'بيانات الوحدة أو مخزن الاعتماد غير مهيأ');
+    return onboardingExclusive(async()=>{
+      if(complianceValue('csid_compliance'))throw new HttpError(409,'شهادة الامتثال موجودة بالفعل');
+      const environment=onboardingEnvironment();
+      const result=await requestOnboarding({environment,stage:'compliance',otp:body.otp,csr});
+      return saveOnboardingCredential(profile,'compliance',result,environment);
+    });
+  },{owner:true,external:true});
+
+  route('POST','/api/compliance/csid/check',async({body})=>{
+    const profile=issuerProfile();
+    if(!profile?.company_vat_matches||!complianceSecretStore)throw new HttpError(409,'وحدة الإصدار غير مهيأة');
+    return onboardingExclusive(async()=>{
+      const stored=await complianceSecretStore.load(),credentials=stored.compliance_credential;
+      const environment=onboardingEnvironment();
+      if(stored.issuer_id!==profile.local_id||credentials?.environment!==environment)throw new HttpError(409,'بيانات الامتثال غير مطابقة');
+      if(complianceValue('csid_production'))throw new HttpError(409,'اكتمل تسجيل الوحدة');
+      if(typeof body.xml!=='string'||!body.xml.trim()||Buffer.byteLength(body.xml)>2000000)throw new HttpError(400,'ملف XML للامتثال مطلوب');
+      const {DOMParser}=await import('@xmldom/xmldom');
+      if(/<!DOCTYPE|<!ENTITY/i.test(body.xml))throw new HttpError(400,'XML غير صالح');
+      const signed=await signInvoiceXml({invoiceXml:body.xml,privateKeyPem:stored.private_key_pem,certificatePem:stored.certificate_pem});
+      const doc=new DOMParser().parseFromString(signed.xml,'application/xml');
+      const ns='urn:oasis:names:specification:ubl:schema:xsd:CommonBasicComponents-2';
+      const type=doc.getElementsByTagNameNS(ns,'InvoiceTypeCode').item(0);
+      const uuid=doc.getElementsByTagNameNS(ns,'UUID').item(0)?.textContent?.trim();
+      const key=type?.textContent?.trim()+':'+type?.getAttribute('name')?.slice(0,2);
+      if(!uuid||!['388:01','381:01','383:01','388:02','381:02','383:02'].includes(key))throw new HttpError(400,'نوع مستند الامتثال غير صالح');
+      const result=await requestOnboarding({environment,stage:'check',credentials,invoice:{uuid,invoiceHash:signed.invoiceHash,invoice:Buffer.from(signed.xml,'utf8').toString('base64')}});
+      const validation=result.validationResults;
+      const passed=['PASS','WARNING'].includes(validation?.status)&&Array.isArray(validation?.errorMessages)&&validation.errorMessages.length===0&&(key.endsWith(':01')?result.clearanceStatus==='CLEARED':result.reportingStatus==='REPORTED');
+      const checks=JSON.parse(complianceValue('onboarding_checks')||'{}');
+      checks[key]={requestID:credentials.requestID,passed,checked_at:new Date().toISOString(),status:validation?.status||'UNKNOWN'};
+      db.prepare("INSERT INTO compliance_state(key,value) VALUES('onboarding_checks',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value").run(JSON.stringify(checks));
+      return {key,passed,checks};
+    });
   },{owner:true,external:true});
 
   route('POST','/api/compliance/csid/production',async({body,user})=>{
@@ -746,7 +804,16 @@ route('POST','/api/compliance/certificate/migrate',async()=>{
     const complianceCsid = db.prepare("SELECT value FROM compliance_state WHERE key='csid_compliance'").get()?.value;
     if(!complianceCsid)throw new HttpError(409,'CSID الامتثال غير موجود');
 
-    throw new HttpError(503,'طلب الشهادة الحقيقي غير مهيأ بعد؛ لا يمكن إنشاء شهادة محلية بديلة عن شهادة الهيئة');
+    return onboardingExclusive(async()=>{
+      if(complianceValue('csid_production'))throw new HttpError(409,'شهادة التشغيل موجودة بالفعل');
+      const stored=await complianceSecretStore.load(), credentials=stored.compliance_credential;
+      const environment=onboardingEnvironment();
+      if(stored.issuer_id!==profile.local_id||credentials?.environment!==environment)throw new HttpError(409,'بيانات الامتثال لا تطابق الوحدة والبيئة');
+      const checks=JSON.parse(complianceValue('onboarding_checks')||'{}');
+      if(!['388:01','381:01','383:01','388:02','381:02','383:02'].every(k=>checks[k]?.requestID===credentials.requestID&&checks[k]?.passed===true))throw new HttpError(409,'أكمل فحوصات الامتثال الستة أولاً');
+      const result=await requestOnboarding({environment,stage:'production',requestId:credentials.requestID,credentials});
+      return saveOnboardingCredential(profile,'production',result,environment);
+    });
   },{owner:true,external:true});
 
   route('POST','/api/compliance/csid/renew',async({body,user})=>{
@@ -783,10 +850,10 @@ route('POST','/api/compliance/certificate/migrate',async()=>{
       organizationUnitName: body.organizationUnitName || company.cr_number || '',
       organizationName: body.organizationName || company.name_ar || 'Almuhtariz',
       countryName: body.countryName || 'SA',
-      invoiceType: body.invoiceType || '0001',
+      invoiceType: body.invoiceType || '1100',
       location: body.location || [company.city, company.district, company.street, company.building_number].filter(Boolean).join(', '),
       industry: body.industry || '01',
-      template: body.template || 'PREZATCA-Code-Signing',
+      template: body.template || (onboardingEnvironment()==='production'?'ZATCA-Code-Signing':'PREZATCA-Code-Signing'),
     };
     const keyPem = (await complianceSecretStore.load()).private_key_pem;
     const { createZatcaCsr } = await import('./zatca/csr.js');
@@ -810,10 +877,10 @@ route('POST','/api/compliance/certificate/migrate',async()=>{
       organizationUnitName: body.organizationUnitName || company.cr_number || '',
       organizationName: body.organizationName || company.name_ar || 'Almuhtariz',
       countryName: body.countryName || 'SA',
-      invoiceType: body.invoiceType || '0001',
+      invoiceType: body.invoiceType || '1100',
       location: body.location || [company.city, company.district, company.street, company.building_number].filter(Boolean).join(', '),
       industry: body.industry || '01',
-      template: body.template || 'PREZATCA-Code-Signing',
+      template: body.template || (onboardingEnvironment()==='production'?'ZATCA-Code-Signing':'PREZATCA-Code-Signing'),
     } : null;
     const result = verifyZatcaCsr(body.csrPem, expected || {});
     return { valid: result.valid, subject: result.subject, san: result.san, template: result.template, publicKeyFingerprint: result.publicKeyFingerprint };

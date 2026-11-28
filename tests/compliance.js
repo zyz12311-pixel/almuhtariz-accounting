@@ -30,7 +30,18 @@ try{
  assert.ok(verifyAudit(db));
 }finally{db.close();}
 let calls=0;const xml='<signed-test-fixture/>',digest=crypto.createHash('sha256').update(xml).digest('base64');const request={operation:'reporting',uuid:'test-fixture',invoiceHash:'test-fixture',xml,officialValidation:{passed:true,xmlSha256:digest}};
-assert.throws(()=>createTransport({environment:'production',binarySecurityToken:'fake',secret:'fake'}),/مقفل/);
+assert.throws(()=>createTransport({environment:'production',binarySecurityToken:'',secret:''}),/غير مهيأة/);
+let productionCalls=0;
+const productionTransport=createTransport({environment:'production',binarySecurityToken:'fake',secret:'fake',fetchImpl:async(url,options)=>{
+ productionCalls++;
+ assert.equal(url,'https://gw-fatoora.zatca.gov.sa/e-invoicing/core/invoices/reporting/single');
+ assert.equal(options.headers.Authorization,'Basic '+Buffer.from('fake:fake').toString('base64'));
+ return {status:200,json:async()=>({reportingStatus:'REPORTED',validationResults:{errorMessages:[],warningMessages:[]}})};
+}});
+await assert.rejects(()=>productionTransport.submit({...request,officialValidation:{passed:false}}),/التحقق الرسمي/);
+assert.equal(productionCalls,0);
+assert.equal((await productionTransport.submit(request)).state,'accepted');
+assert.equal(productionCalls,1);
 const transport=createTransport({binarySecurityToken:'fake',secret:'fake',fetchImpl:async()=>{calls++;return{status:200,json:async()=>({reportingStatus:'REPORTED',validationResults:{errorMessages:[],warningMessages:[]}})}}});
 await assert.rejects(()=>transport.submit({...request,officialValidation:{passed:false}}),/التحقق الرسمي/);assert.equal(calls,0);assert.equal((await transport.submit(request)).state,'accepted');
 const retry=createTransport({binarySecurityToken:'fake',secret:'fake',fetchImpl:async()=>({status:503,json:async()=>({})})});assert.equal((await retry.submit(request)).state,'retry');

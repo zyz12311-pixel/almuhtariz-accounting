@@ -1,9 +1,8 @@
-const BASES={sandbox:'https://gw-fatoora.zatca.gov.sa/e-invoicing/developer-portal',simulation:'https://gw-fatoora.zatca.gov.sa/e-invoicing/simulation'};
+const BASES={production:'https://gw-fatoora.zatca.gov.sa/e-invoicing/core',sandbox:'https://gw-fatoora.zatca.gov.sa/e-invoicing/developer-portal',simulation:'https://gw-fatoora.zatca.gov.sa/e-invoicing/simulation'};
 function messages(values=[]){return values.slice(0,100).map(value=>String(typeof value==='string'?value:value?.message||value?.error||JSON.stringify(value)||'').slice(0,500)).filter(Boolean);}
 export function createTransport({environment='simulation',binarySecurityToken,secret,fetchImpl=globalThis.fetch}){
- if(environment==='production')throw Error('الإنتاج مقفل حتى استكمال المرحلة العاشرة وموافقة الممثل المخول');
- if(!Object.hasOwn(BASES,environment))throw Error('بيئة الهيئة غير صالحة');
- if(environment!=='simulation'&&(!binarySecurityToken||!secret))throw Error('شهادة الجهاز وبيانات مصادقته غير مهيأة');
+  if(!Object.hasOwn(BASES,environment))throw Error('بيئة الهيئة غير صالحة');
+ if(!binarySecurityToken||!secret)throw Error('شهادة الجهاز وبيانات مصادقته غير مهيأة');
  return {async submit({operation,uuid,invoiceHash,xml,officialValidation}){
   if(!['reporting','clearance'].includes(operation))throw Error('نوع الإرسال غير صالح');
   if(!officialValidation?.passed||officialValidation.xmlSha256!==await sha256(xml))throw Error('يجب التحقق الرسمي من نفس XML الموقّع قبل الإرسال');
@@ -23,3 +22,26 @@ export function createTransport({environment='simulation',binarySecurityToken,se
  }};
 }
 async function sha256(xml){const {createHash}=await import('node:crypto');return createHash('sha256').update(xml).digest('base64');}
+
+export async function requestOnboarding({environment,stage,otp,csr,requestId,credentials,invoice,fetchImpl=globalThis.fetch}){
+ if(!['simulation','production'].includes(environment))throw Error('اختر بيئة الربط');
+ const paths={compliance:'/compliance',check:'/compliance/invoices',production:'/production/csids'};
+ if(!Object.hasOwn(paths,stage))throw Error('مرحلة الربط غير صالحة');
+ const headers={'Content-Type':'application/json','Accept':'application/json','Accept-Version':'V2','Accept-Language':'en'};
+ let body;
+ if(stage==='compliance'){
+  if(!/^\d{6}$/.test(otp)||!csr)throw Error('OTP وCSR مطلوبان');
+  headers.OTP=otp;body={csr:Buffer.from(csr,'utf8').toString('base64')};
+ }else{
+  if(!credentials?.binarySecurityToken||!credentials?.secret)throw Error('بيانات الامتثال غير مهيأة');
+  headers.Authorization='Basic '+Buffer.from(credentials.binarySecurityToken+':'+credentials.secret).toString('base64');
+  body=stage==='production'?{compliance_request_id:requestId}:invoice;
+  if(stage==='production'&&!requestId)throw Error('معرف طلب الامتثال مطلوب');
+  if(stage==='check'&&(!invoice?.uuid||!invoice?.invoiceHash||!invoice?.invoice))throw Error('مستند الامتثال غير مكتمل');
+ }
+ const response=await fetchImpl(BASES[environment]+paths[stage],{method:'POST',headers,body:JSON.stringify(body),signal:AbortSignal.timeout(30000)});
+ if(!response.ok)throw Error('رفض طلب الربط: HTTP '+response.status);
+ const result=await response.json();
+ if(stage!=='check'&&(!result.binarySecurityToken||!result.secret||!result.requestID))throw Error('استجابة الشهادة غير مكتملة');
+ return result;
+}
