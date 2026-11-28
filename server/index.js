@@ -748,6 +748,7 @@ route('POST','/api/compliance/certificate/migrate',async()=>{
     const certStatus = await storedCredentialState(profile.local_id);
     return {
       environment:onboardingEnvironment(),
+      checks:JSON.parse(complianceValue('onboarding_checks')||'{}'),
       compliance: complianceCsid ? (({csid,status,requested_at,environment})=>({csid,status,requested_at,environment}))(JSON.parse(complianceCsid)) : null,
       production: productionCsid ? (({csid,status,requested_at,environment})=>({csid,status,requested_at,environment}))(JSON.parse(productionCsid)) : null,
       certificate_configured: certStatus.has_certificate,
@@ -772,6 +773,34 @@ route('POST','/api/compliance/certificate/migrate',async()=>{
       const environment=onboardingEnvironment();
       const result=await requestOnboarding({environment,stage:'compliance',otp:body.otp,csr});
       return saveOnboardingCredential(profile,'compliance',result,environment);
+    });
+  },{owner:true,external:true});
+
+  route('POST','/api/compliance/csid/check',async({body})=>{
+    const profile=issuerProfile();
+    if(!profile?.company_vat_matches||!complianceSecretStore)throw new HttpError(409,'وحدة الإصدار غير مهيأة');
+    return onboardingExclusive(async()=>{
+      const stored=await complianceSecretStore.load(),credentials=stored.compliance_credential;
+      const environment=onboardingEnvironment();
+      if(stored.issuer_id!==profile.local_id||credentials?.environment!==environment)throw new HttpError(409,'بيانات الامتثال غير مطابقة');
+      if(complianceValue('csid_production'))throw new HttpError(409,'اكتمل تسجيل الوحدة');
+      if(typeof body.xml!=='string'||!body.xml.trim()||Buffer.byteLength(body.xml)>2000000)throw new HttpError(400,'ملف XML للامتثال مطلوب');
+      const {DOMParser}=await import('@xmldom/xmldom');
+      if(/<!DOCTYPE|<!ENTITY/i.test(body.xml))throw new HttpError(400,'XML غير صالح');
+      const signed=await signInvoiceXml({invoiceXml:body.xml,privateKeyPem:stored.private_key_pem,certificatePem:stored.certificate_pem});
+      const doc=new DOMParser().parseFromString(signed.xml,'application/xml');
+      const ns='urn:oasis:names:specification:ubl:schema:xsd:CommonBasicComponents-2';
+      const type=doc.getElementsByTagNameNS(ns,'InvoiceTypeCode').item(0);
+      const uuid=doc.getElementsByTagNameNS(ns,'UUID').item(0)?.textContent?.trim();
+      const key=type?.textContent?.trim()+':'+type?.getAttribute('name')?.slice(0,2);
+      if(!uuid||!['388:01','381:01','383:01','388:02','381:02','383:02'].includes(key))throw new HttpError(400,'نوع مستند الامتثال غير صالح');
+      const result=await requestOnboarding({environment,stage:'check',credentials,invoice:{uuid,invoiceHash:signed.invoiceHash,invoice:Buffer.from(signed.xml,'utf8').toString('base64')}});
+      const validation=result.validationResults;
+      const passed=['PASS','WARNING'].includes(validation?.status)&&Array.isArray(validation?.errorMessages)&&validation.errorMessages.length===0&&(key.endsWith(':01')?result.clearanceStatus==='CLEARED':result.reportingStatus==='REPORTED');
+      const checks=JSON.parse(complianceValue('onboarding_checks')||'{}');
+      checks[key]={requestID:credentials.requestID,passed,checked_at:new Date().toISOString(),status:validation?.status||'UNKNOWN'};
+      db.prepare("INSERT INTO compliance_state(key,value) VALUES('onboarding_checks',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value").run(JSON.stringify(checks));
+      return {key,passed,checks};
     });
   },{owner:true,external:true});
 
