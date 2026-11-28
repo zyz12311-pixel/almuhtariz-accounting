@@ -830,6 +830,8 @@ route('POST','/api/compliance/certificate/migrate',async()=>{
       const uuid=doc.getElementsByTagNameNS(ns,'UUID').item(0)?.textContent?.trim();
       const key=type?.textContent?.trim()+':'+type?.getAttribute('name')?.slice(0,2);
       if(!uuid||!['388:01','381:01','383:01','388:02','381:02','383:02'].includes(key))throw new HttpError(400,'نوع مستند الامتثال غير صالح');
+      const {validateWithOfficialSdk}=await import('./zatca/runtime-sdk.js');
+      await validateWithOfficialSdk(signed.xml,{operation:'onboarding-check'});
       const result=await requestOnboarding({environment,stage:'check',credentials,invoice:{uuid,invoiceHash:signed.invoiceHash,invoice:Buffer.from(signed.xml,'utf8').toString('base64')}});
       const validation=result.validationResults;
       const passed=['PASS','WARNING'].includes(validation?.status)&&Array.isArray(validation?.errorMessages)&&validation.errorMessages.length===0&&(key.endsWith(':01')?result.clearanceStatus==='CLEARED':result.reportingStatus==='REPORTED');
