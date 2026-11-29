@@ -1,5 +1,6 @@
 ﻿import http from 'node:http';
 import https from 'node:https';
+import { releasePaths } from './release-paths.js';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -56,17 +57,23 @@ class Raw { constructor(body, type = 'text/html; charset=utf-8', headers = {}) {
 class FileRaw {constructor(download,headers){Object.assign(this,{download,headers});}}
 const MIME = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript', '.css': 'text/css', '.svg': 'image/svg+xml', '.png': 'image/png' };
 
-export function createApp({ dbFile, licensePath, tls, complianceIssuance = null, complianceSecretStore: suppliedComplianceSecretStore = null, reportingIntervalMs = 0 }) {
+export function createApp({ dbFile, licensePath, tls, complianceIssuance = null, complianceSecretStore: suppliedComplianceSecretStore = null, reportingIntervalMs = 0, releaseEnvironment, complianceCredentialsPath }) {
   if(complianceIssuance&&['issue','reportReady','retryClearances','processQueue'].some(name=>typeof complianceIssuance[name]!=='function'))throw new TypeError('موفر إصدار الامتثال غير صالح');
   const complianceSecretStore=suppliedComplianceSecretStore??(
     process.platform==='win32'&&process.env.LOCALAPPDATA
-      ?createWindowsDpapiStore(path.join(process.env.LOCALAPPDATA,'Almuhtariz','zatca','credentials.dpapi'))
+      ?createWindowsDpapiStore(complianceCredentialsPath ?? path.join(process.env.LOCALAPPDATA,'Almuhtariz','zatca','credentials.dpapi'))
       :null
   );
   if(complianceSecretStore&&['has','save','load'].some(name=>typeof complianceSecretStore[name]!=='function'))throw new TypeError('مخزن أسرار الامتثال غير صالح');
   if(!Number.isSafeInteger(reportingIntervalMs)||reportingIntervalMs<0||reportingIntervalMs>2147483647)throw new TypeError('فاصل دفعات الإبلاغ غير صالح');
 
-  const db = openDb(dbFile), recoveredComplianceWork=recoverInterruptedComplianceWork(db),fails = new Map(), routes = [], jobs=maintenance(dbFile);
+  const db = openDb(dbFile);
+  const initialMode = getSetting(db,'compliance').mode;
+  if (releaseEnvironment && initialMode !== 'development' && initialMode !== releaseEnvironment) {
+    db.close();
+    throw new Error('Database issuance mode does not match ALMUHTARIZ_RELEASE_ENV');
+  }
+  const recoveredComplianceWork=recoverInterruptedComplianceWork(db),fails = new Map(), routes = [], jobs=maintenance(dbFile);
   if(recoveredComplianceWork)console.warn(`Recovered ${recoveredComplianceWork} interrupted compliance queue item(s).`);
   const lic = () => evaluate(licensePath, getSetting(db, 'company').vat_number);
   const legacyComplianceCredentials=()=>{const settings=getSetting(db,'compliance');return {certificatePem:settings.certificate_pem||'',privateKeyPem:settings.private_key_pem||''};};
@@ -339,6 +346,7 @@ export function createApp({ dbFile, licensePath, tls, complianceIssuance = null,
       const current=getSetting(db,'compliance').mode;
       if(!['development','simulation','production'].includes(body.mode))throw new HttpError(400,'بيئة الإصدار غير صالحة');
       if(body.mode!==current){
+        if(releaseEnvironment && body.mode!==releaseEnvironment)throw new HttpError(409,'بيئة الإصدار لا تطابق مسار البيانات المحدد');
         if(current!=='development')throw new HttpError(409,'لا يمكن تبديل بيئة إصدار مفعلة');
         if(db.prepare("SELECT 1 FROM invoices WHERE status='issued' OR number IS NOT NULL AND number<>'' LIMIT 1").get())throw new HttpError(409,'يلزم قاعدة إصدار مستقلة خالية من المستندات المحجوزة أو الصادرة لتفعيل البيئة');
         const profile=issuerProfile();
@@ -347,7 +355,7 @@ export function createApp({ dbFile, licensePath, tls, complianceIssuance = null,
         const checks=JSON.parse(complianceValue('onboarding_checks')||'{}');
         if(!profile?.company_vat_matches||stored?.issuer_id!==profile.local_id||credential?.environment!==body.mode||!credential?.binarySecurityToken||!credential?.secret||!['388:01','381:01','383:01','388:02','381:02','383:02'].every(k=>checks[k]?.passed&&checks[k]?.requestID===stored.compliance_credential?.requestID))throw new HttpError(409,'أكمل تسجيل الوحدة وفحوصات الامتثال وشهادة التشغيل المطابقة');
         const cert=await storedCredentialState(profile.local_id);
-        if(!cert.issuer_matches||!cert.has_certificate||!cert.has_private_key||!(Date.parse(cert.certificate_expires_at)>Date.now())||!process.env.ZATCA_SDK_COMMAND_CONFIG)throw new HttpError(409,'الشهادة أو المفتاح أو إعداد SDK غير جاهز');
+        if(!cert.issuer_matches||!cert.has_certificate||!cert.has_private_key||!(Date.parse(cert.certificate_expires_at)>Date.now()))throw new HttpError(409,'الشهادة أو المفتاح أو إعداد SDK غير جاهز');
         const {checkOfficialSdkConfiguration}=await import('./zatca/runtime-sdk.js');
         try{await checkOfficialSdkConfiguration();}catch(error){throw new HttpError(409,'إعداد SDK غير جاهز: '+error.message);}
       }
@@ -365,7 +373,9 @@ export function createApp({ dbFile, licensePath, tls, complianceIssuance = null,
       setSetting(db, params.g, validateScaleSettings({...getSetting(db,params.g),...body}));
     } else if(params.g==='compliance') {
       tx(db,()=>{
-        if(body.mode!==getSetting(db,'compliance').mode&&db.prepare("SELECT 1 FROM invoices WHERE status='issued' OR number IS NOT NULL AND number<>'' LIMIT 1").get())throw new HttpError(409,'تغيرت بيانات الإصدار أثناء التهيئة');
+        const currentMode = getSetting(db,'compliance').mode;
+        if(currentMode!=='development'&&body.mode!==currentMode)throw new HttpError(409,'لا يمكن تبديل بيئة إصدار مفعلة');
+        if(body.mode!==currentMode&&db.prepare("SELECT 1 FROM invoices WHERE status='issued' OR number IS NOT NULL AND number<>'' LIMIT 1").get())throw new HttpError(409,'تغيرت بيانات الإصدار أثناء التهيئة');
         setSetting(db,params.g,{mode:body.mode});
       });
     } else setSetting(db, params.g, body);
@@ -722,9 +732,10 @@ route('POST','/api/compliance/certificate/migrate',async()=>{
   },{owner:true,external:true});
 
   // Onboarding credentials remain in the issuer-bound DPAPI store.
-  const onboardingEnvironment=()=>complianceValue('onboarding_environment')||'simulation';
+  const onboardingEnvironment=()=>['simulation','production'].includes(releaseEnvironment)?releaseEnvironment:complianceValue('onboarding_environment')||'simulation';
   let onboardingBusy=false;
   async function onboardingExclusive(fn){
+    if(releaseEnvironment==='development')throw new HttpError(409,'الربط متاح في بيئة المحاكاة أو الإنتاج');
     if(onboardingBusy)throw new HttpError(409,'يوجد طلب ربط قيد التنفيذ');
     onboardingBusy=true;try{return await fn();}finally{onboardingBusy=false;}
   }
@@ -747,6 +758,7 @@ route('POST','/api/compliance/certificate/migrate',async()=>{
   }
   route('PUT','/api/compliance/onboarding/environment',({body})=>{
     if(!['simulation','production'].includes(body.environment))throw new HttpError(400,'بيئة الربط غير صالحة');
+    if(releaseEnvironment&&body.environment!==releaseEnvironment)throw new HttpError(409,'بيئة الربط لا تطابق مسار البيانات المحدد');
     if(onboardingBusy||complianceValue('csid_compliance')||complianceValue('csr_pem'))throw new HttpError(409,'اختر البيئة قبل إنشاء CSR');
     db.prepare("INSERT INTO compliance_state(key,value) VALUES('onboarding_environment',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value").run(body.environment);
     return {environment:body.environment};
@@ -1039,7 +1051,10 @@ route('POST','/api/compliance/certificate/migrate',async()=>{
 }
 
 if (process.argv[1] === fileURLToPath(import.meta.url)) {
-  const data = process.env.ALMUHTARIZ_DATA || process.env.SMARTZ_DATA || path.join(here, '..', 'data');
+  const root = path.resolve(process.env.ALMUHTARIZ_DATA || process.env.SMARTZ_DATA || path.join(here, '..', 'data'));
+  const release = releasePaths(root, process.env.ALMUHTARIZ_RELEASE_ENV);
+  const data = release.data;
+  const releaseOptions = { releaseEnvironment: release.environment, complianceCredentialsPath: release.credentials };
   const certPath = process.env.ALMUHTARIZ_TLS_CERT, keyPath = process.env.ALMUHTARIZ_TLS_KEY;
   if (Boolean(certPath) !== Boolean(keyPath)) throw Error('يلزم تحديد مسار الشهادة ومفتاحها معًا');
   const tls = certPath ? {cert:fs.readFileSync(certPath), key:fs.readFileSync(keyPath), minVersion:'TLSv1.2'} : undefined;
@@ -1047,7 +1062,7 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
   const servers = [];
   // خادم HTTPS على جميع واجهات الشبكة للوصول من أجهزة LAN
   if (tls) {
-    const { server: httpsServer } = createApp({ dbFile: path.join(data, 'smartz.db'), licensePath: path.join(data, 'license.json'), tls });
+    const { server: httpsServer } = createApp({ ...releaseOptions, dbFile: path.join(data, 'smartz.db'), licensePath: path.join(data, 'license.json'), tls });
     httpsServer.listen(port, '0.0.0.0', () => {
       console.log(`\nالمحترز للمحاسبة يعمل على HTTPS.`);
       for (const l of Object.values(os.networkInterfaces()).flat()) if (l.family === 'IPv4' && !l.internal) console.log(`عنوان الشبكة: https://${l.address}:${port} (استخدم الاسم أو العنوان المشمول في الشهادة)`);
@@ -1055,7 +1070,7 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
     servers.push(httpsServer);
   }
   // خادم HTTP فقط على localhost للجهاز الرئيسي
-  const { server: httpServer } = createApp({ dbFile: path.join(data, 'smartz.db'), licensePath: path.join(data, 'license.json'), tls: undefined, reportingIntervalMs:60000 });
+  const { server: httpServer } = createApp({ ...releaseOptions, dbFile: path.join(data, 'smartz.db'), licensePath: path.join(data, 'license.json'), tls: undefined, reportingIntervalMs:60000 });
   httpServer.listen(port + 1, '127.0.0.1', () => {
     console.log(`المحترز للمحاسبة يعمل على HTTP (محلي فقط): http://127.0.0.1:${port + 1}`);
   });
