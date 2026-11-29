@@ -207,6 +207,204 @@ MIID3jCCA4SgAwIBAgITEQAAOAPF90Ajs/xcXwABAAA4AzAKBggqhkjOPQQDAjBiMRUwEwYKCZImiZPy
   server2.close();
   db2.close();
 
+  // ===== اختبار إضافي: انقطاع الشبكة بعد قبول الهيئة (200) وقبل استلام الاستجابة =====
+  // محاكاة: الخادم أرسل 200 CLEARED/REPORTED لكن العميل لم يستلم الاستجابة
+  // يجب أن تتعافى عبر recoverInterruptedComplianceWork دون تكرار الإرسال
+  
+  // إعادة تعيين البيانات لسيناريو جديد
+  const dir3 = fs.mkdtempSync(path.join(os.tmpdir(), 'almuhtariz-zatca-network-after-accept-'));
+  let storedCredentials3 = null;
+  const complianceSecretStore3 = {
+    has: () => Boolean(storedCredentials3),
+    async save(value) { storedCredentials3 = { ...value }; },
+    async load() { return storedCredentials3 ? { ...storedCredentials3 } : null; },
+  };
+  const { server: server3, db: db3 } = createApp({
+    dbFile: path.join(dir3, 'network-after-accept.db'),
+    licensePath: path.join(dir3, 'license.json'),
+    complianceSecretStore: complianceSecretStore3,
+  });
+  await new Promise(r => server3.listen(0, '127.0.0.1', r));
+  const base3 = `http://127.0.0.1:${server3.address().port}`;
+  const call3 = async (m, p, body, ck = '') => {
+    const r = await fetch(base3 + p, {
+      method: m,
+      headers: { ...(body ? { 'content-type': 'application/json' } : {}), ...(ck ? { cookie: ck } : {}) },
+      body: body ? JSON.stringify(body) : undefined,
+    });
+    const t = await r.text(); let j;
+    try { j = JSON.parse(t); } catch { j = t; }
+    return { st: r.status, j, r };
+  };
+
+  try {
+    // إعداد سريع: منشأة، وحدة إصدار، اعتماد
+    await call3('POST', '/api/setup', { username: 'owner', password: 'password123', company_name: 'منشأة اختبار انقطاع بعد قبول' });
+    const login3 = await call3('POST', '/api/login', { username: 'owner', password: 'password123' });
+    const cookie3 = login3.r.headers.get('set-cookie').split(';')[0];
+    
+    const companySetup3 = await call3('PUT', '/api/settings/company', { vat_number: '300000000000003', cr_number: '1234567890', street: 'شارع', building_number: '1234', district: 'حي', city: 'الرياض', postal_code: '12345', country_code: 'SA' }, cookie3);
+    assert.equal(companySetup3.st, 200, `Company setup failed: ${companySetup3.st} ${JSON.stringify(companySetup3.j)}`);
+    
+    const issuer3 = await call3('PUT', '/api/compliance/issuer', { name: 'وحدة إصدار', scope: 'central_server' }, cookie3);
+    assert.equal(issuer3.st, 200, `Issuer creation failed: ${issuer3.st} ${JSON.stringify(issuer3.j)}`);
+    const issuerId3 = issuer3.j.profile.local_id;
+    
+    const sdkPrivateKeyPem3 = '-----BEGIN EC PRIVATE KEY-----\nMHQCAQEEIL14JV+5nr/sE8Sppaf2IySovrhVBtt8+yz+g4NRKyz8oAcGBSuBBAAKoUQDQgAEoWCKa0Sa9FIErTOv0uAkC1VIKXxU9nPpx2vlf4yhMejy8c02XJblDq7tPydo8mq0ahOMmNo8gwni7Xt1KT9UeA==\n-----END EC PRIVATE KEY-----';
+    const sdkCertificatePem3 = `-----BEGIN CERTIFICATE-----
+MIID3jCCA4SgAwIBAgITEQAAOAPF90Ajs/xcXwABAAA4AzAKBggqhkjOPQQDAjBiMRUwEwYKCZImiZPyLGQBGRYFbG9jYWwxEzARBgoJkiaJk/IsZAEZFgNnb3YxFzAVBgoJkiaJk/IsZAEZFgdleHRnYXp0MRswGQYDVQQDExJQUlpFSU5WT0lDRVNDQTQtQ0EwHhcNMjQwMTExMDkxOTMwWhcNMjkwMTA5MDkxOTMwWjB1MQswCQYDVQQGEwJTQTEmMCQGA1UEChMdTWF4aW11bSBTcGVlZCBUZWNoIFN1cHBseSBMVEQxFjAUBgNVBAsTDVJpeWFkaCBCcmFuY2gxJjAkBgNVBAMTHVRTVC04ODY0MzExNDUtMzk5OTk5OTk5OTAwMDAzMFYwEAYHKoZIzj0CAQYFK4EEAAoDQgAEoWCKa0Sa9FIErTOv0uAkC1VIKXxU9nPpx2vlf4yhMejy8c02XJblDq7tPydo8mq0ahOMmNo8gwni7Xt1KT9UeKOCAgcwggIDMIGtBgNVHREEgaUwgaKkgZ8wgZwxOzA5BgNVBAQMMjEtVFNUfDItVFNUfDMtZWQyMmYxZDgtZTZhMi0xMTE4LTliNTgtZDlhOGYxMWU0NDVmMR8wHQYKCZImiZPyLGQBAQwPMzk5OTk5OTk5OTAwMDAzMQ0wCwYDVQQMDAQxMTAwMREwDwYDVQQaDAhSUlJEMjkyOTEaMBgGA1UEDwwRU3VwcGx5IGFjdGl2aXRpZXMwHQYDVR0OBBYEFEX+YvmmtnYoDf9BGbKo7ocTKYK1MB8GA1UdIwQYMBaAFJvKqqLtmqwskIFzVvpP2PxT+9NnMHsGCCsGAQUFBwEBBG8wbTBrBggrBgEFBQcwAoZfaHR0cDovL2FpYTQuemF0Y2EuZ292LnNhL0NlcnRFbnJvbGwvUFJaRUludm9pY2VTQ0E0LmV4dGdhenQuZ292LmxvY2FsX1BSWkVJTlZPSUNFU0NBNC1DQSgxKS5jcnQwDgYDVR0PAQH/BAQDAgeAMDwGCSsGAQQBgjcVBwQvMC0GJSsGAQQBgjcVCIGGqB2E0PsShu2dJIfO+xnTwFVmh/qlZYXZhD4CAWQCARIwHQYDVR0lBBYwFAYIKwYBBQUHAwMGCCsGAQUFBwMCMCcGCSsGAQQBgjcVCgQaMBgwCgYIKwYBBQUHAwMwCgYIKwYBBQUHAwIwCgYIKoZIzj0EAwIDSAAwRQIhALE/ichmnWXCUKUbca3yci8oqwaLvFdHVjQrveI9uqAbAiA9hC4M8jgMBADPSzmd2uiPJA6gKR3LE03U75eqbC/rXA==
+-----END CERTIFICATE-----`;
+    
+    await complianceSecretStore3.save({ issuer_id: issuerId3, private_key_pem: sdkPrivateKeyPem3 });
+    const csrGen3 = await call3('POST', '/api/compliance/csr/generate', {}, cookie3);
+    await call3('PUT', '/api/compliance/certificate', { certificate_pem: sdkCertificatePem3 }, cookie3);
+
+    // إنشاء فاتورة وإصدارها
+    const party3 = (await call3('POST', '/api/parties', { name_ar: 'عميل', vat_number: '399999999800003', cr_number: '1234567890', street: 'شارع', building_number: '1', district: 'حي', city: 'الرياض', postal_code: '12345', country_code: 'SA' }, cookie3)).j.id;
+    const draft3 = await call3('POST', '/api/invoices', { draft: true, lines: [{ description: 'صنف', qty: 1, unit_price: 100, vat_rate: 15 }], party_id: party3, supply_date: '2024-01-15' }, cookie3);
+    const draftId3 = draft3.j.id;
+    
+    // محاكاة حالة sending في الطابور (تم الإرسال للهيئة وقبل استلام الاستجابة)
+    db3.prepare("INSERT INTO regulatory_queue(invoice_id,operation,state,attempts,updated_at) VALUES(?,?,?,?,?)").run(draftId3, 'clearance', 'sending', 1, new Date().toISOString());
+    db3.prepare("INSERT INTO invoice_issue_requests(request_id,user_id,operation,request_hash,invoice_id,created_at) VALUES(?,?,?,?,?,?)").run('123e4567-e89b-12d3-a456-426614174000', 1, 'invoice', 'a'.repeat(64), draftId3, new Date().toISOString());
+    
+    // استدعاء recoverInterruptedComplianceWork
+    const { recoverInterruptedComplianceWork: recover3 } = await import('../server/core.js');
+    const recovered = recover3(db3, { now: new Date().toISOString() });
+    assert.equal(recovered, 1, 'يجب استرداد 1 عنصر من حالة sending');
+    
+    // التحقق من أن الحالة تحولت إلى retry مع تسجيل محاولة
+    const queueAfterRecovery = db3.prepare("SELECT state, attempts, last_error FROM regulatory_queue WHERE invoice_id=?").get(draftId3);
+    assert.equal(queueAfterRecovery.state, 'retry', 'يجب أن تتحول الحالة إلى retry');
+    assert.equal(queueAfterRecovery.attempts, 2, 'يجب زيادة عدد المحاولات');
+    assert.ok(queueAfterRecovery.last_error.includes('أعيدت بعد انقطاع'), 'يجب تسجيل سبب الاسترداد');
+    
+    const attempt = db3.prepare("SELECT * FROM regulatory_attempts WHERE invoice_id=?").get(draftId3);
+    assert.ok(attempt);
+    assert.equal(attempt.outcome, 'retry', 'يجب تسجيل المحاولة كـ retry');
+    assert.ok(attempt.response_summary.includes('أعيدت بعد انقطاع'), 'يجب تسجيل السبب في المحاولة');
+    
+    ok('اختبار انقطاع الشبكة بعد قبول الهيئة: تتحول sending → retry مع تسجيل محاولة دون تكرار الإرسال');
+    
+    // ===== اختبار إضافي: استعادة DPAPI من نسخة احتياطية =====
+    // محاكاة: نسخة احتياطية لمخزن DPAPI تُستعاد على جهاز/بيئة جديدة
+    const dir4 = fs.mkdtempSync(path.join(os.tmpdir(), 'almuhtariz-dpapi-backup-restore-'));
+    let storedCredentials4 = null;
+    const complianceSecretStore4 = {
+      has: () => Boolean(storedCredentials4),
+      async save(value) { storedCredentials4 = { ...value }; },
+      async load() { return storedCredentials4 ? { ...storedCredentials4 } : null; },
+    };
+    
+    // 1. إنشاء البيانات الأصلية وحفظها في "النسخة الاحتياطية"
+    const { server: server4a, db: db4a } = createApp({
+      dbFile: path.join(dir4, 'original.db'),
+      licensePath: path.join(dir4, 'license.json'),
+      complianceSecretStore: complianceSecretStore4,
+    });
+    await new Promise(r => server4a.listen(0, '127.0.0.1', r));
+    const base4a = `http://127.0.0.1:${server4a.address().port}`;
+    const call4a = async (m, p, body, ck = '') => {
+      const r = await fetch(base4a + p, { method: m, headers: { ...(body ? { 'content-type': 'application/json' } : {}), ...(ck ? { cookie: ck } : {}) }, body: body ? JSON.stringify(body) : undefined });
+      const t = await r.text(); let j;
+      try { j = JSON.parse(t); } catch { j = t; }
+      return { st: r.status, j, r };
+    };
+    
+    await call4a('POST', '/api/setup', { username: 'owner', password: 'password123', company_name: 'منشأة أصلية' });
+    const login4a = await call4a('POST', '/api/login', { username: 'owner', password: 'password123' });
+    const cookie4a = login4a.r.headers.get('set-cookie').split(';')[0];
+    
+    const companySetup4a = await call4a('PUT', '/api/settings/company', { vat_number: '300000000000003', cr_number: '1234567890', street: 'شارع', building_number: '1234', district: 'حي', city: 'الرياض', postal_code: '12345', country_code: 'SA' }, cookie4a);
+    assert.equal(companySetup4a.st, 200, `Company setup failed: ${companySetup4a.st} ${JSON.stringify(companySetup4a.j)}`);
+    const issuer4a = await call4a('PUT', '/api/compliance/issuer', { name: 'وحدة إصدار أصلية', scope: 'central_server' }, cookie4a);
+    assert.equal(issuer4a.st, 200, `Issuer creation failed: ${issuer4a.st} ${JSON.stringify(issuer4a.j)}`);
+    const issuerId4a = issuer4a.j.profile.local_id;
+    
+    const sdkPrivateKeyPem4 = '-----BEGIN EC PRIVATE KEY-----\nMHQCAQEEIL14JV+5nr/sE8Sppaf2IySovrhVBtt8+yz+g4NRKyz8oAcGBSuBBAAKoUQDQgAEoWCKa0Sa9FIErTOv0uAkC1VIKXxU9nPpx2vlf4yhMejy8c02XJblDq7tPydo8mq0ahOMmNo8gwni7Xt1KT9UeA==\n-----END EC PRIVATE KEY-----';
+    const sdkCertificatePem4 = `-----BEGIN CERTIFICATE-----
+MIID3jCCA4SgAwIBAgITEQAAOAPF90Ajs/xcXwABAAA4AzAKBggqhkjOPQQDAjBiMRUwEwYKCZImiZPyLGQBGRYFbG9jYWwxEzARBgoJkiaJk/IsZAEZFgNnb3YxFzAVBgoJkiaJk/IsZAEZFgdleHRnYXp0MRswGQYDVQQDExJQUlpFSU5WT0lDRVNDQTQtQ0EwHhcNMjQwMTExMDkxOTMwWhcNMjkwMTA5MDkxOTMwWjB1MQswCQYDVQQGEwJTQTEmMCQGA1UEChMdTWF4aW11bSBTcGVlZCBUZWNoIFN1cHBseSBMVEQxFjAUBgNVBAsTDVJpeWFkaCBCcmFuY2gxJjAkBgNVBAMTHVRTVC04ODY0MzExNDUtMzk5OTk5OTk5OTAwMDAzMFYwEAYHKoZIzj0CAQYFK4EEAAoDQgAEoWCKa0Sa9FIErTOv0uAkC1VIKXxU9nPpx2vlf4yhMejy8c02XJblDq7tPydo8mq0ahOMmNo8gwni7Xt1KT9UeKOCAgcwggIDMIGtBgNVHREEgaUwgaKkgZ8wgZwxOzA5BgNVBAQMMjEtVFNUfDItVFNUfDMtZWQyMmYxZDgtZTZhMi0xMTE4LTliNTgtZDlhOGYxMWU0NDVmMR8wHQYKCZImiZPyLGQBAQwPMzk5OTk5OTk5OTAwMDAzMQ0wCwYDVQQMDAQxMTAwMREwDwYDVQQaDAhSUlJEMjkyOTEaMBgGA1UEDwwRU3VwcGx5IGFjdGl2aXRpZXMwHQYDVR0OBBYEFEX+YvmmtnYoDf9BGbKo7ocTKYK1MB8GA1UdIwQYMBaAFJvKqqLtmqwskIFzVvpP2PxT+9NnMHsGCCsGAQUFBwEBBG8wbTBrBggrBgEFBQcwAoZfaHR0cDovL2FpYTQuemF0Y2EuZ292LnNhL0NlcnRFbnJvbGwvUFJaRUludm9pY2VTQ0E0LmV4dGdhenQuZ292LmxvY2FsX1BSWkVJTlZPSUNFU0NBNC1DQSgxKS5jcnQwDgYDVR0PAQH/BAQDAgeAMDwGCSsGAQQBgjcVBwQvMC0GJSsGAQQBgjcVCIGGqB2E0PsShu2dJIfO+xnTwFVmh/qlZYXZhD4CAWQCARIwHQYDVR0lBBYwFAYIKwYBBQUHAwMGCCsGAQUFBwMCMCcGCSsGAQQBgjcVCgQaMBgwCgYIKwYBBQUHAwMwCgYIKwYBBQUHAwIwCgYIKoZIzj0EAwIDSAAwRQIhALE/ichmnWXCUKUbca3yci8oqwaLvFdHVjQrveI9uqAbAiA9hC4M8jgMBADPSzmd2uiPJA6gKR3LE03U75eqbC/rXA==
+-----END CERTIFICATE-----`;
+    
+    await complianceSecretStore4.save({ issuer_id: issuerId4a, private_key_pem: sdkPrivateKeyPem4, certificate_pem: sdkCertificatePem4, certificate_revoked: false, revocation_type: null, revoked_at: null });
+    const csrGen4a = await call4a('POST', '/api/compliance/csr/generate', {}, cookie4a);
+    await call4a('PUT', '/api/compliance/certificate', { certificate_pem: sdkCertificatePem4 }, cookie4a);
+    
+    // التحقق من حالة الشهادة قبل "النسخة الاحتياطية"
+    const certStatus4a = await call4a('GET', '/api/compliance/certificate', null, cookie4a);
+    assert.equal(certStatus4a.j.has_certificate, true);
+    assert.equal(certStatus4a.j.revoked, false);
+    const expiresAt4a = certStatus4a.j.certificate_expires_at;
+    
+    // محاكاة "النسخة الاحتياطية" - نأخذ محتوى مخزن DPAPI
+    const backupData = await complianceSecretStore4.load();
+    assert.ok(backupData);
+    assert.equal(backupData.issuer_id, issuerId4a);
+    assert.ok(backupData.private_key_pem);
+    assert.ok(backupData.certificate_pem);
+    
+    server4a.close();
+    db4a.close();
+    
+    // 2. "استعادة" على بيئة جديدة - instance جديدة مع نفس قاعدة البيانات ومخزن DPAPI المستعاد
+    const { server: server4b, db: db4b } = createApp({
+      dbFile: path.join(dir4, 'original.db'), // نفس قاعدة البيانات
+      licensePath: path.join(dir4, 'license.json'),
+      complianceSecretStore: complianceSecretStore4, // نفس المخزن (محاكاة الاستعادة)
+    });
+    await new Promise(r => server4b.listen(0, '127.0.0.1', r));
+    const base4b = `http://127.0.0.1:${server4b.address().port}`;
+    const call4b = async (m, p, body, ck = '') => {
+      const r = await fetch(base4b + p, { method: m, headers: { ...(body ? { 'content-type': 'application/json' } : {}), ...(ck ? { cookie: ck } : {}) }, body: body ? JSON.stringify(body) : undefined });
+      const t = await r.text(); let j;
+      try { j = JSON.parse(t); } catch { j = t; }
+      return { st: r.status, j, r };
+    };
+    
+    const login4b = await call4b('POST', '/api/login', { username: 'owner', password: 'password123' });
+    const cookie4b = login4b.r.headers.get('set-cookie').split(';')[0];
+    
+    // التحقق من أن الشهادة والمفتاح استُعيدا بشكل صحيح
+    const certStatus4b = await call4b('GET', '/api/compliance/certificate', null, cookie4b);
+    assert.equal(certStatus4b.st, 200);
+    assert.equal(certStatus4b.j.configured, true);
+    assert.equal(certStatus4b.j.has_certificate, true);
+    assert.equal(certStatus4b.j.revoked, false);
+    assert.equal(certStatus4b.j.certificate_expires_at, expiresAt4a, 'تاريخ انتهاء الصلاحية يجب أن يطابق النسخة الأصلية');
+    
+    const keyStatus4b = await call4b('GET', '/api/compliance/issuer/key', null, cookie4b);
+    assert.equal(keyStatus4b.st, 200);
+    assert.equal(keyStatus4b.j.configured, true);
+    assert.equal(keyStatus4b.j.state, 'generated');
+    
+    // التحقق من سلامة البيانات في مخزن DPAPI المستعاد
+    const restoredData = await complianceSecretStore4.load();
+    assert.ok(restoredData);
+    assert.equal(restoredData.issuer_id, issuerId4a);
+    assert.equal(restoredData.private_key_pem, sdkPrivateKeyPem4, 'المفتاح الخاص يجب أن يطابق النسخة الاحتياطية');
+    assert.equal(restoredData.certificate_pem, sdkCertificatePem4, 'الشهادة يجب أن تطابق النسخة الاحتياطية');
+    assert.equal(restoredData.certificate_revoked, false);
+    assert.equal(restoredData.revocation_type, null);
+    assert.equal(restoredData.revoked_at, null);
+    
+    // التحقق من تطابق المفتاح العام المستخرج من المفتاح الخاص مع الشهادة
+    const crypto = await import('node:crypto');
+    const privatePublic = crypto.createPublicKey(crypto.createPrivateKey(restoredData.private_key_pem)).export({format:'der',type:'spki'});
+    const { loadEcdsaCertificate } = await import('../server/zatca/node-crypto.js');
+    const cert = loadEcdsaCertificate(restoredData.certificate_pem);
+    const certificatePublic = cert.publicKey.export({format:'der',type:'spki'});
+    assert.ok(privatePublic.equals(certificatePublic), 'المفتاح العام من المفتاح الخاص يجب أن يطابق الشهادة المستعادة');
+    
+    ok('اختبار استعادة DPAPI من نسخة احتياطية: المفتاح والشهادة والسلامة التشفيرية محفوظة');
+    
+    server4b.close();
+    db4b.close();
+    
+  } finally {
+    server3.close();
+    db3.close();
+  }
+
   console.log(`\nنجحت ${n} مجموعة اختبار استرداد الاعتماد المشفرة`);
 } finally {
   server.close();

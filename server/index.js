@@ -753,8 +753,15 @@ route('POST','/api/compliance/certificate/migrate',async()=>{
     const revocationType = body?.revocation_type === 'officially_revoked' ? 'officially_revoked' : 'local_revoked';
     if (revocationType === 'officially_revoked') {
       const officialConfirmation = body?.official_confirmation;
-      if (!officialConfirmation || typeof officialConfirmation !== 'string' || officialConfirmation.trim().length < 10) {
+      if (!officialConfirmation || typeof officialConfirmation !== 'string') {
         throw new HttpError(400,'الإلغاء الرسمي يتطلب تأكيداً موثوقاً من الهيئة (official_confirmation)');
+      }
+      // التحقق من تنسيق مرجع الهيئة: ZATCA-REV-YYYY-NNNNNN أو رقم مرجع رسمي مماثل
+      const zatcaRefPattern = /^ZATCA-REV-\d{4}-\d{6,}$/;
+      const officialRefPattern = /^[A-Z]{2,}-\d{4,}-\d{4,}$/;
+      const trimmed = officialConfirmation.trim();
+      if (!zatcaRefPattern.test(trimmed) && !officialRefPattern.test(trimmed)) {
+        throw new HttpError(400,'الإلغاء الرسمي يتطلب مرجعاً رسمياً من الهيئة (تنسيق: ZATCA-REV-YYYY-NNNNNN أو مرجع رسمي معتمد)');
       }
     }
 
@@ -825,7 +832,13 @@ route('POST','/api/compliance/certificate/migrate',async()=>{
     if(!profile)throw new HttpError(409,'لا يوجد ملف وحدة إصدار لإعادة تهيئته');
     if(!complianceSecretStore)throw new HttpError(503,'مخزن أسرار Windows DPAPI غير مهيأ');
 
-    // مسح جميع بيانات الامتثال
+    // التحقق من وجود مستندات تنظيمية معلقة لا يمكن استكمالها بعد إزالة الاعتماد
+    const pendingRegulatory = db.prepare("SELECT COUNT(*) n FROM regulatory_queue WHERE state IN ('sending','retry','blocked')").get().n;
+    if(pendingRegulatory > 0){
+      throw new HttpError(409, `يوجد ${pendingRegulatory} مستند(ات) تنظيمية معلقة (sending/retry/blocked) لا يمكن استكمالها بعد إزالة الاعتماد. أكمل أو أرشف هذه المستندات أولاً.`);
+    }
+
+    // مسح بيانات الاعتماد فقط (وليس الفواتير أو الطابور أو سجلات الإصدار)
     const keysToDelete = [
       'issuer_profile',
       'csid_compliance',
@@ -845,10 +858,7 @@ route('POST','/api/compliance/certificate/migrate',async()=>{
       for(const key of keysToDelete){
         db.prepare("DELETE FROM compliance_state WHERE key=?").run(key);
       }
-      // مسح طابور الامتثال
-      db.prepare("DELETE FROM regulatory_queue").run();
-      // مسح سجلات الاعتماد
-      db.prepare("DELETE FROM invoice_issue_requests WHERE operation IN ('invoice','credit_note','debit_note')").run();
+      // ملاحظة: لا نمسح regulatory_queue ولا invoice_issue_requests للحفاظ على السجلات التنظيمية
     });
 
     // مسح مخزن DPAPI
@@ -858,7 +868,7 @@ route('POST','/api/compliance/certificate/migrate',async()=>{
 
     appendAudit(db,{actor:user.id,event:'compliance.issuer_reinitialized',entity_type:'issuer_profile',entity_id:profile.local_id,details:{previous_profile:profile}});
 
-    return { ok: true, message: 'تمت إعادة تهيئة وحدة الإصدار؛ جميع بيانات الامتثال مسحت' };
+    return { ok: true, message: 'تمت إعادة تهيئة وحدة الإصدار؛ بيانات الاعتماد مسحت، السجلات التنظيمية محفوظة' };
   },{owner:true,external:true});
 
   // ---------- CSID Management (Task 08) ----------
@@ -938,12 +948,19 @@ route('POST','/api/compliance/certificate/migrate',async()=>{
     if(certStatus.revoked)throw new HttpError(409, `الشهادة ${certStatus.revocation_type === 'officially_revoked' ? 'ملغاة رسمياً' : 'ملغاة محلياً'}؛ لا يمكن تجديد شهادة ملغاة`);
     if(!certStatus.has_certificate)throw new HttpError(409,'لا توجد شهادة للتجديد');
 
-    // محاكاة تجديد الشهادة - في الواقع يتم إنشاء CSR جديد وإرسال للهيئة
+    // تجديد CSID يتطلب طلباً رسمياً للهيئة (ZATCA):
+    // 1. طلب التجديد عبر هذا المسار → حالة pending_csr
+    // 2. إنشاء CSR للتجديد عبر /api/compliance/csr/generate-renewal
+    // 3. تقديم CSR للهيئة (ZATCA) والحصول على شهادة مجددة
+    // 4. تثبيت الشهادة المجددة عبر /api/compliance/certificate/renew مع التحقق من تطابق المفتاح
+    // ملاحظة: التكامل الفعلي مع ZATCA يتطلب SDK/اتصال بالهيئة (غير متاح في بيئة الاختبار)
     const renewalData = {
       previous_csid: profile.official_identifier,
       requested_at: new Date().toISOString(),
       status: 'pending_csr',
-      message: 'تم طلب التجديد؛ يجب إنشاء CSR جديد وتقديمه للهيئة',
+      message: 'تم طلب التجديد؛ يجب إنشاء CSR للتجديد (/api/compliance/csr/generate-renewal) وتقديمه للهيئة (ZATCA) للحصول على شهادة مجددة',
+      requires_official_submission: true,
+      official_submission_note: 'يجب تقديم CSR للهيئة عبر القنوات الرسمية (ZATCA Portal/SDK) واستلام الشهادة المجددة قبل تثبيتها',
     };
     db.prepare("INSERT INTO compliance_state(key,value) VALUES('csid_renewal',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value").run(JSON.stringify(renewalData));
     appendAudit(db,{actor:user.id,event:'compliance.csid_renewal_requested',entity_type:'csid',entity_id:profile.local_id,details:{previous_csid:profile.official_identifier}});
@@ -1020,10 +1037,18 @@ route('POST','/api/compliance/csr/generate',async({body,user})=>{
     renewal.status = 'csr_submitted';
     renewal.csr_fingerprint = result.fingerprint;
     renewal.csr_submitted_at = new Date().toISOString();
+    renewal.official_submission_required = true;
+    renewal.official_submission_note = 'يجب تقديم هذا CSR للهيئة (ZATCA) عبر القنوات الرسمية (Portal/SDK) واستلام الشهادة المجددة';
     db.prepare("INSERT INTO compliance_state(key,value) VALUES('csid_renewal',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value").run(JSON.stringify(renewal));
     
-    appendAudit(db,{actor:user.id,event:'compliance.csr_renewal_generated',entity_type:'csr',entity_id:profile.local_id,details:{template:config.template}});
-    return { csrPem: result.csrPem, fingerprint: result.fingerprint, subject: result.subject };
+    appendAudit(db,{actor:user.id,event:'compliance.csr_renewal_generated',entity_type:'csr',entity_id:profile.local_id,details:{template:config.template,official_submission_required:true}});
+    return { 
+      csrPem: result.csrPem, 
+      fingerprint: result.fingerprint, 
+      subject: result.subject,
+      official_submission_required: true,
+      note: 'يجب تقديم CSR للهيئة (ZATCA) رسمياً واستلام الشهادة المجددة قبل التثبيت عبر /api/compliance/certificate/renew'
+    };
   },{owner:true,external:true});
 
   route('POST','/api/compliance/csr/verify',async({body,user})=>{

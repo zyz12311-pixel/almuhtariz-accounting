@@ -217,7 +217,7 @@ MIID3jCCA4SgAwIBAgITEQAAOAPF90Ajs/xcXwABAAA4AzAKBggqhkjOPQQDAjBiMRUwEwYKCZImiZPy
   // 19. إلغاء الشهادة رسمياً مع تأكيد من الهيئة
   const revokeOfficial = await call('POST', '/api/compliance/certificate/revoke', { 
     revocation_type: 'officially_revoked',
-    official_confirmation: 'ZATCA-REV-2024-001234: الهيئة العامة للزكاة والدخل تؤكد إلغاء الشهادة رقم TST-886431145-399999999900003'
+    official_confirmation: 'ZATCA-REV-2024-001234'
   }, cookie);
   assert.equal(revokeOfficial.st, 200, 'Official revoke failed: ' + JSON.stringify(revokeOfficial.j));
   assert.equal(revokeOfficial.j.ok, true);
