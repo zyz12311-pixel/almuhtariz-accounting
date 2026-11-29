@@ -25,12 +25,16 @@ async function sha256(xml){const {createHash}=await import('node:crypto');return
 
 export async function requestOnboarding({environment,stage,otp,csr,requestId,credentials,invoice,fetchImpl=globalThis.fetch}){
  if(!['simulation','production'].includes(environment))throw Error('اختر بيئة الربط');
- const paths={compliance:'/compliance',check:'/compliance/invoices',production:'/production/csids'};
+ const paths={compliance:'/compliance',check:'/compliance/invoices',production:'/production/csids',renewal:'/production/csids'};
  if(!Object.hasOwn(paths,stage))throw Error('مرحلة الربط غير صالحة');
  const headers={'Content-Type':'application/json','Accept':'application/json','Accept-Version':'V2','Accept-Language':'en'};
  let body;
- if(stage==='compliance'){
+ if(stage==='compliance'||stage==='renewal'){
   if(!/^\d{6}$/.test(otp)||!csr)throw Error('OTP وCSR مطلوبان');
+  if(stage==='renewal'){
+   if(credentials?.environment!==environment||!credentials.binarySecurityToken)throw Error('شهادة التشغيل الحالية لا تطابق البيئة');
+   headers.currentCSID=credentials.binarySecurityToken;
+  }
   headers.OTP=otp;body={csr:Buffer.from(csr,'utf8').toString('base64')};
  }else{
   if(!credentials?.binarySecurityToken||!credentials?.secret)throw Error('بيانات الامتثال غير مهيأة');
@@ -39,8 +43,8 @@ export async function requestOnboarding({environment,stage,otp,csr,requestId,cre
   if(stage==='production'&&!requestId)throw Error('معرف طلب الامتثال مطلوب');
   if(stage==='check'&&(!invoice?.uuid||!invoice?.invoiceHash||!invoice?.invoice))throw Error('مستند الامتثال غير مكتمل');
  }
- const response=await fetchImpl(BASES[environment]+paths[stage],{method:'POST',headers,body:JSON.stringify(body),signal:AbortSignal.timeout(30000)});
- if(!response.ok)throw Error('رفض طلب الربط: HTTP '+response.status);
+ const response=await fetchImpl(BASES[environment]+paths[stage],{method:stage==='renewal'?'PATCH':'POST',headers,body:JSON.stringify(body),redirect:'error',signal:AbortSignal.timeout(30000)});
+ if(!response.ok)throw Object.assign(new Error('رفض طلب الربط: HTTP '+response.status),{httpStatus:response.status});
  const result=await response.json();
  if(stage!=='check'&&(!result.binarySecurityToken||!result.secret||!result.requestID))throw Error('استجابة الشهادة غير مكتملة');
  return result;

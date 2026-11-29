@@ -168,6 +168,7 @@ function issueInvoiceAtomic(db, id) {
 }
 
 export function prepareComplianceIssue(db,id) { return tx(db,()=>{
+  if(db.prepare("SELECT 1 FROM compliance_state WHERE key='issuer_reset_pending'").get())throw Error('إعادة تهيئة وحدة الإصدار قيد التنفيذ');
   const inv=db.prepare('SELECT * FROM invoices WHERE id=?').get(id);
   if(!inv||inv.status!=='draft')throw Error('الفاتورة ليست مسودة');
   const existing=db.prepare('SELECT * FROM regulatory_queue WHERE invoice_id=?').get(id);
