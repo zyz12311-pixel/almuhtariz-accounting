@@ -21,10 +21,14 @@ try {
     if ((Get-FileHash -LiteralPath $localArchive -Algorithm SHA256).Hash -ne $expected) {
         throw 'The SDK archive changed before extraction'
     }
-    Expand-Archive -LiteralPath $localArchive -DestinationPath (Join-Path $temporary 'extracted')
-    $source = Join-Path $temporary 'extracted/zatca-einvoicing-sdk-Java-238-R3.4.8'
-    & (Join-Path $PSScriptRoot 'stage-official-sdk.ps1') -SdkHome $source -Stage $temporary
-    $staged = Join-Path $temporary 'runtime/zatca-sdk'
+    $staged = Join-Path $temporary 'sdk'
+    New-Item -ItemType Directory -Path $staged | Out-Null
+    $tar = Join-Path $env:SystemRoot 'System32/tar.exe'
+    & $tar -xf $localArchive -C $staged --strip-components 1
+    if ($LASTEXITCODE -ne 0) { throw 'Unable to extract the ZATCA SDK archive' }
+    if (!(Test-Path -LiteralPath (Join-Path $staged 'Apps/zatca-einvoicing-sdk-238-R3.4.8.jar'))) {
+        throw 'The extracted SDK is missing its executable JAR'
+    }
     Set-Content -LiteralPath (Join-Path $staged '.archive-sha256') -Value $expected -Encoding Ascii
     [IO.Directory]::Move($staged, $target)
 } finally {
