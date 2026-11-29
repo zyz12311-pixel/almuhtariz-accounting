@@ -133,7 +133,8 @@ export function createApp({ dbFile, licensePath, tls, complianceIssuance = null,
         throw new HttpError(400, 'الشهادة والمفتاح المطابقان غير مهيأين لوحدة الإصدار المحلية');
       }
       const credentials = await complianceSecretStore.load();
-      const signed = await signInvoiceXml({
+      const { signWithOfficialSdk } = await import('./zatca/runtime-sdk.js');
+      const signed = await signWithOfficialSdk({
         invoiceXml,
         privateKeyPem: credentials.private_key_pem,
         certificatePem: credentials.certificate_pem,
@@ -152,9 +153,9 @@ export function createApp({ dbFile, licensePath, tls, complianceIssuance = null,
       }
       return { xml: result.xml, qr: result.qr, invoiceHash: result.hash, invoiceId: result.invoiceId };
     };
-    const validateXml = async (xml, { operation }) => {
+    const validateXml = async (xml, options) => {
       const { validateWithOfficialSdk } = await import('./zatca/runtime-sdk.js');
-      return validateWithOfficialSdk(xml, { operation });
+      return validateWithOfficialSdk(xml, options);
     };
     const transport = {async submit(request){
       const environment=getSetting(db,'compliance').mode;
@@ -356,8 +357,8 @@ export function createApp({ dbFile, licensePath, tls, complianceIssuance = null,
         if(!profile?.company_vat_matches||stored?.issuer_id!==profile.local_id||credential?.environment!==body.mode||!credential?.binarySecurityToken||!credential?.secret||!['388:01','381:01','383:01','388:02','381:02','383:02'].every(k=>checks[k]?.passed&&checks[k]?.requestID===stored.compliance_credential?.requestID))throw new HttpError(409,'أكمل تسجيل الوحدة وفحوصات الامتثال وشهادة التشغيل المطابقة');
         const cert=await storedCredentialState(profile.local_id);
         if(!cert.issuer_matches||!cert.has_certificate||!cert.has_private_key||!(Date.parse(cert.certificate_expires_at)>Date.now()))throw new HttpError(409,'الشهادة أو المفتاح أو إعداد SDK غير جاهز');
-        const {checkOfficialSdkConfiguration}=await import('./zatca/runtime-sdk.js');
-        try{await checkOfficialSdkConfiguration();}catch(error){throw new HttpError(409,'إعداد SDK غير جاهز: '+error.message);}
+        const {checkOfficialSdkConfiguration,getOfficialSdkRuntime}=await import('./zatca/runtime-sdk.js');
+        try{await getOfficialSdkRuntime();if(process.env.ZATCA_SDK_COMMAND_CONFIG)await checkOfficialSdkConfiguration();}catch(error){throw new HttpError(409,'إعداد SDK غير جاهز: '+error.message);}
       }
     }
     if (params.g === 'company') {
@@ -837,20 +838,30 @@ route('POST','/api/compliance/certificate/migrate',async()=>{
       if(typeof body.xml!=='string'||!body.xml.trim()||Buffer.byteLength(body.xml)>2000000)throw new HttpError(400,'ملف XML للامتثال مطلوب');
       const {DOMParser}=await import('@xmldom/xmldom');
       if(/<!DOCTYPE|<!ENTITY/i.test(body.xml))throw new HttpError(400,'XML غير صالح');
-      const signed=await signInvoiceXml({invoiceXml:body.xml,privateKeyPem:stored.private_key_pem,certificatePem:stored.certificate_pem});
+      const {signWithOfficialSdk}=await import('./zatca/runtime-sdk.js');
+      const signed=await signWithOfficialSdk({invoiceXml:body.xml,privateKeyPem:stored.private_key_pem,certificatePem:stored.certificate_pem});
       const doc=new DOMParser().parseFromString(signed.xml,'application/xml');
       const ns='urn:oasis:names:specification:ubl:schema:xsd:CommonBasicComponents-2';
       const type=doc.getElementsByTagNameNS(ns,'InvoiceTypeCode').item(0);
       const uuid=doc.getElementsByTagNameNS(ns,'UUID').item(0)?.textContent?.trim();
       const key=type?.textContent?.trim()+':'+type?.getAttribute('name')?.slice(0,2);
       if(!uuid||!['388:01','381:01','383:01','388:02','381:02','383:02'].includes(key))throw new HttpError(400,'نوع مستند الامتثال غير صالح');
+      const checks=JSON.parse(complianceValue('onboarding_checks')||'{}');
+      const order=['388:01','381:01','383:01','388:02','381:02','383:02'];
+      const previous=checks[order[order.indexOf(key)-1]];
+      const {INIT_HASH}=await import('./core.js');
+      const expectedPih=key==='388:01'?INIT_HASH:
+        previous?.passed&&previous.requestID===credentials.requestID?previous.invoiceHash:null;
+      if(!expectedPih)throw new HttpError(409,'تحقق من العينة السابقة أولاً لإثبات تسلسل البصمات');
       const {validateWithOfficialSdk}=await import('./zatca/runtime-sdk.js');
-      await validateWithOfficialSdk(signed.xml,{operation:'onboarding-check'});
+      await validateWithOfficialSdk(signed.xml,{operation:'onboarding-check',expectedPih});
       const result=await requestOnboarding({environment,stage:'check',credentials,invoice:{uuid,invoiceHash:signed.invoiceHash,invoice:Buffer.from(signed.xml,'utf8').toString('base64')}});
       const validation=result.validationResults;
       const passed=['PASS','WARNING'].includes(validation?.status)&&Array.isArray(validation?.errorMessages)&&validation.errorMessages.length===0&&(key.endsWith(':01')?result.clearanceStatus==='CLEARED':result.reportingStatus==='REPORTED');
-      const checks=JSON.parse(complianceValue('onboarding_checks')||'{}');
-      checks[key]={requestID:credentials.requestID,passed,checked_at:new Date().toISOString(),status:validation?.status||'UNKNOWN'};
+      if(checks[key]?.invoiceHash!==signed.invoiceHash){
+        for(const later of order.slice(order.indexOf(key)+1))delete checks[later];
+      }
+      checks[key]={requestID:credentials.requestID,passed,invoiceHash:signed.invoiceHash,checked_at:new Date().toISOString(),status:validation?.status||'UNKNOWN'};
       db.prepare("INSERT INTO compliance_state(key,value) VALUES('onboarding_checks',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value").run(JSON.stringify(checks));
       return {key,passed,checks};
     });

@@ -1,24 +1,29 @@
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import { createHash } from 'node:crypto';
+import { createHash, createPrivateKey, createPublicKey, X509Certificate } from 'node:crypto';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { fileURLToPath } from 'node:url';
 import { parseSdkResult } from './sdk-result.js';
 
 const run = promisify(execFile);
+export async function getOfficialSdkRuntime() {
+  const sdk = path.resolve(process.env.ZATCA_SDK_HOME || fileURLToPath(new URL('../../runtime/zatca-sdk/', import.meta.url)));
+  const cwd = path.join(sdk, 'Apps');
+  const jar = path.join(cwd, 'zatca-einvoicing-sdk-238-R3.4.8.jar');
+  const executable = process.env.ZATCA_JAVA || fileURLToPath(new URL('../../runtime/java/bin/java.exe', import.meta.url));
+  const defaults = JSON.parse(await fs.readFile(path.join(sdk, 'Configuration', 'defaults.json'), 'utf8'));
+  const sdkSettings = Object.fromEntries(Object.entries(defaults).map(([key, value]) => [key, path.resolve(cwd, value)]));
+  await Promise.all([executable, jar, ...Object.values(sdkSettings)].map(file => fs.access(file)));
+  return { executable, cwd, javaArguments: ['-Dfile.encoding=UTF-8', '-jar', jar], sdkSettings };
+}
+
 export async function checkOfficialSdkConfiguration() {
   const configPath = process.env.ZATCA_SDK_COMMAND_CONFIG;
   if (!configPath) {
-    const sdk = path.resolve(process.env.ZATCA_SDK_HOME || fileURLToPath(new URL('../../runtime/zatca-sdk/', import.meta.url)));
-    const cwd = path.join(sdk, 'Apps');
-    const jar = path.join(cwd, 'zatca-einvoicing-sdk-238-R3.4.8.jar');
-    const executable = process.env.ZATCA_JAVA || fileURLToPath(new URL('../../runtime/java/bin/java.exe', import.meta.url));
-    const defaults = JSON.parse(await fs.readFile(path.join(sdk, 'Configuration', 'defaults.json'), 'utf8'));
-    const sdkSettings = Object.fromEntries(Object.entries(defaults).map(([key, value]) => [key, path.resolve(cwd, value)]));
-    await Promise.all([executable, jar, ...Object.values(sdkSettings)].map(file => fs.access(file)));
-    return { executable, cwd, arguments: ['-Dfile.encoding=UTF-8', '-jar', jar, '-validate', '-invoice', '{invoice}'], sdkSettings };
+    const runtime = await getOfficialSdkRuntime();
+    return { ...runtime, arguments: [...runtime.javaArguments, '-validate', '-invoice', '{invoice}'] };
   }
   if (!path.isAbsolute(configPath)) throw new Error('اضبط ZATCA_SDK_COMMAND_CONFIG على مسار إعداد SDK الرسمي');
   const config = JSON.parse(await fs.readFile(configPath, 'utf8'));
@@ -31,7 +36,7 @@ export async function checkOfficialSdkConfiguration() {
   if(config.sdkConfig)await fs.access(config.sdkConfig);
   return config;
 }
-export async function validateWithOfficialSdk(xml, { operation } = {}) {
+export async function validateWithOfficialSdk(xml, { operation, expectedPih } = {}) {
   const config = await checkOfficialSdkConfiguration();
   const env = { ...process.env };
   if (config.sdkConfig) {
@@ -40,9 +45,15 @@ export async function validateWithOfficialSdk(xml, { operation } = {}) {
   }
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'almuhtariz-sdk-'));
   try {
-    if (config.sdkSettings) {
+    const sdkSettings = config.sdkSettings || (expectedPih && config.sdkConfig
+      ? JSON.parse(await fs.readFile(config.sdkConfig, 'utf8')) : null);
+    if (sdkSettings) {
+      if (expectedPih) {
+        sdkSettings.pihPath = path.join(dir, 'pih.txt');
+        await fs.writeFile(sdkSettings.pihPath, expectedPih, { mode: 0o600 });
+      }
       env.SDK_CONFIG = path.join(dir, 'config.json');
-      await fs.writeFile(env.SDK_CONFIG, JSON.stringify(config.sdkSettings), { mode: 0o600 });
+      await fs.writeFile(env.SDK_CONFIG, JSON.stringify(sdkSettings), { mode: 0o600 });
     }
     const invoice = path.join(dir, 'invoice.xml');
     const bytes = Buffer.from(xml, 'utf8');
@@ -50,8 +61,50 @@ export async function validateWithOfficialSdk(xml, { operation } = {}) {
     const args = config.arguments.map(a => a.replaceAll('{invoice}', invoice));
     const result = await run(config.executable, args, { cwd: config.cwd || path.dirname(config.executable), env, encoding: 'utf8', shell: false, timeout: 60000, maxBuffer: 8 * 1024 * 1024, windowsHide: true });
     const validation = parseSdkResult(result.stdout + '\n' + result.stderr, { exitCode: 0 });
-    if (!validation.passed || !(await fs.readFile(invoice)).equals(bytes)) throw new Error('فشل التحقق الرسمي من XML');
+    if (!validation.passed) {
+      const issues = [...validation.checks.filter(check => check.result === 'FAILED').map(check => check.check),
+        ...validation.codes.filter(code => /^[a-z0-9_.-]{1,80}$/i.test(code))];
+      throw new Error('فشل التحقق الرسمي من XML' + (issues.length ? ': ' + issues.join(', ') : ''));
+    }
+    if (!(await fs.readFile(invoice)).equals(bytes)) throw new Error('غيّر SDK ملف XML أثناء التحقق');
     return { ...validation, xmlSha256: createHash('sha256').update(bytes).digest('base64'), operation, validatedAt: new Date().toISOString() };
+  } finally {
+    await fs.rm(dir, { recursive: true, force: true });
+  }
+}
+
+export async function signWithOfficialSdk({ invoiceXml, privateKeyPem, certificatePem }) {
+  const runtime = await getOfficialSdkRuntime();
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'almuhtariz-sdk-sign-'));
+  try {
+    const invoice = path.join(dir, 'invoice.xml');
+    const signed = path.join(dir, 'signed.xml');
+    const sdkConfig = path.join(dir, 'config.json');
+    const certPath = path.join(dir, 'certificate.pem');
+    const privateKeyPath = path.join(dir, 'private-key.pem');
+    const stripPem = pem => pem.replace(/^-----[^\r\n]+-----$/gm, '').replace(/\s+/g, '');
+    const key = privateKeyPem.startsWith('-----') ? createPrivateKey(privateKeyPem)
+      : createPrivateKey({ key: Buffer.from(stripPem(privateKeyPem), 'base64'), format: 'der', type: 'sec1' });
+    const certificate = new X509Certificate(Buffer.from(stripPem(certificatePem), 'base64'));
+    if (!createPublicKey(key).equals(certificate.publicKey)) throw new Error('الشهادة لا تطابق مفتاح الوحدة');
+    if (Date.parse(certificate.validFrom) > Date.now() || Date.parse(certificate.validTo) <= Date.now()) {
+      throw new Error('الشهادة خارج فترة صلاحيتها');
+    }
+    const options = { mode: 0o600 };
+    await Promise.all([
+      fs.writeFile(invoice, invoiceXml, options),
+      fs.writeFile(certPath, stripPem(certificatePem), options),
+      fs.writeFile(privateKeyPath, key.export({ format: 'der', type: 'sec1' }).toString('base64'), options),
+      fs.writeFile(sdkConfig, JSON.stringify({ ...runtime.sdkSettings, certPath, privateKeyPath }), options),
+    ]);
+    const args = [...runtime.javaArguments, '-sign', '-invoice', invoice, '-signedInvoice', signed];
+    const result = await run(runtime.executable, args, {
+      cwd: runtime.cwd, env: { ...process.env, SDK_CONFIG: sdkConfig },
+      encoding: 'utf8', shell: false, timeout: 60000, maxBuffer: 8 * 1024 * 1024, windowsHide: true,
+    });
+    const invoiceHash = (result.stdout + '\n' + result.stderr).match(/INVOICE HASH\s*=\s*([A-Za-z0-9+/=]+)/)?.[1];
+    if (!invoiceHash || Buffer.from(invoiceHash, 'base64').length !== 32) throw new Error('لم يُرجع SDK بصمة فاتورة صالحة');
+    return { xml: await fs.readFile(signed, 'utf8'), invoiceHash };
   } finally {
     await fs.rm(dir, { recursive: true, force: true });
   }

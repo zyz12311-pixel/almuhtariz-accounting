@@ -29,9 +29,13 @@ const verify=spawnSync(java,['-cp',verifyClasspath,'VerifyXades',path.resolve(si
 assert.equal(verify.status,0,`Independent XAdES verification failed: ${verify.stdout||''} ${verify.stderr||''}`);
 
 const tamperedOutput=signedOutputFile+'.tampered.xml';
-fs.writeFileSync(tamperedOutput,result.xml.replace('23.00','230.00'),'utf8');
+const tamperedXml = result.xml.replace(/(<cbc:PayableAmount\b[^>]*>)([0-9]+(?:\.[0-9]+)?)(<\/cbc:PayableAmount>)/,
+  (_, opening, amount, closing) => opening + (Number(amount) + 1).toFixed(2) + closing);
+assert.notEqual(tamperedXml, result.xml, 'Fixture must include a payable amount to tamper with');
+fs.writeFileSync(tamperedOutput, tamperedXml, 'utf8');
 const tampered=spawnSync(java,['-cp',verifyClasspath,'VerifyXades',path.resolve(tamperedOutput)],{encoding:'utf8',shell:false,windowsHide:true,timeout:60000});
-assert.notEqual(tampered.status,0,'Tampered signed XML must be rejected');
+assert.ifError(tampered.error);
+assert.ok(tampered.status > 0,'Tampered signed XML must be rejected');
 fs.unlinkSync(tamperedOutput);
 
 console.log(`PASS: independent XMLDSig/XAdES verification and tamper rejection (${result.invoiceHash})`);

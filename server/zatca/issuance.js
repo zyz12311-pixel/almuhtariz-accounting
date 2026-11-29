@@ -88,7 +88,8 @@ export function createComplianceIssuance(dependencies) {
   }
 
   async function finalizeAcceptedClearance(db, id, xml) {
-    assertValidation(xml, await validateXml(xml, { operation: 'clearance-response' }));
+    const invoice = db.prepare('SELECT pih FROM invoices WHERE id=?').get(id);
+    assertValidation(xml, await validateXml(xml, { operation: 'clearance-response', expectedPih: invoice?.pih }));
     try {
       finalizeComplianceIssue(db, id, { documentKind: 'cleared_xml', content: xml });
     } catch (error) {
@@ -99,13 +100,13 @@ export function createComplianceIssuance(dependencies) {
 
   async function finalizeArchivedSimplified(db, id) {
     const archived = db.prepare("SELECT content,sha256 FROM invoice_documents WHERE invoice_id=? AND kind='signed_xml'").get(id);
-    const invoice=db.prepare('SELECT qr FROM invoices WHERE id=?').get(id);
+    const invoice=db.prepare('SELECT qr,pih FROM invoices WHERE id=?').get(id);
     if (!archived || xmlDigest(archived.content) !== archived.sha256 || !invoice?.qr ||
         extractZatcaQr(archived.content) !== invoice.qr) {
       throw new Error('ملف XML الموقع أو QR النهائي غير مكتمل');
     }
     try {
-      assertValidation(archived.content, await validateXml(archived.content, { operation: 'simplified-reporting' }));
+      assertValidation(archived.content, await validateXml(archived.content, { operation: 'simplified-reporting', expectedPih: invoice.pih }));
     } catch (error) {
       releaseComplianceWork(db,id,{state:'blocked',reason:error.message});
       throw error;
@@ -159,7 +160,7 @@ export function createComplianceIssuance(dependencies) {
         if (!signed || typeof signed.xml !== 'string' || !signed.xml || signed.invoiceHash !== prepared.hash || typeof signed.qr !== 'string' || !signed.qr) {
           throw new Error('نتيجة التوقيع لا تطابق بصمة المرشح أو لا تتضمن QR');
         }
-        assertValidation(signed.xml, await validateXml(signed.xml, { operation: 'simplified-reporting' }));
+        assertValidation(signed.xml, await validateXml(signed.xml, { operation: 'simplified-reporting', expectedPih: claimed.invoice.pih }));
         if (extractZatcaQr(signed.xml) !== signed.qr) throw new Error('رمز QR لا يطابق XML الموقع النهائي');
       } catch (error) {
         releaseComplianceWork(db, invoiceId, { state: 'blocked', reason: error.message });
@@ -176,7 +177,7 @@ export function createComplianceIssuance(dependencies) {
 
     let officialValidation;
     try {
-      officialValidation = assertValidation(claimed.candidate.content, await validateXml(claimed.candidate.content, { operation: 'standard-clearance' }));
+      officialValidation = assertValidation(claimed.candidate.content, await validateXml(claimed.candidate.content, { operation: 'standard-clearance', expectedPih: claimed.invoice.pih }));
     } catch (error) {
       releaseComplianceWork(db, invoiceId, { state: 'blocked', reason: error.message });
       throw error;
@@ -270,7 +271,7 @@ export function createComplianceIssuance(dependencies) {
       }
       let officialValidation;
       try {
-        officialValidation = assertValidation(signed.content, await validateXml(signed.content, { operation: 'simplified-reporting' }));
+        officialValidation = assertValidation(signed.content, await validateXml(signed.content, { operation: 'simplified-reporting', expectedPih: claimed.invoice.pih }));
       } catch (error) {
         releaseComplianceWork(db, invoiceId, { state: 'blocked', reason: error.message });
         throw error;

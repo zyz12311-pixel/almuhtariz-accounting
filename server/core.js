@@ -83,8 +83,9 @@ function insertInvoice(db, o) {
   if(o.party_id&&(!party||!['customer','both'].includes(party.kind)))throw Error('اختر عميلًا صالحًا لفاتورة البيع');
   const kind=o.invoice_kind||(party&&(party.vat_number||party.entity_type==='business')?'standard':'simplified');
   if(!['standard','simplified'].includes(kind))throw Error('نوع الفاتورة غير صالح');
-  const documentCode = o.document_code || (kind === 'simplified' ? '389' : o.type);
-  db.prepare('UPDATE invoices SET invoice_kind=?,document_code=?,supply_date=?,environment=? WHERE id=?').run(kind,documentCode,o.supply_date||null,getSetting(db,'compliance').mode,id);
+  const environment = getSetting(db,'compliance').mode;
+  const documentCode = o.document_code || (kind === 'simplified' && environment === 'development' ? '389' : o.type);
+  db.prepare('UPDATE invoices SET invoice_kind=?,document_code=?,supply_date=?,environment=? WHERE id=?').run(kind,documentCode,o.supply_date||null,environment,id);
   const st=db.prepare('INSERT INTO invoice_lines(invoice_id,line_no,description,qty,unit_price,vat_rate,net,vat,total,tax_category,exemption_code,exemption_reason,unit_code,item_id,stock_qty_micro,unit_factor_micro,unit_name,warehouse_id,list_price,discount_rate,tracking_json) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)');
   for(const l of o.lines)st.run(id,l.line_no,l.description,l.qty,l.unit_price,l.vat_rate,l.net,l.vat,l.total,l.tax_category,l.exemption_code,l.exemption_reason,l.unit_code,l.item_id||null,l.stock_qty_micro||0,l.unit_factor_micro||1000000,l.unit_name||'',l.warehouse_id||null,l.list_price??l.unit_price,l.discount_rate||0,JSON.stringify(l.tracking||[]));
   for(const g of taxes)db.prepare('INSERT INTO invoice_tax_totals VALUES(?,?,?,?,?,?,?)').run(id,g.tax_category,g.vat_rate,g.exemption_code,g.exemption_reason,g.taxable,g.vat);
@@ -224,7 +225,8 @@ export function prepareComplianceIssue(db,id) { return tx(db,()=>{
   const {date,time}=nowRiyadh(),icv=egsChain.icv+1,pih=egsChain.last_hash;
   const taxes=db.prepare('SELECT * FROM invoice_tax_totals WHERE invoice_id=? ORDER BY tax_category,vat_rate,exemption_code').all(id);
   const reference=inv.ref_invoice_id?db.prepare('SELECT number FROM invoices WHERE id=?').get(inv.ref_invoice_id)?.number:null;
-  const document={...inv,number,issue_date:date,issue_time:time,icv,pih,ref_number:reference,lines};
+  const documentCode = issuanceEnvironment !== 'development' && inv.invoice_kind === 'simplified' && inv.document_code === '389' ? '388' : inv.document_code;
+  const document={...inv,document_code:documentCode,number,issue_date:date,issue_time:time,icv,pih,ref_number:reference,lines};
   const hash=(issuanceEnvironment==='development'?candidateHash:regulatoryCandidateHash)({invoice:document,company,buyer,taxes});
   const xml=buildInvoiceXml({invoice:document,company,buyer,taxes,includeQr:false});
   const due=resolveInvoiceDue(date,inv.payment_terms_days,inv.due_date),operation=inv.invoice_kind==='standard'?'clearance':'reporting',createdAt=new Date(now).toISOString();
@@ -237,8 +239,8 @@ export function prepareComplianceIssue(db,id) { return tx(db,()=>{
     db.prepare('UPDATE chain SET icv=?,last_hash=? WHERE branch_id=?').run(icv,hash,inv.branch_id);
   }
   db.prepare("INSERT INTO compliance_state(key,value) VALUES('last_issue_utc',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value").run(new Date(now).toISOString());
-  db.prepare('UPDATE invoices SET number=?,issue_date=?,issue_time=?,icv=?,pih=?,hash=?,qr=NULL,due_date=?,payment_terms_days=?,environment=?,issuer_profile_id=? WHERE id=?')
-    .run(number,date,time,icv,pih,hash,due.due_date,due.payment_terms_days,issuanceEnvironment,issuerProfileId,id);
+  db.prepare('UPDATE invoices SET number=?,issue_date=?,issue_time=?,icv=?,pih=?,hash=?,qr=NULL,due_date=?,payment_terms_days=?,environment=?,issuer_profile_id=?,document_code=? WHERE id=?')
+    .run(number,date,time,icv,pih,hash,due.due_date,due.payment_terms_days,issuanceEnvironment,issuerProfileId,documentCode,id);
   return {id:Number(id),operation,state:'ready',invoice:{...document,due_date:due.due_date,payment_terms_days:due.payment_terms_days},company,buyer,xml,hash,uuid:inv.uuid,number};
 });}
 
@@ -420,10 +422,10 @@ export const remainingQty = (db, invId) => db.prepare(`
 // إشعار دائن كامل أو جزئي. body.lines = [{line_no, qty}] وإن غابت فالمتبقي كله.
 export const createCreditNote = (db, user, origId, b) => tx(db, () => {
   const o = db.prepare('SELECT * FROM invoices WHERE id=?').get(origId);
-  const isStandard = o.invoice_kind === 'standard';
+  const isStandard = o?.invoice_kind === 'standard';
   const validOriginal = isStandard 
-    ? (o.type === '388' && o.document_code === '388')
-    : (o.type === '388' && o.document_code === '389');
+    ? (o?.type === '388' && o.document_code === '388')
+    : (o?.type === '388' && ['388','389'].includes(o.document_code));
   if (!o || o.status !== 'issued' || !validOriginal) throw new Error('يمكن إصدار إشعار دائن لفاتورة صادرة فقط');
   if (!String(b.reason || '').trim()) throw new Error('سبب الإشعار مطلوب');
   const rem = Object.fromEntries(remainingQty(db, origId).map(r => [r.line_no, r.remaining]));
