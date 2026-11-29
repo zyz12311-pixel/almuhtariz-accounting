@@ -72,8 +72,8 @@ export function createApp({ dbFile, licensePath, tls, complianceIssuance = null,
   const legacyComplianceCredentials=()=>{const settings=getSetting(db,'compliance');return {certificatePem:settings.certificate_pem||'',privateKeyPem:settings.private_key_pem||''};};
   const legacyComplianceCredentialsExist=()=>{const credentials=legacyComplianceCredentials();return Boolean(credentials.certificatePem||credentials.privateKeyPem);};
   const storedCredentialState=async issuerId=>{
-    if(!complianceSecretStore)return{available:false,issuer_matches:false,has_private_key:false,has_certificate:false,certificate_expires_at:null};
-    if(!complianceSecretStore.has())return{available:true,issuer_matches:false,has_private_key:false,has_certificate:false,certificate_expires_at:null};
+    if(!complianceSecretStore)return{available:false,issuer_matches:false,has_private_key:false,has_certificate:false,certificate_expires_at:null,revoked:false,revocation_type:null,revoked_at:null};
+    if(!complianceSecretStore.has())return{available:true,issuer_matches:false,has_private_key:false,has_certificate:false,certificate_expires_at:null,revoked:false,revocation_type:null,revoked_at:null};
     const stored=await complianceSecretStore.load();
     let certificate_expires_at = null;
     if(stored.certificate_pem){
@@ -88,6 +88,9 @@ export function createApp({ dbFile, licensePath, tls, complianceIssuance = null,
       has_private_key:Boolean(stored.private_key_pem),
       has_certificate:Boolean(stored.certificate_pem),
       certificate_expires_at,
+      revoked: stored.certificate_revoked === true,
+      revocation_type: stored.revocation_type || null,
+      revoked_at: stored.revoked_at || null,
     };
   };
   const route = (m, p, fn, o = {}) => routes.push({ m, re: new RegExp('^' + p.replace(/:(\w+)/g, '(?<$1>[^/]+)') + '$'), fn, ...o });
@@ -114,6 +117,7 @@ export function createApp({ dbFile, licensePath, tls, complianceIssuance = null,
 
   // ---------- Compliance issuance wiring ----------
   let complianceIssuanceInstance = null;
+  const complianceIssuanceProvided = Boolean(complianceIssuance);
   if (complianceIssuance) {
     // Use provided compliance issuance (e.g., for testing with mock transport)
     complianceIssuanceInstance = complianceIssuance;
@@ -124,6 +128,9 @@ export function createApp({ dbFile, licensePath, tls, complianceIssuance = null,
       const stored = await storedCredentialState(profile.local_id);
       if (!stored.issuer_matches || !stored.has_certificate || !stored.has_private_key) {
         throw new HttpError(400, 'الشهادة والمفتاح المطابقان غير مهيأين لوحدة الإصدار المحلية');
+      }
+      if (stored.revoked) {
+        throw new HttpError(409, `الشهادة ${stored.revocation_type === 'officially_revoked' ? 'ملغاة رسمياً' : 'ملغاة محلياً'}؛ لا يمكن إصدار فواتير جديدة`);
       }
       const credentials = await complianceSecretStore.load();
       const signed = await signInvoiceXml({
@@ -178,6 +185,7 @@ export function createApp({ dbFile, licensePath, tls, complianceIssuance = null,
       const profile = issuerProfile();
       if (!profile) return { state: 'unconfigured', expiresAt: null, message: 'ملف وحدة الإصدار غير مهيأ' };
       const stored = await storedCredentialState(profile.local_id);
+      if (stored.revoked) return { state: 'revoked', expiresAt: stored.certificate_expires_at, message: `الشهادة ${stored.revocation_type === 'officially_revoked' ? 'ملغاة رسمياً' : 'ملغاة محلياً'}` };
       if (!stored.has_certificate || !stored.has_private_key) return { state: 'missing', expiresAt: null, message: 'الشهادة أو المفتاح غير مهيأ' };
       return { state: 'valid', expiresAt: stored.certificate_expires_at, message: 'الشهادة والمفتاح مهيأان محلياً' };
     };
@@ -505,25 +513,39 @@ export function createApp({ dbFile, licensePath, tls, complianceIssuance = null,
   },{owner:true});
 
   // ---------- الفواتير ----------
+  const isComplianceConfigured = () => {
+    // If complianceIssuance was explicitly provided (e.g., for testing), use it
+    if (complianceIssuanceProvided) return true;
+    const profile = issuerProfile();
+    if (!profile) return false;
+    // Check if we have a valid certificate in DPAPI
+    if (complianceSecretStore && complianceSecretStore.has()) {
+      // For now, just check if issuer profile exists and compliance mode is not 'local'
+      const mode = getSetting(db, 'compliance').mode;
+      return mode !== 'local'; // Only use compliance flow for development/production modes
+    }
+    return false;
+  };
+
   route('GET', '/api/invoices', () => db.prepare(`SELECT i.id,i.number,i.type,i.document_code,i.invoice_kind,i.environment,i.status,i.issue_date,i.total,p.name_ar party FROM invoices i
     LEFT JOIN parties p ON p.id=i.party_id ORDER BY i.id DESC`).all().map(r => ({ ...r, total: fromCents(r.total) })));
   route('POST', '/api/invoices', ({ body, user }) => {
-    if(complianceIssuance&&!body.draft){
+    if(complianceIssuanceInstance && !body.draft && isComplianceConfigured()){
       const request=createIdempotentIssueRequest(db,user.id,'invoice',body.request_id,body,()=>createInvoice(db,user.id,{...body,draft:true}));
-      return complianceIssuance.issue(db,request.id).then(result=>({...result,replayed:request.replayed||result.replayed}));
+      return complianceIssuanceInstance.issue(db,request.id).then(result=>({...result,replayed:request.replayed||result.replayed}));
     }
     return {id:createInvoice(db,user.id,body)};
-  },{external:Boolean(complianceIssuance)});
+  },{external:Boolean(complianceIssuanceInstance)});
   route('GET', '/api/invoices/:id', ({ params,user }) => { const i = getInvoice(db, params.id); need(i, 'غير موجودة'); if(user.role==='staff'&&Number(i.created_by)!==user.id)throw new HttpError(403,'يمكنك عرض مبيعاتك فقط');return i; },{cashier:true});
-  route('POST', '/api/invoices/:id/issue', ({ params }) => complianceIssuance?complianceIssuance.issue(db,Number(params.id)):{id:issueInvoice(db,Number(params.id))},{external:Boolean(complianceIssuance)});
+  route('POST', '/api/invoices/:id/issue', ({ params }) => complianceIssuanceInstance && isComplianceConfigured()?complianceIssuanceInstance.issue(db,Number(params.id)):{id:issueInvoice(db,Number(params.id))},{external:Boolean(complianceIssuanceInstance)});
   route('POST', '/api/invoices/:id/credit-note', ({ params, body, user }) => {
-    if(complianceIssuance){
+    if(complianceIssuanceInstance && isComplianceConfigured()){
       const requestId = body.request_id || crypto.randomUUID();
       const request=createIdempotentIssueRequest(db,user.id,'credit_note',requestId,{original_id:Number(params.id),...body},()=>createCreditNote(db,user.id,Number(params.id),{...body,deferIssue:true}));
-      return complianceIssuance.issue(db,request.id).then(result=>({...result,replayed:request.replayed||result.replayed}));
+      return complianceIssuanceInstance.issue(db,request.id).then(result=>({...result,replayed:request.replayed||result.replayed}));
     }
     return {id:createCreditNote(db,user.id,Number(params.id),body)};
-  }, { accountant: true,external:Boolean(complianceIssuance) });
+  }, { accountant: true,external:Boolean(complianceIssuanceInstance) });
   route('GET', '/api/cost-centers', () => listCostCenters(db), { accountant: true });
   route('POST', '/api/cost-centers', ({ body, user }) => createCostCenter(db, body), { accountant: true });
   route('PUT', '/api/cost-centers/:id', ({ params, body }) => updateCostCenter(db, Number(params.id), body), { accountant: true });
@@ -595,13 +617,13 @@ export function createApp({ dbFile, licensePath, tls, complianceIssuance = null,
   route('GET','/api/compliance/audit',()=>db.prepare('SELECT id,actor_id,event,entity_type,entity_id,hash,created_at FROM audit_events ORDER BY id DESC').all(),{owner:true});
   route('GET','/api/invoices/:id/xml',({params})=>{const d=db.prepare("SELECT d.content FROM invoice_documents d JOIN invoices i ON i.id=d.invoice_id WHERE d.invoice_id=? AND i.status='issued' AND d.kind IN ('signed_xml','cleared_xml') ORDER BY CASE d.kind WHEN 'cleared_xml' THEN 0 ELSE 1 END LIMIT 1").get(params.id);need(d,'لا يوجد XML نهائي مؤرشف لهذا المستند');return {content:d.content};},{accountant:true});
   route('POST','/api/invoices/:id/debit-note',({params,user,body})=>{
-    if(complianceIssuance){
+    if(complianceIssuanceInstance && isComplianceConfigured()){
       const requestId = body.request_id || crypto.randomUUID();
       const request=createIdempotentIssueRequest(db,user.id,'debit_note',requestId,{original_id:Number(params.id),...body},()=>createDebitNote(db,user.id,Number(params.id),{...body,deferIssue:true}));
-      return complianceIssuance.issue(db,request.id).then(result=>({...result,replayed:request.replayed||result.replayed}));
+      return complianceIssuanceInstance.issue(db,request.id).then(result=>({...result,replayed:request.replayed||result.replayed}));
     }
     return {id:createDebitNote(db,user.id,Number(params.id),body)};
-  },{accountant:true,external:Boolean(complianceIssuance)});
+  },{accountant:true,external:Boolean(complianceIssuanceInstance)});
   route('POST','/api/compliance/reporting/run',async({body})=>{if(!complianceIssuance)throw new HttpError(503,'مسار الامتثال غير مهيأ');return {results:await complianceIssuance.reportReady(db,{limit:body.limit??20})};},{owner:true,external:true});
   route('POST','/api/compliance/queue/run',async({body})=>{if(!complianceIssuance)throw new HttpError(503,'مسار الامتثال غير مهيأ');return complianceIssuance.processQueue(db,{limit:body.limit??20});},{owner:true,external:true});
   route('POST','/api/compliance/queue/:id/retry',({params})=>{
@@ -668,7 +690,7 @@ export function createApp({ dbFile, licensePath, tls, complianceIssuance = null,
   route('GET','/api/compliance/certificate',async()=>{
     const profile=issuerProfile(),stored=await storedCredentialState(profile?.local_id);
     const configured=stored.issuer_matches&&stored.has_certificate;
-    return {configured,has_certificate:configured,migration_required:legacyComplianceCredentialsExist()};
+    return {configured,has_certificate:configured,migration_required:legacyComplianceCredentialsExist(),revoked:stored.revoked,revocation_type:stored.revocation_type,revoked_at:stored.revoked_at};
   },{owner:true});
   route('PUT','/api/compliance/certificate',async({body,user})=>{
     if(user.role!=='owner')throw new HttpError(403,'للاللمك');
@@ -685,11 +707,16 @@ export function createApp({ dbFile, licensePath, tls, complianceIssuance = null,
     const stored=await complianceSecretStore.load();
     if(stored.issuer_id!==profile.local_id)throw new HttpError(409,'مخزن المفتاح لا يطابق هوية هذه الوحدة');
     if(typeof stored.private_key_pem!=='string'||!stored.private_key_pem)throw new HttpError(409,'لا يوجد مفتاح خاص مولّد في مخزن الوحدة');
-    if(stored.certificate_pem&&stored.certificate_pem!==pem)throw new HttpError(409,'يوجد certificate مختلف؛ لا يمكن استبداله عبر هذا المسار');
+    const isRevoked = stored.certificate_revoked === true;
+    if(stored.certificate_pem && stored.certificate_pem!==pem && !isRevoked)throw new HttpError(409,'يوجد certificate مختلف؛ لا يمكن استبداله عبر هذا المسار');
     const privatePublic=crypto.createPublicKey(loadEcdsaPrivateKey(stored.private_key_pem).nodeKey).export({format:'der',type:'spki'});
     const certificatePublic=certificate.publicKey.export({format:'der',type:'spki'});
     if(!privatePublic.equals(certificatePublic))throw new HttpError(400,'الشهادة لا تطابق المفتاح المولّد لهذه الوحدة');
-    await complianceSecretStore.save({...stored,certificate_pem:pem});
+    await complianceSecretStore.save({...stored,certificate_pem:pem, certificate_revoked: false, revocation_type: null, revoked_at: null});
+    // تحديث حالة الاعتماد في قاعدة البيانات
+    db.prepare("INSERT INTO compliance_state(key,value) VALUES('credential_status',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value").run('valid');
+    db.prepare("INSERT INTO compliance_state(key,value) VALUES('credential_revocation_type',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value").run('');
+    db.prepare("INSERT INTO compliance_state(key,value) VALUES('credential_revoked_at',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value").run('');
     return {ok:true,configured:true};
   },{owner:true,external:true});
 route('POST','/api/compliance/certificate/migrate',async()=>{
@@ -708,6 +735,130 @@ route('POST','/api/compliance/certificate/migrate',async()=>{
     }else await complianceSecretStore.save(migratedCredentials);
     tx(db,()=>setSetting(db,'compliance',{mode:settings.mode}));
     return {migrated:true,configured:true};
+  },{owner:true,external:true});
+
+  // ---------- Certificate Revocation ----------
+  route('POST','/api/compliance/certificate/revoke',async({body,user})=>{
+    if(user.role!=='owner')throw new HttpError(403,'إلغاء الشهادة للمالك فقط');
+    const profile=issuerProfile();
+    if(!profile)throw new HttpError(409,'أنشئ ملف وحدة الإصدار المحلي أولاً');
+    if(!complianceSecretStore)throw new HttpError(503,'مخزن أسرار Windows DPAPI غير مهيأ');
+    if(!complianceSecretStore.has())throw new HttpError(409,'لا توجد بيانات اعتماد لإلغائها');
+
+    const stored=await complianceSecretStore.load();
+    if(stored.issuer_id!==profile.local_id)throw new HttpError(409,'مخزن المفتاح لا يطابق هوية هذه الوحدة');
+    if(!stored.certificate_pem)throw new HttpError(409,'لا توجد شهادة لإلغائها');
+    if(stored.certificate_revoked===true)throw new HttpError(409,'الشهادة ملغاة بالفعل');
+
+    const revocationType = body?.revocation_type === 'officially_revoked' ? 'officially_revoked' : 'local_revoked';
+    if (revocationType === 'officially_revoked') {
+      const officialConfirmation = body?.official_confirmation;
+      if (!officialConfirmation || typeof officialConfirmation !== 'string' || officialConfirmation.trim().length < 10) {
+        throw new HttpError(400,'الإلغاء الرسمي يتطلب تأكيداً موثوقاً من الهيئة (official_confirmation)');
+      }
+    }
+
+    // تعطيل الشهادة محلياً: إزالة certificate_pem ووضع علامة الإلغاء
+    await complianceSecretStore.save({...stored, certificate_pem: '', certificate_revoked: true, revocation_type: revocationType, revoked_at: new Date().toISOString()});
+
+    // تحديث حالة الاعتماد في قاعدة البيانات
+    db.prepare("INSERT INTO compliance_state(key,value) VALUES('credential_status',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value").run('revoked');
+    db.prepare("INSERT INTO compliance_state(key,value) VALUES('credential_revocation_type',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value").run(revocationType);
+    db.prepare("INSERT INTO compliance_state(key,value) VALUES('credential_revoked_at',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value").run(new Date().toISOString());
+
+    appendAudit(db,{actor:user.id,event:'compliance.certificate_revoked',entity_type:'certificate',entity_id:profile.local_id,details:{revocation_type:revocationType}});
+
+    return { ok: true, revocation_type: revocationType, message: revocationType === 'officially_revoked' ? 'تم إلغاء الشهادة رسمياً (بتأكيد من الهيئة)' : 'تم إلغاء الشهادة محلياً' };
+  },{owner:true,external:true});
+
+  // ---------- Certificate Renewal Completion ----------
+  route('PUT','/api/compliance/certificate/renew',async({body,user})=>{
+    if(user.role!=='owner')throw new HttpError(403,'تثبيت الشهادة المجددة للمالك فقط');
+    const profile=issuerProfile();
+    if(!profile)throw new HttpError(409,'أنشئ ملف وحدة الإصدار المحلي أولاً');
+    if(!complianceSecretStore)throw new HttpError(503,'مخزن أسرار Windows DPAPI غير مهيأ');
+    if(!complianceSecretStore.has())throw new HttpError(409,'لا توجد بيانات اعتماد');
+
+    const stored=await complianceSecretStore.load();
+    if(stored.issuer_id!==profile.local_id)throw new HttpError(409,'مخزن المفتاح لا يطابق هوية هذه الوحدة');
+    if(!stored.private_key_pem)throw new HttpError(409,'لا يوجد مفتاح خاص في مخزن الوحدة');
+
+    // التحقق من وجود طلب تجديد معلق
+    const renewalRequest = db.prepare("SELECT value FROM compliance_state WHERE key='csid_renewal'").get()?.value;
+    if(!renewalRequest)throw new HttpError(409,'لا يوجد طلب تجديد معلق؛ اطلب التجديد أولاً عبر /api/compliance/csid/renew');
+    const renewal = JSON.parse(renewalRequest);
+    if(renewal.status !== 'pending_csr' && renewal.status !== 'csr_submitted')throw new HttpError(409,'حالة طلب التجديد لا تسمح بتثبيت الشهادة');
+
+    const pem=String(body.certificate_pem||'');
+    if(!pem.startsWith('-----BEGIN CERTIFICATE-----')||!pem.includes('-----END CERTIFICATE-----'))throw new HttpError(400,'الشهادة غير صالحة');
+    let certificate;
+    try{certificate=loadEcdsaCertificate(pem);}catch{throw new HttpError(400,'تعذر تحليل شهادة ECDSA؛ لم تُحفظ');}
+
+    // التحقق من أن الشهادة الجديدة تطابق المفتاح الخاص
+    const privatePublic=crypto.createPublicKey(loadEcdsaPrivateKey(stored.private_key_pem).nodeKey).export({format:'der',type:'spki'});
+    const certificatePublic=certificate.publicKey.export({format:'der',type:'spki'});
+    if(!privatePublic.equals(certificatePublic))throw new HttpError(400,'الشهادة المجددة لا تطابق المفتاح الخاص للوحدة');
+
+    // تثبيت الشهادة المجددة
+    await complianceSecretStore.save({...stored, certificate_pem: pem, certificate_revoked: false, revocation_type: null, revoked_at: null});
+
+    // تحديث حالة الاعتماد
+    db.prepare("INSERT INTO compliance_state(key,value) VALUES('credential_status',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value").run('valid');
+    db.prepare("INSERT INTO compliance_state(key,value) VALUES('credential_revocation_type',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value").run('');
+    db.prepare("INSERT INTO compliance_state(key,value) VALUES('credential_revoked_at',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value").run('');
+
+    // تحديث طلب التجديد
+    renewal.status = 'completed';
+    renewal.completed_at = new Date().toISOString();
+    renewal.new_certificate_expires_at = certificate.validTo;
+    db.prepare("INSERT INTO compliance_state(key,value) VALUES('csid_renewal',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value").run(JSON.stringify(renewal));
+
+    appendAudit(db,{actor:user.id,event:'compliance.certificate_renewed',entity_type:'certificate',entity_id:profile.local_id,details:{expires_at:certificate.validTo}});
+
+    return { ok: true, message: 'تم تثبيت الشهادة المجددة بنجاح', expires_at: certificate.validTo };
+  },{owner:true,external:true});
+
+  // ---------- Issuer Reinitialization ----------
+  route('POST','/api/compliance/issuer/reinitialize',async({body,user})=>{
+    if(user.role!=='owner')throw new HttpError(403,'إعادة تهيئة وحدة الإصدار للمالك فقط');
+    const profile=issuerProfile();
+    if(!profile)throw new HttpError(409,'لا يوجد ملف وحدة إصدار لإعادة تهيئته');
+    if(!complianceSecretStore)throw new HttpError(503,'مخزن أسرار Windows DPAPI غير مهيأ');
+
+    // مسح جميع بيانات الامتثال
+    const keysToDelete = [
+      'issuer_profile',
+      'csid_compliance',
+      'csid_production',
+      'csr_pem',
+      'csr_fingerprint',
+      'csid_renewal',
+      'credential_status',
+      'credential_expires_at',
+      'credential_checked_at',
+      'credential_message',
+      'credential_revocation_type',
+      'credential_revoked_at'
+    ];
+    
+    tx(db,()=>{
+      for(const key of keysToDelete){
+        db.prepare("DELETE FROM compliance_state WHERE key=?").run(key);
+      }
+      // مسح طابور الامتثال
+      db.prepare("DELETE FROM regulatory_queue").run();
+      // مسح سجلات الاعتماد
+      db.prepare("DELETE FROM invoice_issue_requests WHERE operation IN ('invoice','credit_note','debit_note')").run();
+    });
+
+    // مسح مخزن DPAPI
+    if(complianceSecretStore.has()){
+      await complianceSecretStore.save({ issuer_id: '', private_key_pem: '', certificate_pem: '', certificate_revoked: false, revocation_type: null, revoked_at: null });
+    }
+
+    appendAudit(db,{actor:user.id,event:'compliance.issuer_reinitialized',entity_type:'issuer_profile',entity_id:profile.local_id,details:{previous_profile:profile}});
+
+    return { ok: true, message: 'تمت إعادة تهيئة وحدة الإصدار؛ جميع بيانات الامتثال مسحت' };
   },{owner:true,external:true});
 
   // ---------- CSID Management (Task 08) ----------
@@ -731,6 +882,7 @@ route('POST','/api/compliance/certificate/migrate',async()=>{
     if(!profile)throw new HttpError(409,'أنشئ ملف وحدة الإصدار المحلي أولاً');
     if(profile.registration_status === 'registered')throw new HttpError(409,'الوحدة مسجلة بالفعل؛ لا يمكن طلب CSID الامتثال مجدداً');
     const certStatus = await storedCredentialState(profile.local_id);
+    if(certStatus.revoked)throw new HttpError(409, `الشهادة ${certStatus.revocation_type === 'officially_revoked' ? 'ملغاة رسمياً' : 'ملغاة محلياً'}؛ لا يمكن طلب CSID`);
     if(!certStatus.has_certificate)throw new HttpError(409,'يجب تثبيت الشهادة أولاً قبل طلب CSID');
     if(!certStatus.issuer_matches)throw new HttpError(409,'الشهادة لا تطابق مفتاح الوحدة');
 
@@ -755,6 +907,8 @@ route('POST','/api/compliance/certificate/migrate',async()=>{
     if(user.role!=='owner')throw new HttpError(403,'إدارة CSID للمالك فقط');
     const profile=issuerProfile();
     if(!profile)throw new HttpError(409,'أنشئ ملف وحدة الإصدار المحلي أولاً');
+    const certStatus = await storedCredentialState(profile.local_id);
+    if(certStatus.revoked)throw new HttpError(409, `الشهادة ${certStatus.revocation_type === 'officially_revoked' ? 'ملغاة رسمياً' : 'ملغاة محلياً'}؛ لا يمكن طلب CSID الإنتاج`);
     if(profile.registration_status !== 'registered')throw new HttpError(409,'يجب الحصول على CSID الامتثال أولاً');
     const complianceCsid = db.prepare("SELECT value FROM compliance_state WHERE key='csid_compliance'").get()?.value;
     if(!complianceCsid)throw new HttpError(409,'CSID الامتثال غير موجود');
@@ -781,6 +935,7 @@ route('POST','/api/compliance/certificate/migrate',async()=>{
     const profile=issuerProfile();
     if(!profile)throw new HttpError(409,'أنشئ ملف وحدة الإصدار المحلي أولاً');
     const certStatus = await storedCredentialState(profile.local_id);
+    if(certStatus.revoked)throw new HttpError(409, `الشهادة ${certStatus.revocation_type === 'officially_revoked' ? 'ملغاة رسمياً' : 'ملغاة محلياً'}؛ لا يمكن تجديد شهادة ملغاة`);
     if(!certStatus.has_certificate)throw new HttpError(409,'لا توجد شهادة للتجديد');
 
     // محاكاة تجديد الشهادة - في الواقع يتم إنشاء CSR جديد وإرسال للهيئة
@@ -795,13 +950,14 @@ route('POST','/api/compliance/certificate/migrate',async()=>{
     return { ok: true, renewal: renewalData };
   },{owner:true,external:true});
 
-  route('POST','/api/compliance/csr/generate',async({body,user})=>{
+route('POST','/api/compliance/csr/generate',async({body,user})=>{
     if(user.role!=='owner')throw new HttpError(403,'إدارة CSR للمالك فقط');
     const profile=issuerProfile();
     if(!profile)throw new HttpError(409, 'أنشئ ملف وحدة الإصدار المحلي أولاً');
     if(profile.registration_status !== 'not_registered')throw new HttpError(409, 'ملف الوحدة مسجل بالفعل؛ لا يمكن إنشاء CSR جديد');
     const stored = await storedCredentialState(profile.local_id);
     if(!stored.has_private_key)throw new HttpError(409, 'لم يُولّد مفتاح الوحدة بعد؛ وّلده أولاً عبر /api/compliance/key/generate');
+    if(stored.revoked)throw new HttpError(409, `الشهادة ${stored.revocation_type === 'officially_revoked' ? 'ملغاة رسمياً' : 'ملغاة محلياً'}؛ لا يمكن إنشاء CSR`);
     const company=getSetting(db,'company');
     const config={
       commonName: body.commonName || `${company.name_ar || 'Almuhtariz'} - ${profile.local_id.slice(0, 8)}`,
@@ -821,6 +977,52 @@ route('POST','/api/compliance/certificate/migrate',async()=>{
     db.prepare("INSERT INTO compliance_state(key,value) VALUES('csr_pem',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value").run(result.csrPem);
     db.prepare("INSERT INTO compliance_state(key,value) VALUES('csr_fingerprint',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value").run(result.fingerprint);
     appendAudit(db,{actor:user.id,event:'compliance.csr_generated',entity_type:'csr',entity_id:profile.local_id,details:{template:config.template}});
+    return { csrPem: result.csrPem, fingerprint: result.fingerprint, subject: result.subject };
+  },{owner:true,external:true});
+
+  // ---------- Renewal CSR Generation ----------
+  route('POST','/api/compliance/csr/generate-renewal',async({body,user})=>{
+    if(user.role!=='owner')throw new HttpError(403,'إدارة CSR للتجديد للمالك فقط');
+    const profile=issuerProfile();
+    if(!profile)throw new HttpError(409, 'أنشئ ملف وحدة الإصدار المحلي أولاً');
+    if(profile.registration_status !== 'registered')throw new HttpError(409, 'الوحدة غير مسجلة؛ لا يمكن إنشاء CSR للتجديد');
+    const stored = await storedCredentialState(profile.local_id);
+    if(!stored.has_private_key)throw new HttpError(409, 'لم يُولّد مفتاح الوحدة بعد؛ وّلده أولاً عبر /api/compliance/key/generate');
+    if(stored.revoked)throw new HttpError(409, `الشهادة ${stored.revocation_type === 'officially_revoked' ? 'ملغاة رسمياً' : 'ملغاة محلياً'}؛ لا يمكن إنشاء CSR`);
+    if(!stored.has_certificate)throw new HttpError(409, 'لا توجد شهادة حالية للتجديد');
+
+    // التحقق من وجود طلب تجديد معلق
+    const renewalRequest = db.prepare("SELECT value FROM compliance_state WHERE key='csid_renewal'").get()?.value;
+    if(!renewalRequest)throw new HttpError(409,'لا يوجد طلب تجديد معلق؛ اطلب التجديد أولاً عبر /api/compliance/csid/renew');
+    const renewal = JSON.parse(renewalRequest);
+    if(renewal.status !== 'pending_csr')throw new HttpError(409,'حالة طلب التجديد لا تسمح بإنشاء CSR');
+
+    const company=getSetting(db,'company');
+    const config={
+      commonName: body.commonName || `${company.name_ar || 'Almuhtariz'} - ${profile.local_id.slice(0, 8)}`,
+      serialNumber: body.serialNumber || `1-${company.cr_number || ''}|2-${company.vat_number}|3-${profile.local_id}`,
+      organizationIdentifier: body.organizationIdentifier || company.vat_number,
+      organizationUnitName: body.organizationUnitName || company.cr_number || '',
+      organizationName: body.organizationName || company.name_ar || 'Almuhtariz',
+      countryName: body.countryName || 'SA',
+      invoiceType: body.invoiceType || '0001',
+      location: body.location || [company.city, company.district, company.street, company.building_number].filter(Boolean).join(', '),
+      industry: body.industry || '01',
+      template: body.template || 'PREZATCA-Code-Signing',
+    };
+    const keyPem = (await complianceSecretStore.load()).private_key_pem;
+    const { createZatcaCsr } = await import('./zatca/csr.js');
+    const result = createZatcaCsr({ privateKeyPem: keyPem, config });
+    db.prepare("INSERT INTO compliance_state(key,value) VALUES('csr_pem',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value").run(result.csrPem);
+    db.prepare("INSERT INTO compliance_state(key,value) VALUES('csr_fingerprint',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value").run(result.fingerprint);
+    
+    // تحديث حالة طلب التجديد
+    renewal.status = 'csr_submitted';
+    renewal.csr_fingerprint = result.fingerprint;
+    renewal.csr_submitted_at = new Date().toISOString();
+    db.prepare("INSERT INTO compliance_state(key,value) VALUES('csid_renewal',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value").run(JSON.stringify(renewal));
+    
+    appendAudit(db,{actor:user.id,event:'compliance.csr_renewal_generated',entity_type:'csr',entity_id:profile.local_id,details:{template:config.template}});
     return { csrPem: result.csrPem, fingerprint: result.fingerprint, subject: result.subject };
   },{owner:true,external:true});
 

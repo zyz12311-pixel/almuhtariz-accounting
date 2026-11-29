@@ -46,7 +46,7 @@ assert.deepEqual(storedCredentials,{issuer_id:issuerProfile.local_id,certificate
 const persistedSettings=signDb.prepare("SELECT value FROM settings WHERE key='compliance'").get().value;
 assert.equal(persistedSettings.includes('legacy-key'),false,'legacy private keys must be removed from SQLite');
 assert.equal(persistedSettings.includes('legacy-cert'),false,'legacy certificates must be removed from SQLite');
-assert.deepEqual((await signCall('GET','/api/compliance/certificate',undefined,ck)).j,{configured:true,has_certificate:true,migration_required:false});
+assert.deepEqual((await signCall('GET','/api/compliance/certificate',undefined,ck)).j,{configured:true,has_certificate:true,migration_required:false,revoked:false,revocation_type:null,revoked_at:null});
 // The certificate endpoint must not accept a replacement private key.
 const stored=await signCall('PUT','/api/compliance/certificate',{certificate_pem:'-----BEGIN CERTIFICATE-----\nnew-cert\n-----END CERTIFICATE-----\n',private_key_pem:'-----BEGIN PRIVATE KEY-----\nnew-key\n-----END PRIVATE KEY-----\n'},ck);
 assert.equal(stored.st,400,'private keys must never be uploaded through the certificate endpoint');

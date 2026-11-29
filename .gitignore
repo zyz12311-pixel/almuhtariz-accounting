@@ -34,3 +34,25 @@ csid*.json
 .vs/
 *.suo
 *.user
+
+# Temporary Electron test files
+commit-msg.txt
+download-electron.cjs
+extract-electron.cjs
+launch-electron.cjs
+launch-electron.ps1
+launch-electron2.ps1
+launch-electron3.ps1
+launch-electron4.ps1
+test-electron-env.cjs
+test-electron-env.ps1
+test-electron.ps1
+test-main.ps1
+temp-electron-test/
+test-results/
+
+# Electron test file (kept locally, not committed)
+tests/e2e-electron.test.cjs
+
+# Build output
+dist/
