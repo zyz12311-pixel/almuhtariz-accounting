@@ -62,4 +62,5 @@ const production=createTransport({environment:'production',binarySecurityToken:'
  return {status:403,json:async()=>({})};
 }});
 assert.equal((await production.submit({operation:'clearance',uuid:'test-uuid',invoiceHash:'test-hash',xml,officialValidation})).state,'blocked');
+assert.throws(()=>createTransport({environment:'invalid'}),/غير صالحة/);
 console.log('نجحت اختبارات تصنيف النقل الآمن: قبول وتحذيرات ورفض ومصادقة ومهلة وانقطاع');

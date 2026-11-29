@@ -27,26 +27,26 @@ try{
  const tiny=createInvoice(db,1,{lines:Array.from({length:3},()=>({description:'صغير',qty:1,unit_price:'0.03'}))});assert.equal(getInvoice(db,tiny).vat,1);assert.equal(getInvoice(db,tiny).total,10);assert.ok(trialBalance(db).balanced);
  db.prepare("UPDATE compliance_state SET value=? WHERE key='last_issue_utc'").run(new Date(Date.now()+3600000).toISOString());assert.throws(()=>createInvoice(db,1,{lines}),/ساعة الجهاز/);db.prepare("DELETE FROM compliance_state WHERE key='last_issue_utc'").run();
  setSetting(db,'compliance',{mode:'production'});assert.throws(()=>createInvoice(db,1,{lines}),/يلزم استخدام محرك الإصدار التنظيمي/);setSetting(db,'compliance',{mode:'development'});
- assert.ok(verifyAudit(db));
-}finally{db.close();}
-let calls=0;const xml='<signed-test-fixture/>',digest=crypto.createHash('sha256').update(xml).digest('base64');const request={operation:'reporting',uuid:'test-fixture',invoiceHash:'test-fixture',xml,officialValidation:{passed:true,xmlSha256:digest}};
-assert.throws(()=>createTransport({environment:'production',binarySecurityToken:'',secret:''}),/غير مهيأة/);
-let productionCalls=0;
-const productionTransport=createTransport({environment:'production',binarySecurityToken:'fake',secret:'fake',fetchImpl:async(url,options)=>{
- productionCalls++;
- assert.equal(url,'https://gw-fatoora.zatca.gov.sa/e-invoicing/core/invoices/reporting/single');
- assert.equal(options.headers.Authorization,'Basic '+Buffer.from('fake:fake').toString('base64'));
- return {status:200,json:async()=>({reportingStatus:'REPORTED',validationResults:{errorMessages:[],warningMessages:[]}})};
-}});
-await assert.rejects(()=>productionTransport.submit({...request,officialValidation:{passed:false}}),/التحقق الرسمي/);
-assert.equal(productionCalls,0);
-assert.equal((await productionTransport.submit(request)).state,'accepted');
-assert.equal(productionCalls,1);
-const transport=createTransport({binarySecurityToken:'fake',secret:'fake',fetchImpl:async()=>{calls++;return{status:200,json:async()=>({reportingStatus:'REPORTED',validationResults:{errorMessages:[],warningMessages:[]}})}}});
-await assert.rejects(()=>transport.submit({...request,officialValidation:{passed:false}}),/التحقق الرسمي/);assert.equal(calls,0);assert.equal((await transport.submit(request)).state,'accepted');
-const retry=createTransport({binarySecurityToken:'fake',secret:'fake',fetchImpl:async()=>({status:503,json:async()=>({})})});assert.equal((await retry.submit(request)).state,'retry');
-const ambiguous=createTransport({binarySecurityToken:'fake',secret:'fake',fetchImpl:async()=>({status:200,json:async()=>({})})});assert.equal((await ambiguous.submit(request)).state,'rejected');
-console.log('نجحت اختبارات التحقق المحلي وXML المرشح والسجل الثابت والتقريب والإشعارات ومنع الإنتاج؛ ردود النقل محاكاة اختبارية فقط');
+assert.ok(verifyAudit(db));
+ }finally{db.close();}
+ let calls=0;const xml='<signed-test-fixture/>',digest=crypto.createHash('sha256').update(xml).digest('base64');const request={operation:'reporting',uuid:'test-fixture',invoiceHash:'test-fixture',xml,officialValidation:{passed:true,xmlSha256:digest}};
+ assert.throws(()=>createTransport({environment:'production',binarySecurityToken:'',secret:''}),/غير مهيأة/);
+ let productionCalls=0;
+ const productionTransport=createTransport({environment:'production',binarySecurityToken:'fake',secret:'fake',fetchImpl:async(url,options)=>{
+  productionCalls++;
+  assert.equal(url,'https://gw-fatoora.zatca.gov.sa/e-invoicing/core/invoices/reporting/single');
+  assert.equal(options.headers.Authorization,'Basic '+Buffer.from('fake:fake').toString('base64'));
+  return {status:200,json:async()=>({reportingStatus:'REPORTED',validationResults:{errorMessages:[],warningMessages:[]}})};
+ }});
+ await assert.rejects(()=>productionTransport.submit({...request,officialValidation:{passed:false}}),/التحقق الرسمي/);
+ assert.equal(productionCalls,0);
+ assert.equal((await productionTransport.submit(request)).state,'accepted');
+ assert.equal(productionCalls,1);
+ const transport=createTransport({binarySecurityToken:'fake',secret:'fake',fetchImpl:async()=>{calls++;return{status:200,json:async()=>({reportingStatus:'REPORTED',validationResults:{errorMessages:[],warningMessages:[]}})}}});
+ await assert.rejects(()=>transport.submit({...request,officialValidation:{passed:false}}),/التحقق الرسمي/);assert.equal(calls,0);assert.equal((await transport.submit(request)).state,'accepted');
+ const retry=createTransport({binarySecurityToken:'fake',secret:'fake',fetchImpl:async()=>({status:503,json:async()=>({})})});assert.equal((await retry.submit(request)).state,'retry');
+ const ambiguous=createTransport({binarySecurityToken:'fake',secret:'fake',fetchImpl:async()=>({status:200,json:async()=>({})})});assert.equal((await ambiguous.submit(request)).state,'rejected');
+ console.log('نجحت اختبارات التحقق المحلي وXML المرشح والسجل الثابت والتقريب والإشعارات ومنع الإنتاج؛ ردود النقل محاكاة اختبارية فقط');
 
 const {parseSdkResult}=await import('../server/zatca/sdk-result.js');
 const sdkOk=['XSD','EN','KSA','PIH'].map(c=>'['+c+'] validation result : PASSED').join('\n')+'\nGLOBAL VALIDATION RESULT = PASSED';

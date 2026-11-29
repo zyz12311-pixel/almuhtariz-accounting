@@ -19,5 +19,5 @@ assert.deepEqual(result,issued);
 assert.equal(calls,1);
 await assert.rejects(requestOnboarding({...request,environment:'production'}),/البيئة/);
 await assert.rejects(requestOnboarding({...request,fetchImpl:async()=>Response.json({},{status:400})}),{httpStatus:400});
-await assert.rejects(requestOnboarding({...request,fetchImpl:async()=>Response.json({requestID:12})}),/غير مكتملة/);
+await assert.rejects(requestOnboarding({...request,fetchImpl:async()=>Response.json({requestID:12})}),/لا يحتوي على بيانات الربط/);
 console.log('PASS: Fatoora renewal request, environment binding and rejection handling');

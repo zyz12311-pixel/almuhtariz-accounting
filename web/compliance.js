@@ -9,22 +9,23 @@ const modeLabels={development:'تطوير',simulation:'محاكاة',production:
 const dateLabel=value=>value?new Date(value).toLocaleString('ar-SA-u-nu-latn'):'—';
 
 export async function renderCompliance({api,shell,esc,loadSignal}){
-  const [state,queuePage,attemptPage,acceptance,csid]=await Promise.all([
+  const [flowState,state,queuePage,attemptPage,acceptance,csid]=await Promise.all([
+    api('compliance/flow/status',{signal:loadSignal}),
     api('compliance/status',{signal:loadSignal}),
     api('compliance/lists/queue',{signal:loadSignal}),
     api('compliance/attempts',{signal:loadSignal}),
     api('compliance/acceptance',{signal:loadSignal}),
     api('compliance/csid',{signal:loadSignal}),
   ]);
+  
   const {pagedView}=await import('./paged-view.js');
   const credentialState=state.certificate_configured?(credentialLabels[state.credential.state]||'غير معروفة'):'غير مهيأة';
   const issuer=state.issuer_profile;
   const issuerKey=state.issuer_key;
   const issuerKeyState=issuerKey?.configured?(issuerKeyStateLabels[issuerKey.state]||'مولد'):issuerKeyStateLabels[issuerKey?.state]||'غير معروف';
-
-  // Dynamic mode label
+  
   const modeLabel = modeLabels[state.mode] || state.mode;
-
+  
   // Dynamic production alert based on actual state
   let productionAlert = '';
   if (state.restart_required) {
@@ -45,7 +46,7 @@ export async function renderCompliance({api,shell,esc,loadSignal}){
       productionAlert = '<section class="compliance-alert" role="status"><strong>الإنتاج مفعّل لكن CSID الإنتاج غير موجود</strong><span>يجب طلب CSID الإنتاج من الهيئة بعد استيفاء متطلبات CSID الامتثال.</span></section>';
     }
   }
-
+  
   const metric=(label,value,detail)=>'<article class="card compliance-metric"><span>'+label+'</span><strong>'+esc(value)+'</strong><small>'+detail+'</small></article>';
   const queueRows=rows=>rows.map(row=>{
     const retry=row.state==='blocked'&&String(row.last_error||'').startsWith('auth:');
@@ -53,92 +54,101 @@ export async function renderCompliance({api,shell,esc,loadSignal}){
     return '<tr><td>'+esc(row.number||'—')+'</td><td>'+(row.operation==='clearance'?'تخليص':'إبلاغ')+'</td><td><span class="status '+(row.state==='accepted'?'issued':row.state==='rejected'?'compliance-failed':'draft')+'">'+esc(stateLabels[row.state]||row.state)+'</span><small class="compliance-substatus">محاسبي: '+esc(row.accounting_status)+'</small></td><td>'+esc(row.last_error||'—')+'</td><td>'+documentLink+(retry?'<button type="button" class="compliance-retry" data-retry="'+esc(row.invoice_id)+'">إعادة للطابور</button>':'')+'</td></tr>';
   }).join('');
   const attemptRows=rows=>rows.map(row=>'<tr><td>'+esc(row.number||'—')+'</td><td>'+(row.operation==='clearance'?'تخليص':'إبلاغ')+'</td><td>'+esc(stateLabels[row.outcome]||row.outcome)+'</td><td>'+esc(row.response_code??'—')+'</td><td>'+esc(dateLabel(row.finished_at))+'</td><td><details><summary>عرض التفاصيل</summary><pre class="compliance-response" dir="auto">'+esc(row.response_summary)+'</pre></details></tr>').join('');
-
-  // Dynamic acceptance rows based on actual state
+  
   const acceptanceRows=acceptance.items.map((item,index)=>{
     const itemStatus = acceptanceStatusLabels[item.status] || item.status || 'قيد التنفيذ';
     const statusClass = item.status === 'passed' ? 'issued' : item.status === 'failed' ? 'compliance-failed' : 'draft';
     const evidence = item.evidence ? esc(item.evidence) : 'لا يوجد دليل مسجل';
     return '<tr><td>'+(index+1)+'</td><td>'+esc(item.label)+'</td><td>'+esc(item.scope)+'</td><td><span class="status '+statusClass+'">'+esc(itemStatus)+'</span></td><td>'+evidence+'</td></tr>';
   }).join('');
-
+  
   const csidCard=(csid,type)=>{const c=csid[type];if(!c)return'<p class="hint">'+csidTypeLabels[type]+' غير مطلوب بعد.</p>';return'<dl class="compliance-facts"><div><dt>CSID</dt><dd dir="ltr">'+esc(c.csid)+'</dd></div><div><dt>الحالة</dt><dd><span class="status '+(c.status==='active'?'issued':'draft')+'">'+esc(csidStatusLabels[c.status]||c.status)+'</span></dd></div><div><dt>تاريخ الطلب</dt><dd>'+esc(dateLabel(c.requested_at))+'</dd></div><div><dt>تاريخ الانتهاء</dt><dd>'+esc(dateLabel(c.expires_at))+'</dd></div>'+(c.compliance_csid?'<div><dt>CSID الامتثال المرجعي</dt><dd dir="ltr">'+esc(c.compliance_csid)+'</dd></div>':'')+'</dl>';};
-  shell(`<header class="page-heading compliance-heading"><div><span class="eyebrow">مركز قيادة الربط</span><h1>الفوترة والهيئة</h1><p>حالة مستقلة لوحدة الإصدار والاعتماد التنظيمي؛ لا تؤثر على حالة القيود المحاسبية.</p></div><span class="status draft">بيئة ${esc(modeLabel)}</span></header>
+  
+  shell(`<header class="page-heading compliance-heading"><div><span class="eyebrow">مركز قيادة الربط</span><h1>الفوترة والهيئة</h1><p>مسار موجه خطوة بخطوة لربط النظام بهيئة الزكاة والضريبة والجمارك. لا يمكن تجاوز أي مرحلة قبل استيفاء متطلباتها.</p></div><span class="status draft">بيئة ${esc(modeLabel)} · الخطوة ${flowState.step} من ${flowState.totalSteps}</span></header>
+  
+  ${flowState.warnings.length?`<section class="compliance-alert" role="status">${flowState.warnings.map(w=>'<p>'+esc(w)+'</p>').join('')}</section>`:''}
+  ${flowState.errors.length?`<section class="compliance-alert" role="status" style="background:#fdeaea;border-color:#e53935;color:#c62828;"><strong>متطلبات معلقة</strong>${flowState.errors.map(e=>'<p>'+esc(e)+'</p>').join('')}</section>`:''}
   ${productionAlert}
+  
+  <section class="flow-progress" aria-label="تقدم مسار الربط">
+    <div class="flow-steps-container">${buildFlowHtml()}</div>
+  </section>
+  
   <section class="grid compliance-metrics" aria-label="ملخص حالات الامتثال">
     ${metric('الفواتير المعتمدة',Number(state.counts.cleared)+Number(state.counts.reported),'تخليص وإبلاغ مقبولان')}
     ${metric('الفواتير المعلقة',state.counts.pending,'جاهزة أو قيد الإرسال أو إعادة المحاولة')}
     ${metric('مرفوضة أو محجوبة',Number(state.counts.rejected)+Number(state.counts.blocked),'تحتاج مراجعة المالك')}
-    ${metric('اختبارات القبول',state.acceptance?.passed+' / '+state.acceptance?.total, state.acceptance?.pending > 0 ? state.acceptance.pending+' بند قيد التنفيذ' : 'مكتملة')}
+    ${metric('اختبارات القبول',flowState.details?.acceptance?.passed+' / '+flowState.details?.acceptance?.total, flowState.details?.acceptance?.pending > 0 ? flowState.details.acceptance.pending+' قيد التنفيذ' : 'مكتملة')}
   </section>
+  
   <section class="grid compliance-two">
     <article class="card"><div class="section-heading"><h3>بيانات المنشأة ووحدة الإصدار</h3><span class="status draft">${issuer?(state.issuer_configured?'وحدة مسجلة وشهادة محفوظة':issuer.registration_status==='registered'?'وحدة مسجلة والاعتماد غير مهيأ':'ملف وحدة محلي غير مسجل'):'هوية الوحدة غير مهيأة'}</span></div>
-     <dl class="compliance-facts"><div><dt>المنشأة</dt><dd>${esc(state.company.name_ar||'غير مكتمل')}</dd></div><div><dt>الرقم الضريبي</dt><dd dir="ltr">${esc(state.company.vat_number||'غير مكتمل')}</dd></div>${issuer?'<div><dt>معرّف الملف المحلي (ليس EGS رسميًا)</dt><dd dir="ltr">'+esc(issuer.local_id)+'</dd></div><div><dt>نطاق الخادم</dt><dd>'+esc(issuerScopeLabels[issuer.scope]||'غير معروف')+'</dd></div><div><dt>ربط الرقم الضريبي</dt><dd>'+(issuer.company_vat_matches?'مطابق':'غير مطابق؛ أوقف التهيئة وراجع بيانات المنشأة')+'</dd></div>':'<div><dt>هوية EGS الرسمية</dt><dd>غير مسجلة</dd></div>'}</dl>
-     <p class="hint">هذا سجل محلي مرتبط بوحدة الإصدار على هذا الخادم فقط؛ المعرّف المحلي ليس الرقم التسلسلي الرسمي ولا يُستخدم في CSR. الفرع المستقل يحتاج تثبيتًا ومخزن مفاتيح منفصلين.</p>
-     ${state.seller_errors.length?'<ul class="compliance-errors">'+state.seller_errors.map(error=>'<li>'+esc(error)+'</li>').join('')+'</ul>':'<p class="compliance-ok">اجتازت بيانات المنشأة فحوص الحقول المحلية فقط.</p>'}
-     <a class="button" href="#settings" id="compliance-company-settings">بيانات المنشأة</a>
-     <form id="compliance-issuer-form" class="compliance-issuer-form">
-      <label>اسم داخلي للوحدة<input id="compliance-issuer-name" maxlength="100" required value="${issuer?esc(issuer.name):''}" placeholder="خادم المنشأة الرئيسي"></label>
-      ${issuer?'<input id="compliance-issuer-scope" type="hidden" value="'+esc(issuer.scope)+'">':'<label>نطاق هذا الخادم<select id="compliance-issuer-scope"><option value="central_server">خادم مركزي للمنشأة</option><option value="independent_branch">خادم فرع مستقل</option></select></label>'}
-      <button class="p" type="submit">${issuer?'حفظ الاسم الداخلي':'إنشاء ملف وحدة محلي'}</button>
-      <p id="compliance-issuer-result" role="status"></p>
-     </form>
+      <dl class="compliance-facts"><div><dt>المنشأة</dt><dd>${esc(state.company.name_ar||'غير مكتمل')}</dd></div><div><dt>الرقم الضريبي</dt><dd dir="ltr">${esc(state.company.vat_number||'غير مكتمل')}</dd></div>${issuer?'<div><dt>معرّف الملف المحلي (ليس EGS رسميًا)</dt><dd dir="ltr">'+esc(issuer.local_id)+'</dd></div><div><dt>نطاق الخادم</dt><dd>'+esc(issuerScopeLabels[issuer.scope]||'غير معروف')+'</dd></div><div><dt>ربط الرقم الضريبي</dt><dd>'+(issuer.company_vat_matches?'مطابق':'غير مطابق؛ أوقف التهيئة وراجع بيانات المنشأة')+'</dd></div>':'<div><dt>هوية EGS الرسمية</dt><dd>غير مسجلة</dd></div>'}</dl>
+      <p class="hint">هذا سجل محلي مرتبط بوحدة الإصدار على هذا الخادم فقط؛ المعرّف المحلي ليس الرقم التسلسلي الرسمي ولا يُستخدم في CSR. الفرع المستقل يحتاج تثبيتًا ومخزن مفاتيح منفصلين.</p>
+      ${state.seller_errors.length?'<ul class="compliance-errors">'+state.seller_errors.map(error=>'<li>'+esc(error)+'</li>').join('')+'</ul>':'<p class="compliance-ok">اجتازت بيانات المنشأة فحوص الحقول المحلية فقط.</p>'}
+      <a class="button" href="#settings" id="compliance-company-settings">بيانات المنشأة</a>
+      <form id="compliance-issuer-form" class="compliance-issuer-form">
+       <label>اسم داخلي للوحدة<input id="compliance-issuer-name" maxlength="100" required value="${issuer?esc(issuer.name):''}" placeholder="خادم المنشأة الرئيسي"></label>
+       ${issuer?'<input id="compliance-issuer-scope" type="hidden" value="'+esc(issuer.scope)+'">':'<label>نطاق هذا الخادم<select id="compliance-issuer-scope"><option value="central_server">خادم مركزي للمنشأة</option><option value="independent_branch">خادم فرع مستقل</option></select></label>'}
+       <button class="p" type="submit">${issuer?'حفظ الاسم الداخلي':'إنشاء ملف وحدة محلي'}</button>
+       <p id="compliance-issuer-result" role="status"></p>
+      </form>
     </article>
     <article class="card"><div class="section-heading"><h3>الشهادة الرقمية</h3><span class="status draft">${esc(credentialState)}</span></div>
-     <dl class="compliance-facts"><div><dt>تاريخ الانتهاء</dt><dd>${esc(dateLabel(state.credential.expires_at))}</dd></div><div><dt>آخر فحص</dt><dd>${esc(dateLabel(state.credential.checked_at))}</dd></div></dl>
-     <dl class="compliance-facts"><div><dt>حالة المفتاح الخاص</dt><dd>${esc(issuerKeyState)}</dd></div>${issuerKey?.fingerprint?'<div><dt>بصمة المفتاح العام</dt><dd dir="ltr">'+esc(issuerKey.fingerprint)+'</dd></div>':''}</dl>
-     ${issuer&&issuerKey?.state==='missing'&&issuer.company_vat_matches&&!state.certificate_migration_required?'<button type="button" class="p" id="compliance-generate-key">توليد مفتاح ECDSA داخل مخزن DPAPI</button>':''}
-     <p id="compliance-key-result" role="status">${esc(issuerKey?.error||'')}</p>
-     <p>${esc(state.credential.message||'لا توجد شهادة مهيأة أو حالة صلاحية موثقة.')}</p>
- ${state.certificate_migration_required?'<div class="compliance-alert" role="status"><strong>بيانات قديمة غير محمية في قاعدة البيانات</strong><span>انقلها إلى مخزن DPAPI قبل أي إعداد آخر. لن تظهر قيم الشهادة أو المفتاح.</span><button type="button" id="compliance-migrate-legacy">نقل إلى مخزن DPAPI</button></div>':''}
-     <p id="compliance-migration-result" role="status"></p>
-     <div class="compliance-actions">
-       <button type="button" id="compliance-generate-csr" ${issuer&&issuerKey?.state==='generated'&&issuer.company_vat_matches?'':'disabled'} title="توليد طلب توقيع شهادة (CSR)">إنشاء CSR</button>
-       <button type="button" id="compliance-revoke-local" ${!csid.certificate_configured||csid.certificate_revoked?'disabled':''}>إيقاف الشهادة محلياً</button>
-     </div>
-     <p id="compliance-csr-result" role="status"></p>
-     ${state.csr_generated?'<div class="compliance-csr-display"><h4>CSR مولد</h4><pre class="csr-pem" dir="ltr">'+esc(state.csr_pem)+'</pre><button type="button" id="compliance-download-csr">تنزيل CSR</button></div>':''}
-     <p class="hint">لن تظهر مفاتيح خاصة أو رموز مصادقة هنا. الإلغاء الرسمي والتحقق منه عبر بوابة فاتورة.</p>
+      <dl class="compliance-facts"><div><dt>تاريخ الانتهاء</dt><dd>${esc(dateLabel(state.credential.expires_at))}</dd></div><div><dt>آخر فحص</dt><dd>${esc(dateLabel(state.credential.checked_at))}</dd></div></dl>
+      <dl class="compliance-facts"><div><dt>حالة المفتاح الخاص</dt><dd>${esc(issuerKeyState)}</dd></div>${issuerKey?.fingerprint?'<div><dt>بصمة المفتاح العام</dt><dd dir="ltr">'+esc(issuerKey.fingerprint)+'</dd></div>':''}</dl>
+      ${issuer&&issuerKey?.state==='missing'&&issuer.company_vat_matches&&!state.certificate_migration_required?'<button type="button" class="p" id="compliance-generate-key">توليد مفتاح ECDSA داخل مخزن DPAPI</button>':''}
+      <p id="compliance-key-result" role="status">${esc(issuerKey?.error||'')}</p>
+      <p>${esc(state.credential.message||'لا توجد شهادة مهيأة أو حالة صلاحية موثقة.')}</p>
+  ${state.certificate_migration_required?'<div class="compliance-alert" role="status"><strong>بيانات قديمة غير محمية في قاعدة البيانات</strong><span>انقلها إلى مخزن DPAPI قبل أي إعداد آخر. لن تظهر قيم الشهادة أو المفتاح.</span><button type="button" id="compliance-migrate-legacy">نقل إلى مخزن DPAPI</button></div>':''}
+      <p id="compliance-migration-result" role="status"></p>
+      <div class="compliance-actions">
+        <button type="button" id="compliance-generate-csr" ${issuer&&issuerKey?.state==='generated'&&issuer.company_vat_matches?'':'disabled'} title="توليد طلب توقيع شهادة (CSR)">إنشاء CSR</button>
+        <button type="button" id="compliance-revoke-local" ${!csid.certificate_configured||csid.certificate_revoked?'disabled':''}>إيقاف الشهادة محلياً</button>
+      </div>
+      <p id="compliance-csr-result" role="status"></p>
+      ${state.csr_generated?'<div class="compliance-csr-display"><h4>CSR مولد</h4><pre class="csr-pem" dir="ltr">'+esc(state.csr_pem)+'</pre><button type="button" id="compliance-download-csr">تنزيل CSR</button></div>':''}
+      <p class="hint">لن تظهر مفاتيح خاصة أو رموز مصادقة هنا. الإلغاء الرسمي والتحقق منه عبر بوابة فاتورة.</p>
     <div class="compliance-alert"><strong>حماية المفتاح والاستعادة</strong><span>يحمي DPAPI المفتاح ضمن حساب Windows الحالي. النسخ العادية تشمل قاعدة البيانات فقط؛ استعادة المفتاح تتطلب نسخة Windows محمية لحساب DPAPI على المضيف والحساب نفسيهما. عند فقدهما، يلزم إعادة تهيئة الوحدة بمفتاح جديد.</span></div>
     </article>
   </section>
   <section class="grid compliance-two">
     <article class="card"><div class="section-heading"><h3>CSID — معرفات وحدة الإصدار</h3><span class="status draft">${csid.production?'CSID الإنتاج مسجل':csid.compliance?'CSID الامتثال مسجل':'CSID الامتثال مطلوب أولًا'}</span></div>
-     <label for="onboarding-environment">بيئة التسجيل</label>
-     <select id="onboarding-environment" ${state.csr_generated||csid.compliance?'disabled':''}>
-       <option value="simulation" ${csid.environment!=='production'?'selected':''}>المحاكاة</option>
-       <option value="production" ${csid.environment==='production'?'selected':''}>الإنتاج الرسمي</option>
-     </select>
-     <button type="button" id="onboarding-environment-save" ${state.csr_generated||csid.compliance?'disabled':''}>حفظ البيئة</button>
-     <p id="onboarding-environment-result" role="status"></p>
-     <h4>CSID الامتثال</h4>
-     ${csidCard(csid,'compliance')}
-     <h4>CSID الإنتاج</h4>
-     ${csidCard(csid,'production')}
-     ${csid.csid_renewal?'<div class="compliance-alert"><strong>طلب تجديد معلق</strong><span>تم طلب التجديد في '+esc(dateLabel(csid.csid_renewal.requested_at))+' — يجب إنشاء CSR جديد وتقديمه للهيئة.</span></div>':''}
-     <div class="compliance-actions">
-       <label for="compliance-otp">رمز الربط أو التجديد من منصة فاتورة</label><input id="compliance-otp" type="password" inputmode="numeric" autocomplete="off" maxlength="6" pattern="[0-9]{6}" /><button type="button" class="p" id="compliance-request-csid-compliance" ${state.csr_generated && !csid.compliance && issuer && issuer.registration_status==='not_registered'?'':'disabled'} title="طلب CSID الامتثال">طلب CSID الامتثال</button>
-       <button type="button" class="p" id="compliance-request-csid-production" ${csid.compliance && csid.compliance.status==='active' && !csid.production && ['388:01','381:01','383:01','388:02','381:02','383:02'].every(k=>csid.checks?.[k]?.passed)?'':'disabled'} title="طلب شهادة التشغيل للبيئة المختارة">طلب CSID الإنتاج</button>
-       <button type="button" class="p" id="compliance-renew-csid" ${csid.production?.environment===state.mode&&!csid.certificate_revoked?'':'disabled'}>طلب تجديد</button>
-     </div>
-     <button type="button" id="activate-issuance" ${!csid.production||state.mode!=='development'?'disabled':''}>تفعيل بيئة الإصدار المسجلة</button>
-     <p id="activate-issuance-result" role="status"></p>
-     <h4>فحوصات مستندات الامتثال</h4>
-     <div class="table-scroll"><table><thead><tr><th>المستند</th><th>النتيجة</th></tr></thead><tbody>
-     ${[['388:01','فاتورة قياسية'],['381:01','إشعار دائن قياسي'],['383:01','إشعار مدين قياسي'],['388:02','فاتورة مبسطة'],['381:02','إشعار دائن مبسط'],['383:02','إشعار مدين مبسط']].map(([k,label])=>'<tr><td>'+esc(label)+'</td><td>'+ (csid.checks?.[k]?.passed?'مقبول':esc(csid.checks?.[k]?.status||'لم يفحص'))+'</td></tr>').join('')}
-     </tbody></table></div>
-     <button type="button" id="generate-compliance-samples" ${!csid.compliance||csid.production?'disabled':''}>توليد مستندات الامتثال الستة</button>
-     <button type="button" id="submit-compliance-samples" disabled>توقيع وفحص المستندات الستة</button>
-     <p id="compliance-samples-result" role="status"></p>
-     <label for="onboarding-check-xml">مستند XML مخصص للامتثال</label>
-     <input id="onboarding-check-xml" type="file" accept=".xml,application/xml,text/xml" ${!csid.compliance||csid.production?'disabled':''}/>
-     <button type="button" id="onboarding-check-submit" ${!csid.compliance||csid.production?'disabled':''}>توقيع وفحص المستند</button>
-     <p id="compliance-csid-result" role="status"></p>
-     <p class="hint">اختر البيئة قبل إنشاء CSR، ثم أدخل رمز الربط الصادر للبيئة نفسها.</p>
+      <label for="onboarding-environment">بيئة التسجيل</label>
+      <select id="onboarding-environment" ${state.csr_generated||csid.compliance?'disabled':''}>
+        <option value="simulation" ${csid.environment!=='production'?'selected':''}>المحاكاة</option>
+        <option value="production" ${csid.environment==='production'?'selected':''}>الإنتاج الرسمي</option>
+      </select>
+      <button type="button" id="onboarding-environment-save" ${state.csr_generated||csid.compliance?'disabled':''}>حفظ البيئة</button>
+      <p id="onboarding-environment-result" role="status"></p>
+      <h4>CSID الامتثال</h4>
+      ${csidCard(csid,'compliance')}
+      <h4>CSID الإنتاج</h4>
+      ${csidCard(csid,'production')}
+      ${csid.csid_renewal?'<div class="compliance-alert"><strong>طلب تجديد معلق</strong><span>تم طلب التجديد في '+esc(dateLabel(csid.csid_renewal.requested_at))+' — يجب إنشاء CSR جديد وتقديمه للهيئة.</span></div>':''}
+      <div class="compliance-actions">
+        <label for="compliance-otp">رمز الربط أو التجديد من منصة فاتورة</label><input id="compliance-otp" type="password" inputmode="numeric" autocomplete="off" maxlength="6" pattern="[0-9]{6}" /><button type="button" class="p" id="compliance-request-csid-compliance" ${state.csr_generated && !csid.compliance && issuer && issuer.registration_status==='not_registered'?'':'disabled'} title="طلب CSID الامتثال">طلب CSID الامتثال</button>
+        <button type="button" class="p" id="compliance-request-csid-production" ${csid.compliance && csid.compliance.status==='active' && !csid.production && ['388:01','381:01','383:01','388:02','381:02','383:02'].every(k=>csid.checks?.[k]?.passed)?'':'disabled'} title="طلب شهادة التشغيل للبيئة المختارة">طلب CSID الإنتاج</button>
+        <button type="button" class="p" id="compliance-renew-csid" ${csid.production?.environment===state.mode&&!csid.certificate_revoked?'':'disabled'}>طلب تجديد</button>
+      </div>
+      <button type="button" id="activate-issuance" ${!csid.production||state.mode!=='development'?'disabled':''}>تفعيل بيئة الإصدار المسجلة</button>
+      <p id="activate-issuance-result" role="status"></p>
+      <h4>فحوصات مستندات الامتثال الستة (الرسمية)</h4>
+      <div class="table-scroll"><table><thead><tr><th>المستند</th><th>النتيجة</th></tr></thead><tbody>
+      ${[['388:01','فاتورة قياسية'],['381:01','إشعار دائن قياسي'],['383:01','إشعار مدين قياسي'],['388:02','فاتورة مبسطة'],['381:02','إشعار دائن مبسط'],['383:02','إشعار مدين مبسط']].map(([k,label])=>'<tr><td>'+esc(label)+'</td><td>'+ (csid.checks?.[k]?.passed?'مقبول':esc(csid.checks?.[k]?.status||'لم يفحص'))+'</td></tr>').join('')}
+      </tbody></table></div>
+      <button type="button" id="generate-compliance-samples" ${!csid.compliance||csid.production?'disabled':''}>توليد مستندات الامتثال الستة</button>
+      <button type="button" id="submit-compliance-samples" disabled>توقيع وفحص المستندات الستة</button>
+      <p id="compliance-samples-result" role="status"></p>
+      <label for="onboarding-check-xml">مستند XML مخصص للامتثال</label>
+      <input id="onboarding-check-xml" type="file" accept=".xml,application/xml,text/xml" ${!csid.compliance||csid.production?'disabled':''}/>
+      <button type="button" id="onboarding-check-submit" ${!csid.compliance||csid.production?'disabled':''}>توقيع وفحص المستند</button>
+      <p id="compliance-csid-result" role="status"></p>
+      <p class="hint">اختر البيئة قبل إنشاء CSR، ثم أدخل رمز الربط الصادر للبيئة نفسها.</p>
     </article>
-    <article class="card"><div class="section-heading"><h3>اختبارات الامتثال — قائمة القبول الجديدة</h3><p>النتائج السابقة لا تُحتسب ضمن هذه القائمة؛ يلزم دليل مولّد من مسار التطبيق نفسه.</p></div><strong class="compliance-score">${state.acceptance?.passed} / ${state.acceptance?.total}</strong></div>
+    <article class="card"><div class="section-heading"><h3>اختبارات الامتثال — قائمة القبول الجديدة (جاهزية التطبيق)</h3><p>النتائج السابقة لا تُحتسب ضمن هذه القائمة؛ يلزم دليل مولّد من مسار التطبيق نفسه.</p></div><strong class="compliance-score">${flowState.details?.acceptance?.passed} / ${flowState.details?.acceptance?.total}</strong></div>
       <div class="table-scroll"><table><thead><tr><th>#</th><th>معيار القبول</th><th>النطاق</th><th>الحالة</th><th>الدليل</th></tr></thead><tbody>${acceptanceRows}</tbody></table></div>
-      <p class="hint">الحالة الحالية ${state.acceptance?.pending} بنداً قيد التنفيذ. لا يوجد زر لتسجيل نجاح يدوي؛ يجب ربط النتيجة باختبار فعلي وسجل دليل موثوق.</p>
+      <p class="hint">الحالة الحالية ${flowState.details?.acceptance?.pending} بنداً قيد التنفيذ. لا يوجد زر لتسجيل نجاح يدوي؛ يجب ربط النتيجة باختبار فعلي وسجل دليل موثوق.</p>
     </article>
   </section>
   <section class="card"><div class="section-heading"><div><h3>طابور الاعتماد والإبلاغ</h3><p>الحالة التنظيمية منفصلة عن الحالة المحاسبية.</p></div><button type="button" class="p" id="compliance-run" ${state.issuance_flow_configured?'':'disabled'}>تشغيل الطابور</button></div>
@@ -146,95 +156,265 @@ export async function renderCompliance({api,shell,esc,loadSignal}){
   </section>
   <section class="card"><div class="section-heading"><div><h3>سجل استجابات الهيئة</h3><p>محفوظات المحاولات والاستجابات، مع إظهار الملخص دون بيانات اعتماد.</p></div></div>
     <div class="table-scroll"><table><thead><tr><th>المستند</th><th>المسار</th><th>النتيجة</th><th>HTTP</th><th>الوقت</th><th>الاستجابة</th></tr></thead><tbody id="compliance-attempt-list"></tbody></table></div>
-  </section>
+  </section
   <section class="card"><h3>سلامة السجل</h3><p>حالة سجل التدقيق: ${state.audit_valid===null?'لم يُفحص بعد':state.audit_valid?'اجتاز الفحص المحلي':'يتطلب مراجعة'}</p><button type="button" id="verify-audit">فحص سجل التدقيق</button><p id="audit-result" role="status"></p></section>`);
-
- document.querySelector('#compliance-company-settings').onclick=()=>{sessionStorage.tab='company';};
- const generateKeyButton=document.querySelector('#compliance-generate-key');
- if(generateKeyButton)generateKeyButton.onclick=async()=>{
-  const result=document.querySelector('#compliance-key-result');
-  generateKeyButton.disabled=true;result.textContent='يجري توليد المفتاح وحفظه… لن يعاد المفتاح الخاص.';
-  try{
-   const outcome=await api('compliance/issuer/key/generate',{method:'POST',body:{}});
-   await renderCompliance({api,shell,esc});
-   document.querySelector('#compliance-key-result').textContent='حُفظ المفتاح. بصمة المفتاح العام: '+outcome.fingerprint;
+  
+  // ===== Event Handlers =====
+  
+  // Company settings link
+  document.querySelector('#compliance-company-settings').onclick=()=>{sessionStorage.tab='company';};
+  
+  // Flow Step 1: Environment (from flow)
+  const envSelect = document.querySelector('#flow-env-select');
+  const envSave = document.querySelector('#flow-env-save');
+  const envResult = document.querySelector('#flow-env-result');
+  if (envSave) {
+    envSave.onclick = async () => {
+      envSave.disabled = true; envResult.textContent = 'جاري الحفظ...';
+      try {
+        const outcome = await api('compliance/flow/environment', {method:'POST', body:{mode: envSelect.value}});
+        envResult.textContent = outcome.message;
+        envResult.className = 'hint success';
+        await renderCompliance({api,shell,esc});
+      } catch (error) {
+        envResult.textContent = error.message;
+        envResult.className = 'hint error';
+        envSave.disabled = false;
+      }
+    };
   }
-  catch(error){result.textContent=error.message;generateKeyButton.disabled=false;}
- };
- const issuerForm=document.querySelector('#compliance-issuer-form');
- issuerForm.onsubmit=async event=>{
-  event.preventDefault();
-  const button=issuerForm.querySelector('[type=submit]'),result=document.querySelector('#compliance-issuer-result');
-  button.disabled=true;result.textContent='يجري حفظ ملف الوحدة المحلي…';
-  try{
-   const outcome=await api('compliance/issuer',{method:'PUT',body:{
-    name:document.querySelector('#compliance-issuer-name').value.trim(),
-    scope:document.querySelector('#compliance-issuer-scope').value,
-   }});
-   await renderCompliance({api,shell,esc});
-   document.querySelector('#compliance-issuer-result').textContent=outcome.created?'أُنشئ ملف محلي غير مسجل لدى الهيئة.':'حُفظ الاسم الداخلي.';
+  if (envSelect) {
+    envSelect.onchange = () => { envSave.disabled = envSelect.value === 'development'; };
   }
-  catch(error){result.textContent=error.message;button.disabled=false;}
- };
- const migrateButton=document.querySelector('#compliance-migrate-legacy');
- if(migrateButton)migrateButton.onclick=async()=>{
-  migrateButton.disabled=true;
-  const result=document.querySelector('#compliance-migration-result');
-  result.textContent='يجري نقل البيانات المشفرة…';
-  try{
-   const outcome=await api('compliance/certificate/migrate',{method:'POST',body:{}});
-   await renderCompliance({api,shell,esc});
-   const updatedResult=document.querySelector('#compliance-migration-result');
-   if(updatedResult)updatedResult.textContent=outcome.migrated?'نُقلت بيانات الاعتماد وأزيلت من قاعدة البيانات.':'لا توجد بيانات قديمة للنقل.';
+  
+  // Onboarding environment save (from main)
+  const saveEnvironment=document.querySelector('#onboarding-environment-save');
+  if(saveEnvironment)saveEnvironment.onclick=async()=>{
+    const result=document.querySelector('#onboarding-environment-result');
+    saveEnvironment.disabled=true;
+    try{
+      await api('compliance/onboarding/environment',{method:'PUT',body:{environment:document.querySelector('#onboarding-environment').value}});
+      await renderCompliance({api,shell,esc});
+      document.querySelector('#onboarding-environment-result').textContent='تم حفظ بيئة التسجيل';
+    }catch(error){result.textContent=error.message;saveEnvironment.disabled=false;}
+  };
+  
+  // Flow Step 3: Issuer form
+  const flowIssuerForm = document.querySelector('#flow-issuer-form');
+  if (flowIssuerForm) {
+    flowIssuerForm.onsubmit = async event => {
+      event.preventDefault();
+      const btn = flowIssuerForm.querySelector('[type=submit]'), result = document.querySelector('#flow-issuer-result');
+      btn.disabled = true; result.textContent = 'جاري إنشاء ملف الوحدة...';
+      try {
+        const outcome = await api('compliance/issuer', {method:'PUT', body:{
+          name: document.querySelector('#flow-issuer-name').value.trim(),
+          scope: document.querySelector('#flow-issuer-scope').value,
+        }});
+        await renderCompliance({api,shell,esc});
+        result.textContent = outcome.created ? 'أُنشئ ملف محلي غير مسجل لدى الهيئة.' : 'حُفظ الاسم الداخلي.';
+        result.className = 'hint success';
+      } catch (error) {
+        result.textContent = error.message;
+        result.className = 'hint error';
+        btn.disabled = false;
+      }
+    };
   }
-  catch(error){result.textContent=error.message;migrateButton.disabled=false;}
- };
-document.querySelector('#verify-audit').onclick=async()=>{
-   const button=document.querySelector('#verify-audit'),result=document.querySelector('#audit-result');
-   button.disabled=true;result.textContent='يجري فحص السجل…';
-   try{const checked=await api('compliance/audit/verify');result.textContent=checked.valid?'اجتاز الفحص المحلي حتى الحدث '+checked.tip.id:'كشف الفحص خللاً؛ راجع السجل.';}
-   catch(error){result.textContent=error.message;}finally{button.disabled=false;}
-  };
-  const generateCsrButton=document.querySelector('#compliance-generate-csr');
-  if(generateCsrButton)generateCsrButton.onclick=async()=>{
-   const result=document.querySelector('#compliance-csr-result');
-   generateCsrButton.disabled=true;result.textContent='يجري إنشاء CSR…';
-   try{
-    const outcome=await api('compliance/csr/generate',{method:'POST',body:{}});
-    await renderCompliance({api,shell,esc});
-    document.querySelector('#compliance-csr-result').textContent='تم إنشاء CSR. بصمة المفتاح: '+outcome.fingerprint;
-   }
-   catch(error){result.textContent=error.message;generateCsrButton.disabled=false;}
-  };
-  const downloadCsrButton=document.querySelector('#compliance-download-csr');
-  if(downloadCsrButton)downloadCsrButton.onclick=async()=>{
-   const result=document.querySelector('#compliance-csr-result');
-   try{
-    const state=await api('compliance/status');
-    if(state.csr_pem){
-     const blob=new Blob([state.csr_pem],{type:'application/pkcs10'});
-     const url=URL.createObjectURL(blob);
-     const a=document.createElement('a');
-     a.href=url;a.download='zatca-csr.pem';
-     document.body.appendChild(a);a.click();document.body.removeChild(a);
-     URL.revokeObjectURL(url);
-     result.textContent='تم تنزيل CSR.';
-    }else{result.textContent='لا يوجد CSR للتنزيل.';}
-   }
-   catch(error){result.textContent=error.message;}
-  };
-  document.querySelector('#compliance-run').onclick=async()=>{
-  const button=document.querySelector('#compliance-run'),result=document.querySelector('#compliance-run-result');
-  button.disabled=true;result.textContent='يجري تشغيل الدفعة…';
-  try{
-   const outcome=await api('compliance/queue/run',{method:'POST',body:{limit:20}});
-   const issues=[...outcome.clearance,...outcome.reporting].filter(item=>!['accepted','issued'].includes(item.state));
-   await renderCompliance({api,shell,esc});
-   document.querySelector('#compliance-run-result').textContent='اكتمل التشغيل: '+outcome.clearance.length+' تخليص و'+outcome.reporting.length+' إبلاغ.'+(issues.length?' تحتاج مراجعة: '+issues.map(item=>'#'+item.id+' '+item.state+(item.reason?' — '+item.reason:'')).join('؛'):'');
+  
+  // Flow Step 3: Update issuer VAT match
+  const issuerUpdateBtn = document.querySelector('#flow-issuer-update');
+  if (issuerUpdateBtn) {
+    issuerUpdateBtn.onclick = async () => {
+      issuerUpdateBtn.disabled = true;
+      const result = document.querySelector('#flow-issuer-result');
+      result.textContent = 'جاري تحديث ربط الرقم الضريبي...';
+      try {
+        const outcome = await api('compliance/issuer', {method:'PUT', body:{
+          name: issuer.name,
+          scope: issuer.scope,
+        }});
+        await renderCompliance({api,shell,esc});
+        result.textContent = 'تم تحديث ربط الرقم الضريبي.';
+        result.className = 'hint success';
+      } catch (error) {
+        result.textContent = error.message;
+        result.className = 'hint error';
+        issuerUpdateBtn.disabled = false;
+      }
+    };
   }
-catch(error){result.textContent=error.message;}finally{if(button.isConnected)button.disabled=false;}
+  
+  // Existing issuer form (from main)
+  const issuerForm = document.querySelector('#compliance-issuer-form');
+  if (issuerForm) issuerForm.onsubmit = async event => {
+    event.preventDefault();
+    const btn = issuerForm.querySelector('[type=submit]'), result = document.querySelector('#compliance-issuer-result');
+    btn.disabled = true; result.textContent = 'يجري حفظ ملف الوحدة المحلي...';
+    try {
+      const outcome = await api('compliance/issuer', {method:'PUT', body:{
+        name: document.querySelector('#compliance-issuer-name').value.trim(),
+        scope: document.querySelector('#compliance-issuer-scope').value,
+      }});
+      await renderCompliance({api,shell,esc});
+      result.textContent = outcome.created ? 'أُنشئ ملف محلي غير مسجل لدى الهيئة.' : 'حُفظ الاسم الداخلي.';
+    } catch (error) { result.textContent = error.message; btn.disabled = false; }
   };
-
+  
+  // Key generation
+  const generateKeyButton = document.querySelector('#compliance-generate-key');
+  if (generateKeyButton) generateKeyButton.onclick = async () => {
+    const result = document.querySelector('#compliance-key-result');
+    generateKeyButton.disabled = true; result.textContent = 'يجري توليد المفتاح وحفظه... لن يعاد المفتاح الخاص.';
+    try {
+      const outcome = await api('compliance/issuer/key/generate', {method:'POST', body:{}});
+      await renderCompliance({api,shell,esc});
+      document.querySelector('#compliance-key-result').textContent = 'حُفظ المفتاح. بصمة المفتاح العام: ' + outcome.fingerprint;
+    } catch (error) { result.textContent = error.message; generateKeyButton.disabled = false; }
+  };
+  
+  const flowKeyGen = document.querySelector('#flow-key-generate');
+  if (flowKeyGen) {
+    flowKeyGen.onclick = async () => {
+      const result = document.querySelector('#flow-key-result');
+      flowKeyGen.disabled = true; result.textContent = 'يجري توليد المفتاح وحفظه... لن يعاد المفتاح الخاص.';
+      try {
+        const outcome = await api('compliance/issuer/key/generate', {method:'POST', body:{}});
+        await renderCompliance({api,shell,esc});
+        document.querySelector('#flow-key-result').textContent = 'حُفظ المفتاح. بصمة المفتاح العام: ' + outcome.fingerprint;
+        document.querySelector('#flow-key-result').className = 'hint success';
+      } catch (error) {
+        result.textContent = error.message;
+        result.className = 'hint error';
+        flowKeyGen.disabled = false;
+      }
+    };
+  }
+  
+  // Migrate legacy
+  const migrateButton = document.querySelector('#compliance-migrate-legacy');
+  if (migrateButton) migrateButton.onclick = async () => {
+    migrateButton.disabled = true;
+    const result = document.querySelector('#compliance-migration-result');
+    result.textContent = 'يجري نقل البيانات المشفرة...';
+    try {
+      const outcome = await api('compliance/certificate/migrate', {method:'POST', body:{}});
+      await renderCompliance({api,shell,esc});
+      const updatedResult = document.querySelector('#compliance-migration-result');
+      if (updatedResult) updatedResult.textContent = outcome.migrated ? 'نُقلت بيانات الاعتماد وأزيلت من قاعدة البيانات.' : 'لا توجد بيانات قديمة للنقل.';
+    } catch (error) { result.textContent = error.message; migrateButton.disabled = false; }
+  };
+  
+  // CSR generation
+  const generateCsrButton = document.querySelector('#compliance-generate-csr');
+  if (generateCsrButton) generateCsrButton.onclick = async () => {
+    const result = document.querySelector('#compliance-csr-result');
+    generateCsrButton.disabled = true; result.textContent = 'يجري إنشاء CSR...';
+    try {
+      const outcome = await api('compliance/csr/generate', {method:'POST', body:{}});
+      await renderCompliance({api,shell,esc});
+      document.querySelector('#compliance-csr-result').textContent = 'تم إنشاء CSR. بصمة المفتاح: ' + outcome.fingerprint;
+    } catch (error) { result.textContent = error.message; generateCsrButton.disabled = false; }
+  };
+  
+  const flowCsrGen = document.querySelector('#flow-csr-generate');
+  if (flowCsrGen) {
+    flowCsrGen.onclick = async () => {
+      const result = document.querySelector('#flow-csr-result');
+      flowCsrGen.disabled = true; result.textContent = 'يجري إنشاء CSR...';
+      try {
+        const outcome = await api('compliance/csr/generate', {method:'POST', body:{}});
+        await renderCompliance({api,shell,esc});
+        document.querySelector('#flow-csr-result').textContent = 'تم إنشاء CSR. بصمة المفتاح: ' + outcome.fingerprint;
+        document.querySelector('#flow-csr-result').className = 'hint success';
+      } catch (error) {
+        result.textContent = error.message;
+        result.className = 'hint error';
+        flowCsrGen.disabled = false;
+      }
+    };
+  }
+  
+  // CSR verify
+  const flowCsrVerify = document.querySelector('#flow-csr-verify');
+  if (flowCsrVerify) {
+    flowCsrVerify.onclick = async () => {
+      const result = document.querySelector('#flow-csr-verify-result');
+      flowCsrVerify.disabled = true; result.textContent = 'جاري التحقق من CSR...';
+      try {
+        const state = await api('compliance/status');
+        const outcome = await api('compliance/csr/verify', {method:'POST', body:{csrPem: state.csr_pem}});
+        result.textContent = outcome.valid ? 'CSR صالح ومطابق للمتطلبات.' : 'CSR غير صالح: ' + JSON.stringify(outcome);
+        result.className = outcome.valid ? 'hint success' : 'hint error';
+      } catch (error) {
+        result.textContent = error.message;
+        result.className = 'hint error';
+      } finally {
+        flowCsrVerify.disabled = false;
+      }
+    };
+  }
+  
+  // CSR download
+  const downloadCsrButton = document.querySelector('#compliance-download-csr');
+  if (downloadCsrButton) downloadCsrButton.onclick = async () => {
+    const result = document.querySelector('#compliance-csr-result');
+    try {
+      const state = await api('compliance/status');
+      if (state.csr_pem) {
+        const blob = new Blob([state.csr_pem], {type:'application/pkcs10'});
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement('a');
+        a.href = url; a.download = 'zatca-csr.pem';
+        document.body.appendChild(a); a.click(); document.body.removeChild(a);
+        URL.revokeObjectURL(url);
+        result.textContent = 'تم تنزيل CSR.';
+      } else { result.textContent = 'لا يوجد CSR للتنزيل.'; }
+    } catch (error) { result.textContent = error.message; }
+  };
+  
+  const flowCsrDownload = document.querySelector('#flow-csr-download');
+  if (flowCsrDownload) {
+    flowCsrDownload.onclick = async () => {
+      const result = document.querySelector('#flow-csr-result');
+      try {
+        const state = await api('compliance/status');
+        if (state.csr_pem) {
+          const blob = new Blob([state.csr_pem], {type:'application/pkcs10'});
+          const url = URL.createObjectURL(blob);
+          const a = document.createElement('a');
+          a.href = url; a.download = 'zatca-csr.pem';
+          document.body.appendChild(a); a.click(); document.body.removeChild(a);
+          URL.revokeObjectURL(url);
+          result.textContent = 'تم تنزيل CSR.';
+          result.className = 'hint success';
+        } else {
+          result.textContent = 'لا يوجد CSR للتنزيل.';
+          result.className = 'hint error';
+        }
+      } catch (error) {
+        result.textContent = error.message;
+        result.className = 'hint error';
+      }
+    };
+  }
+  
+  // Revoke local
+  const revokeLocal=document.querySelector('#compliance-revoke-local');
+  if(revokeLocal)revokeLocal.onclick=async()=>{
+    if(!window.confirm('إيقاف هذه الشهادة محلياً يوقف إصدار وإرسال الفواتير التنظيمية. هل تريد المتابعة؟'))return;
+    revokeLocal.disabled=true;
+    try{
+      await api('compliance/certificate/revoke',{method:'POST',body:{}});
+      await renderCompliance({api,shell,esc});
+      document.querySelector('#compliance-csr-result').textContent='تم إيقاف الشهادة محلياً';
+    }catch(error){
+      document.querySelector('#compliance-csr-result').textContent=error.message;
+      revokeLocal.disabled=false;
+    }
+  };
+  
+  // Activate issuance
   const activateIssuance=document.querySelector('#activate-issuance');
   if(activateIssuance)activateIssuance.onclick=async()=>{
     const result=document.querySelector('#activate-issuance-result');
@@ -246,16 +426,20 @@ catch(error){result.textContent=error.message;}finally{if(button.isConnected)but
       document.querySelector('#activate-issuance-result').textContent=outcome.restart_required?'تم حفظ البيئة. أغلق التطبيق وافتحه مجدداً.':'تم حفظ بيئة الإصدار';
     }catch(error){result.textContent=error.message;activateIssuance.disabled=false;}
   };
-  const saveEnvironment=document.querySelector('#onboarding-environment-save');
-  if(saveEnvironment)saveEnvironment.onclick=async()=>{
-    const result=document.querySelector('#onboarding-environment-result');
-    saveEnvironment.disabled=true;
-    try{
-      await api('compliance/onboarding/environment',{method:'PUT',body:{environment:document.querySelector('#onboarding-environment').value}});
+  
+  // Run queue
+  document.querySelector('#compliance-run').onclick = async () => {
+    const btn = document.querySelector('#compliance-run'), result = document.querySelector('#compliance-run-result');
+    btn.disabled = true; result.textContent = 'يجري تشغيل الدفعة...';
+    try {
+      const outcome = await api('compliance/queue/run', {method:'POST', body:{limit:20}});
+      const issues = [...outcome.clearance, ...outcome.reporting].filter(item => !['accepted','issued'].includes(item.state));
       await renderCompliance({api,shell,esc});
-      document.querySelector('#onboarding-environment-result').textContent='تم حفظ بيئة التسجيل';
-    }catch(error){result.textContent=error.message;saveEnvironment.disabled=false;}
+      result.textContent = 'اكتمل التشغيل: ' + outcome.clearance.length + ' تخليص و' + outcome.reporting.length + ' إبلاغ.' + (issues.length ? ' تحتاج مراجعة: ' + issues.map(item => '#'+item.id+' '+item.state+(item.reason?' — '+item.reason:'')).join('؛') : '');
+    } catch (error) { result.textContent = error.message; } finally { if (btn.isConnected) btn.disabled = false; }
   };
+  
+  // CSID request helpers
   const submitCsid=async(button,path,body,pending,success)=>{
     const result=document.querySelector('#compliance-csid-result');
     button.disabled=true;
@@ -272,7 +456,6 @@ catch(error){result.textContent=error.message;}finally{if(button.isConnected)but
       button.disabled=false;
       return;
     }
-
     const confirmation=success+outcome.csid.csid;
     result.textContent=confirmation;
     if(!result.isConnected)return;
@@ -285,6 +468,8 @@ catch(error){result.textContent=error.message;}finally{if(button.isConnected)but
       if(current)current.textContent=confirmation+' — تعذر تحديث عرض الحالة. افتح صفحة الامتثال مجدداً';
     }
   };
+  
+  // Request CSID compliance (with OTP from Fatoora)
   const requestCsidCompliance=document.querySelector('#compliance-request-csid-compliance');
   if(requestCsidCompliance)requestCsidCompliance.onclick=()=>{
     const otpInput=document.querySelector('#compliance-otp');
@@ -297,6 +482,26 @@ catch(error){result.textContent=error.message;}finally{if(button.isConnected)but
     return submitCsid(requestCsidCompliance,'compliance/csid/compliance',{otp},
       'يجري طلب CSID الامتثال…','تم الحصول على CSID الامتثال: ');
   };
+  
+  // Request CSID production
+  const requestCsidProduction=document.querySelector('#compliance-request-csid-production');
+  if(requestCsidProduction)requestCsidProduction.onclick=()=>submitCsid(
+    requestCsidProduction,'compliance/csid/production',{},
+    'يجري طلب CSID الإنتاج…','تم الحصول على CSID الإنتاج: ');
+  
+  // Renew CSID
+  const renewCsid=document.querySelector('#compliance-renew-csid');
+  if(renewCsid)renewCsid.onclick=async()=>{
+    const result=document.querySelector('#compliance-csid-result');
+    const field=document.querySelector('#compliance-otp');
+    const otp=field.value.trim();
+    if(!/^\d{6}$/.test(otp)){result.textContent='أدخل رمز التجديد المكوّن من ستة أرقام';return;}
+    field.value='';
+    return submitCsid(renewCsid,'compliance/csid/renew',{otp},
+      'يجري طلب التجديد…','تم تجديد شهادة التشغيل: ');
+  };
+  
+  // Compliance samples generation
   let samples=[];
   const generateSamples=document.querySelector('#generate-compliance-samples');
   const submitSamples=document.querySelector('#submit-compliance-samples');
@@ -326,6 +531,8 @@ catch(error){result.textContent=error.message;}finally{if(button.isConnected)but
       document.querySelector('#compliance-samples-result').textContent='اجتاز '+passed+' من 6'+(failures.length?' — '+failures.join('؛ '):'');
     }catch(error){sampleResult.textContent=error.message;}finally{if(submitSamples.isConnected){submitSamples.disabled=false;generateSamples.disabled=false;}}
   };
+  
+  // Custom XML check
   const checkSubmit=document.querySelector('#onboarding-check-submit');
   if(checkSubmit)checkSubmit.onclick=async()=>{
     const result=document.querySelector('#compliance-csid-result');
@@ -339,42 +546,438 @@ catch(error){result.textContent=error.message;}finally{if(button.isConnected)but
       document.querySelector('#compliance-csid-result').textContent=outcome.passed?'قبلت الهيئة مستند الامتثال':'لم يجتز المستند فحص الامتثال';
     }catch(error){result.textContent=error.message;}finally{if(checkSubmit.isConnected)checkSubmit.disabled=false;}
   };
-  const requestCsidProduction=document.querySelector('#compliance-request-csid-production');
-  if(requestCsidProduction)requestCsidProduction.onclick=()=>submitCsid(
-    requestCsidProduction,'compliance/csid/production',{},
-    'يجري طلب CSID الإنتاج…','تم الحصول على CSID الإنتاج: ');
-  const revokeLocal=document.querySelector('#compliance-revoke-local');
-  if(revokeLocal)revokeLocal.onclick=async()=>{
-    if(!window.confirm('إيقاف هذه الشهادة محلياً يوقف إصدار وإرسال الفواتير التنظيمية. هل تريد المتابعة؟'))return;
-    revokeLocal.disabled=true;
-    try{
-      await api('compliance/certificate/revoke',{method:'POST',body:{}});
+  
+  // Flow OTP request
+  const flowOtpRequest = document.queryquerSelector('#flow-otp-request');
+  if (flowOtpRequest) {
+    flowOtpRequest.onclick = async () => {
+      const result = document.querySelector('#flow-otp-result');
+      flowOtpRequest.disabled = true; result.textContent = 'جاري طلب OTP من الهيئة...';
+      try {
+        const outcome = await api('compliance/otp/request', {method:'POST', body:{}});
+        await renderCompliance({api,shell,esc});
+        result.textContent = outcome.message + (outcome.otp ? ' — رمز المحاكاة: ' + outcome.otp : '');
+        result.className = 'hint success';
+      } catch (error) {
+        result.textContent = error.message;
+        result.className = 'hint error';
+        flowOtpRequest.disabled = false;
+      }
+    };
+  }
+  
+  // Flow OTP resend
+  const flowOtpResend = document.querySelector('#flow-otp-resend');
+  if (flowOtpResend) {
+    flowOtpResend.onclick = async () => {
+      const result = document.querySelector('#flow-otp-result');
+      flowOtpResend.disabled = true; result.textContent = 'جاري إعادة إرسال OTP...';
+      try {
+        const outcome = await api('compliance/otp/request', {method:'POST', body:{}});
+        await renderCompliance({api,shell,esc});
+        result.textContent = outcome.message + (outcome.otp ? ' — رمز المحاكاة الجديد: ' + outcome.otp : '');
+        result.className = 'hint success';
+      } catch (error) {
+        result.textContent = error.message;
+        result.className = 'hint error';
+        flowOtpResend.disabled = false;
+      }
+    };
+  }
+  
+  // Flow OTP verify
+  const flowOtpVerify = document.querySelector('#flow-otp-verify');
+  if (flowOtpVerify) {
+    flowOtpVerify.onclick = async () => {
+      const codeInput = document.querySelector('#flow-otp-code');
+      const result = document.querySelector('#flow-otp-result');
+      const code = codeInput?.value?.trim() || '';
+      if (!/^\d{6}$/.test(code)) {
+        result.textContent = 'أدخل رمز OTP صحيح (6 أرقام).';
+        result.className = 'hint error';
+        return;
+      }
+      flowOtpVerify.disabled = true; result.textContent = 'جاري التحقق من OTP...';
+      try {
+        const outcome = await api('compliance/otp/verify', {method:'POST', body:{otp: code}});
+        await renderCompliance({api,shell,esc});
+        result.textContent = outcome.message;
+        result.className = 'hint success';
+        setTimeout(() => {
+          const certBtn = document.querySelector('#flow-cert-request');
+          if (certBtn) certBtn.click();
+        }, 1500);
+      } catch (error) {
+        result.textContent = error.message;
+        result.className = 'hint error';
+        flowOtpVerify.disabled = false;
+      }
+    };
+  }
+  
+  // Flow certificate request
+  const flowCertRequest = document.querySelector('#flow-cert-request');
+  if (flowCertRequest) {
+    flowCertRequest.onclick = async () => {
+      const result = document.querySelector('#flow-cert-result');
+      flowCertRequest.disabled = true; result.textContent = 'جاري طلب شهادة الامتثال...';
+      try {
+        const outcome = await api('compliance/certificate/request', {method:'POST', body:{}});
+        await renderCompliance({api,shell,esc});
+        result.textContent = outcome.message;
+        result.className = 'hint success';
+      } catch (error) {
+        result.textContent = error.message;
+        result.className = 'hint error';
+        flowCertRequest.disabled = false;
+      }
+    };
+  }
+  
+  // Flow cert check
+  const flowCertCheck = document.querySelector('#flow-cert-check');
+  if (flowCertCheck) {
+    flowCertCheck.onclick = async () => {
+      const result = document.querySelector('#flow-cert-result');
+      flowCertCheck.disabled = true; result.textContent = 'جاري التحقق من حالة الطلب...';
+      try {
+        await renderCompliance({api,shell,esc});
+        result.textContent = 'تم تحديث الحالة.';
+        result.className = 'hint success';
+      } catch (error) {
+        result.textContent = error.message;
+        result.className = 'hint error';
+      } finally {
+        flowCertCheck.disabled = false;
+      }
+    };
+  }
+  
+  // Flow cert get CSID
+  const flowCertGetCsid = document.querySelector('#flow-cert-get-csid');
+  if (flowCertGetCsid) {
+    flowCertGetCsid.onclick = async () => {
+      const result = document.querySelector('#flow-cert-result');
+      flowCertGetCsid.disabled = true; result.textContent = 'جاري الحصول على CSID...';
+      try {
+        const outcome = await api('compliance/csid/compliance', {method:'POST', body:{}});
+        await renderCompliance({api,shell,esc});
+        result.textContent = 'تم الحصول على CSID الامتثال: ' + outcome.csid.csid;
+        result.className = 'hint success';
+      } catch (error) {
+        result.textContent = error.message;
+        result.className = 'hint error';
+        flowCertGetCsid.disabled = false;
+      }
+    };
+  }
+  
+  // Flow production request
+  const flowProdRequest = document.querySelector('#flow-prod-request');
+  if (flowProdRequest) {
+    flowProdRequest.onclick = async () => {
+      const result = document.querySelector('#flow-prod-result');
+      flowProdRequest.disabled = true; result.textContent = 'جاري طلب CSID الإنتاج...';
+      try {
+        const outcome = await api('compliance/production/request', {method:'POST', body:{}});
+        await renderCompliance({api,shell,esc});
+        result.textContent = outcome.message;
+        result.className = 'hint success';
+      } catch (error) {
+        result.textContent = error.message;
+        result.className = 'hint error';
+        flowProdRequest.disabled = false;
+      }
+    };
+  }
+  
+  // Flow readiness check
+  const flowReadinessCheck = document.querySelector('#flow-readiness-check');
+  if (flowReadinessCheck) {
+    flowReadinessCheck.onclick = async () => {
+      const result = document.querySelector('#flow-readiness-result');
+      flowReadinessCheck.disabled = true; result.textContent = 'جاري فحص الجاهزية...';
+      try {
+        const outcome = await api('compliance/readiness/check', {method:'POST', body:{}});
+        await renderCompliance({api,shell,esc});
+        result.textContent = outcome.summary;
+        result.className = outcome.ready ? 'hint success' : 'hint error';
+      } catch (error) {
+        result.textContent = error.message;
+        result.className = 'hint error';
+      } finally {
+        flowReadinessCheck.disabled = false;
+      }
+    };
+  }
+  
+  // Flow production activate
+  const flowProdActivate = document.querySelector('#flow-prod-activate');
+  if (flowProdActivate) {
+    flowProdActivate.onclick = async () => {
+      const result = document.querySelector('#flow-readiness-result');
+      if (!confirm('تأكيد تفعيل وضع الإنتاج؟ هذا الإجراء نهائي ويجعل النظام يصدر فواتير رسمية للهيئة.')) return;
+      flowProdActivate.disabled = true; result.textContent = 'جاري تفعيل الإنتاج...';
+      try {
+        const outcome = await api('compliance/production/activate', {method:'POST', body:{confirm: true}});
+        await renderCompliance({api,shell,esc});
+        result.textContent = outcome.message;
+        result.className = 'hint success';
+      } catch (error) {
+        result.textContent = error.message;
+        result.className = 'hint error';
+        flowProdActivate.disabled = false;
+      }
+    };
+  }
+  
+  // Verify audit
+  document.querySelector('#verify-audit').onclick = async () => {
+    const btn = document.querySelector('#verify-audit'), result = document.querySelector('#audit-result');
+    btn.disabled = true; result.textContent = 'يجري فحص السجل...';
+    try { const checked = await api('compliance/audit/verify'); result.textContent = checked.valid ? 'اجتاز الفحص المحلي حتى الحدث ' + checked.tip.id : 'كشف الفحص خللاً؛ راجع السجل.'; }
+    catch (error) { result.textContent = error.message; } finally { btn.disabled = false; }
+  };
+  
+  // Initialize paged views
+  pagedView({api,listId:'compliance-queue-list',fetchFn:()=>api('compliance/queue'),renderRow:r=>'<tr><td>'+esc(r.number||'—')+'</td><td>'+(r.operation==='clearance'?'تخليص':'إبلاغ')+'</td><td><span class="status '+(r.state==='accepted'?'issued':r.state==='rejected'?'compliance-failed':'draft')+'">'+esc(stateLabels[r.state]||r.state)+'</span><small class="compliance-substatus">محاسبي: '+esc(r.accounting_status)+'</small></td><td>'+esc(r.last_error||'—')+'</td><td>'+(r.state==='blocked'&&String(r.last_error||'').startsWith('auth:')?'<button type="button" class="compliance-retry" data-retry="'+esc(r.invoice_id)+'">إعادة للطابور</button>':'')+'</td></tr>'});
+  pagedView({api,listId:'compliance-attempt-list',fetchFn:()=>api('compliance/attempts'),renderRow:r=>'<tr><td>'+esc(r.number||'—')+'</td><td>'+(r.operation==='clearance'?'تخليص':'إبلاغ')+'</td><td>'+esc(stateLabels[r.outcome]||r.outcome)+'</td><td>'+esc(r.response_code??'—')+'</td><td>'+esc(dateLabel(r.finished_at))+'</td><td><details><summary>عرض التفاصيل</summary><pre class="compliance-response" dir="auto">'+esc(r.response_summary)+'</pre></details></tr>'});
+  
+  // Retry buttons delegation
+  document.body.addEventListener('click', async e => {
+    const btn = e.target.closest('.compliance-retry');
+    if (!btn) return;
+    const invoiceId = btn.dataset.retry;
+    btn.disabled = true; btn.textContent = 'جاري الإعادة...';
+    try {
+      await api('compliance/queue/'+invoiceId+'/retry', {method:'POST'});
       await renderCompliance({api,shell,esc});
-      document.querySelector('#compliance-csr-result').textContent='تم إيقاف الشهادة محلياً';
-    }catch(error){
-      document.querySelector('#compliance-csr-result').textContent=error.message;
-      revokeLocal.disabled=false;
+    } catch (error) {
+      btn.disabled = false; btn.textContent = 'إعادة للطابور';
+      alert(error.message);
     }
-  };
-  const renewCsid=document.querySelector('#compliance-renew-csid');
-  if(renewCsid)renewCsid.onclick=async()=>{
-    const result=document.querySelector('#compliance-csid-result');
-    const field=document.querySelector('#compliance-otp');
-    const otp=field.value.trim();
-    if(!/^\d{6}$/.test(otp)){result.textContent='أدخل رمز التجديد المكوّن من ستة أرقام';return;}
-    field.value='';
-    return submitCsid(renewCsid,'compliance/csid/renew',{otp},
-      'يجري طلب التجديد…','تم تجديد شهادة التشغيل: ');
-  };
-
-  let queueView;
- queueView=await pagedView({
-  api,path:'compliance/lists/queue',body:document.querySelector('#compliance-queue-list'),initial:queuePage,renderRows:queueRows,
-  bindRows:()=>document.querySelectorAll('[data-retry]').forEach(button=>button.onclick=async()=>{
-   button.disabled=true;
-   try{const result=await api('compliance/queue/'+encodeURIComponent(button.dataset.retry)+'/retry',{method:'POST',body:{}});document.querySelector('#compliance-run-result').textContent=result.message;await queueView.reload();}
-   catch(error){document.querySelector('#compliance-run-result').textContent=error.message;button.disabled=false;}
-  }),
- });
- await pagedView({api,path:'compliance/attempts',body:document.querySelector('#compliance-attempt-list'),initial:attemptPage,renderRows:attemptRows});
+  });
+  
+  // Build flow HTML
+  function buildFlowHtml() {
+    const FLOW_STEPS = [
+      {id:1,key:'environment',title:'اختيار البيئة وحفظها',desc:'اختر وضع التشغيل: تطوير، محاكاة، أو إنتاج'},
+      {id:2,key:'company',title:'استكمال بيانات المنشأة',desc:'أدخل الاسم، الرقم الضريبي، السجل التجاري، والعنوان'},
+      {id:3,key:'issuer',title:'تعريف وحدة الإصدار',desc:'أنشئ ملف الوحدة المحلية (معرف، نطاق، ربط ضريبي)'},
+      {id:4,key:'key',title:'توليد المفتاح وحمايته',desc:'ولّد مفتاح ECDSA داخل مخزن DPAPI المحمي'},
+      {id:5,key:'csr',title:'إنشاء CSR والتحقق منه',desc:'أنشئ طلب توقيع شهادة وتحقق من صحته'},
+      {id:6,key:'otp',title:'الحصول على OTP وإدخاله',desc:'اطلب رمز التحقق من الهيئة وأدخله'},
+      {id:7,key:'cert',title:'طلب شهادة الامتثال',desc:'احصل على CSID الامتثال من الهيئة'},
+      {id:8,key:'acceptance',title:'تنفيذ فحوصات الامتثال',desc:'أكمل قائمة القبول (17 اختباراً) مع الأدلة'},
+      {id:9,key:'production',title:'طلب شهادة الإنتاج',desc:'احصل على CSID الإنتاج بعد اجتياز القبول'},
+      {id:10,key:'readiness',title:'التحقق من الجاهزية وتفعيل الإصدار',desc:'تأكد من اكتمال المتطلبات وفعل الإنتاج بموافقة المالك'},
+    ];
+    
+    function isErrorForStep(error, stepId) {
+      const stepErrors = {
+        1: ['بيئة'],
+        2: ['منشأة','ضريبي','سجل','عنوان','مدينة','حي','شارع','مبنى'],
+        3: ['وحدة الإصدار','ملف الوحدة','ربط','ضريبي'],
+        4: ['مفتاح','DPAPI','ECDSA'],
+        5: ['CSR','طلب توقيع'],
+        6: ['OTP','رمز التحقق'],
+        7: ['شهادة الامتثال','CSID الامتثال'],
+        8: ['قبول','اختبار','دليل'],
+        9: ['شهادة الإنتاج','CSID الإنتاج'],
+        10: ['جاهزية','إنتاج','محرك','تفعيل'],
+      };
+      const keywords = stepErrors[stepId] || [];
+      return keywords.some(k => error.includes(k));
+    }
+    
+    return FLOW_STEPS.map(step => {
+      const stepData = flowState.details?.[step.key] || {};
+      let statusClass = 'pending';
+      let statusText = 'معلق';
+      let actionHtml = '';
+      
+      if (step.id < flowState.step) {
+        statusClass = 'completed';
+        statusText = 'مكتمل';
+      } else if (step.id === flowState.step) {
+        statusClass = 'current';
+        statusText = 'الحالي';
+      }
+      
+      if (step.id === 1) {
+        actionHtml = `
+          <div class="flow-action">
+            <label>بيئة التشغيل
+              <select id="flow-env-select">
+                <option value="development" ${state.mode==='development'?'selected':''}>تطوير</option>
+                <option value="simulation" ${state.mode==='simulation'?'selected':''}>محاكاة</option>
+                <option value="production" ${state.mode==='production'?'selected':''}>إنتاج</option>
+              </select>
+            </label>
+            <button class="p" id="flow-env-save" ${state.mode!=='development'?'':'disabled'}>حفظ البيئة</button>
+            <p id="flow-env-result" role="status" class="hint"></p>
+          </div>`;
+      } else if (step.id === 2) {
+        actionHtml = `
+          <div class="flow-action">
+            <p class="hint">أكمل بيانات المنشأة في <a href="#settings" id="flow-company-link">الإعدادات ← بيانات المنشأة</a></p>
+            ${state.seller_errors.length?'<ul class="compliance-errors">'+state.seller_errors.map(e=>'<li>'+esc(e)+'</li>').join('')+'</ul>':'<p class="compliance-ok">بيانات المنشأة مكتملة وصحيحة.</p>'}
+          </div>`;
+      } else if (step.id === 3) {
+        if (!issuer) {
+          actionHtml = `
+            <div class="flow-action">
+              <form id="flow-issuer-form">
+                <label>اسم الوحدة الداخلي<input id="flow-issuer-name" maxlength="100" required placeholder="خادم المنشأة الرئيسي"></label>
+                <label>نطاق الخادم
+                  <select id="flow-issuer-scope">
+                    <option value="central_server">خادم مركزي للمنشأة</option>
+                    <option value="independent_branch">خادم فرع مستقل</option>
+                  </select>
+                </label>
+                <button class="p" type="submit">إنشاء ملف وحدة الإصدار</button>
+                <p id="flow-issuer-result" role="status"></p>
+              </form>
+            </div>`;
+        } else if (!issuer.company_vat_matches) {
+          actionHtml = `
+            <div class="flow-action">
+              <p class="compliance-error">الرقم الضريبي (<strong>${esc(issuer.company_vat_number)}</strong>) لا يطابق بيانات المنشأة (<strong>${esc(state.company.vat_number)}</strong>).</p>
+              <p class="hint">صحح بيانات المنشأة ثم حدث ملف الوحدة.</p>
+              <button class="p" id="flow-issuer-update">تحديث ربط الرقم الضريبي</button>
+              <p id="flow-issuer-result" role="status"></p>
+            </div>`;
+        } else {
+          actionHtml = `<p class="compliance-ok">ملف الوحدة: <strong>${esc(issuer.name)}</strong> (${esc(issuerScopeLabels[issuer.scope])})، رقم ضريبي: ${esc(issuer.company_vat_number)} — مطابق ✓</p>`;
+        }
+      } else if (step.id === 4) {
+        if (!stored.has_private_key || !issuerKey?.configured) {
+          actionHtml = `
+            <div class="flow-action">
+              <button class="p" id="flow-key-generate" ${issuer && issuer.company_vat_matches && !state.certificate_migration_required?'':'disabled'} title="توليد مفتاح ECDSA داخل مخزن DPAPI">توليد مفتاح ECDSA داخل مخزن DPAPI</button>
+              <p id="flow-key-result" role="status">${esc(issuerKey?.error||'')}</p>
+              <p class="hint">يحمي DPAPI المفتاح ضمن حساب Windows الحالي. النسخ العادية تشمل قاعدة البيانات فقط.</p>
+            </div>`;
+        } else {
+          actionHtml = `<p class="compliance-ok">المفتاح مولد ومحفوظ. بصمة المفتاح العام: <code>${esc(issuerKey.fingerprint)}</code></p>`;
+        }
+      } else if (step.id === 5) {
+        const csrPem = state.csr_pem;
+        if (!csrPem) {
+          actionHtml = `
+            <div class="flow-action">
+              <button class="p" id="flow-csr-generate" ${issuer && issuerKey?.state==='generated' && issuer.company_vat_matches?'':'disabled'} title="توليد طلب توقيع شهادة (CSR)">إنشاء CSR</button>
+              <p id="flow-csr-result" role="status"></p>
+            </div>`;
+        } else {
+          actionHtml = `
+            <div class="flow-action">
+              <p class="compliance-ok">CSR مولد. بصمة المفتاح: <code>${esc(state.csr_fingerprint)}</code></p>
+              <button class="p" id="flow-csr-verify">التحقق من CSR</button>
+              <button id="flow-csr-download">تنزيل CSR</button>
+              <p id="flow-csr-verify-result" role="status"></p>
+            </div>`;
+        }
+      } else if (step.id === 6) {
+        const otpData = flowState.details?.otp || {status:'not_requested'};
+        if (otpData.status !== 'verified') {
+          if (otpData.status === 'requested') {
+            actionHtml = `
+              <div class="flow-action">
+                <p class="hint">تم طلب OTP. رمز التحقق صالح لـ 10 دقائق.</p>
+                <label>أدخل رمز OTP (6 أرقام)<input id="flow-otp-code" maxlength="6" pattern="\d{6}" placeholder="123456"></label>
+                <button class="p" id="flow-otp-verify">التحقق من OTP</button>
+                <button id="flow-otp-resend">إعادة إرسال OTP</button>
+                <p id="flow-otp-result" role="status"></p>
+              </div>`;
+          } else {
+            actionHtml = `
+              <div class="flow-action">
+                <button class="p" id="flow-otp-request">طلب رمز OTP من الهيئة</button>
+                <p id="flow-otp-result" role="status"></p>
+                <p class="hint">سيتم إرسال الرمز إلى رقم الجوال المسجل لدى الهيئة.</p>
+              </div>`;
+          }
+        } else {
+          actionHtml = `<p class="compliance-ok">تم التحقق من OTP بنجاح في ${esc(dateLabel(otpData.verified_at))}.</p>`;
+        }
+      } else if (step.id === 7) {
+        const certRequest = flowState.details?.certRequest || {status:'not_requested'};
+        const complianceCsid = csid.compliance;
+        if (!complianceCsid) {
+          if (certRequest.status === 'requested') {
+            actionHtml = `
+              <div class="flow-action">
+                <p class="hint">طلب شهادة الامتثال قيد المعالجة...</p>
+                <button class="p" id="flow-cert-check">التحقق من حالة الطلب</button>
+                <p id="flow-cert-result" role="status"></p>
+              </div>`;
+          } else if (certRequest.status === 'approved') {
+            actionHtml = `
+              <div class="flow-action">
+                <p class="compliance-ok">تمت الموافقة على شهادة الامتثال. احصل على CSID الامتثال.</p>
+                <button class="p" id="flow-cert-get-csid">الحصول على CSID الامتثال</button>
+                <p id="flow-cert-result" role="status"></p>
+              </div>`;
+          } else {
+            actionHtml = `
+              <div class="flow-action">
+                <button class="p" id="flow-cert-request">طلب شهادة الامتثال (CSID الامتثال)</button>
+                <p id="flow-cert-result" role="status"></p>
+                <p class="hint">يتطلب OTP محقق مسبقاً.</p>
+              </div>`;
+          }
+        } else {
+          actionHtml = `<p class="compliance-ok">CSID الامتثال نشط: <code>${esc(complianceCsid.csid)}</code> (انتهاء: ${esc(dateLabel(complianceCsid.expires_at))})</p>`;
+        }
+      } else if (step.id === 8) {
+        actionHtml = `
+          <div class="flow-action">
+            <strong class="compliance-score">${acceptance.passed} / ${acceptance.total}</strong>
+            <div class="table-scroll"><table><thead><tr><th>#</th><th>معيار القبول</th><th>النطاق</th><th>الحالة</th><th>الدليل</th></tr></thead><tbody>${acceptanceRows}</tbody></table></div>
+            <p class="hint">الحالة الحالية ${acceptance.pending} بنداً قيد التنفيذ. لا يوجد زر لتسجيل نجاح يدوي؛ يجب ربط النتيجة باختبار فعلي وسجل دليل موثوق.</p>
+          </div>`;
+      } else if (step.id === 9) {
+        const productionCsid = csid.production;
+        if (!productionCsid) {
+          actionHtml = `
+            <div class="flow-action">
+              <button class="p" id="flow-prod-request" ${csid.compliance && csid.compliance.status==='active' && acceptance.pending===0?'':'disabled'} title="طلب CSID الإنتاج">طلب CSID الإنتاج</button>
+              <p id="flow-prod-result" role="status"></p>
+              <p class="hint">يتطلب CSID امتثال نشط واجتياز جميع اختبارات القبول.</p>
+            </div>`;
+        } else {
+          actionHtml = `<p class="compliance-ok">CSID الإنتاج نشط: <code>${esc(productionCsid.csid)}</code> (انتهاء: ${esc(dateLabel(productionCsid.expires_at))})</p>`;
+        }
+      } else if (step.id === 10) {
+        const checks = flowState.details?.readiness?.checks || [];
+        actionHtml = `
+          <div class="flow-action">
+            <div class="readiness-checks">
+              ${checks.map(c=>`<div class="check ${c.passed?'passed':'failed'}"><span class="check-name">${esc(c.name)}</span><span class="check-status">${c.passed?'✓':'✗'}</span><span class="check-msg">${esc(c.message)}</span></div>`).join('')}
+            </div>
+            <button class="p" id="flow-readiness-check" ${flowState.step===10?'':'disabled'}>إعادة فحص الجاهزية</button>
+            <button class="p" id="flow-prod-activate" ${flowState.ready?'':'disabled'}>تفعيل الإنتاج (تأكيد المالك)</button>
+            <p id="flow-readiness-result" role="status"></p>
+          </div>`;
+      }
+      
+      return `
+        <article class="flow-step ${statusClass}" data-step="${step.id}">
+          <div class="flow-step-header">
+            <span class="flow-step-number">${step.id}</span>
+            <div class="flow-step-title">
+              <h4>${esc(step.title)}</h4>
+              <p class="flow-step-desc">${esc(step.desc)}</p>
+            </div>
+            <span class="flow-step-status ${statusClass}">${esc(statusText)}</span>
+          </div>
+          <div class="flow-step-content" ${step.id > flowState.step ? 'hidden' : ''}>
+            ${actionHtml}
+            ${flowState.errors.filter(e => isErrorForStep(e, step.id)).map(e => `<p class="flow-error">${esc(e)}</p>`).join('')}
+          </div>
+        </article>
+      `;
+    }).join('');
+  }
 }
