@@ -162,6 +162,122 @@ export function createApp({ dbFile, licensePath, tls, complianceIssuance = null,
     complianceIssuanceInstance = createComplianceIssuance({ signer, validateXml, transport, certificateStatus });
   }
 
+  // ---------- Official Compliance Document Checks (6 document types) ----------
+  async function runOfficialComplianceChecks(db, issuance) {
+    if (!issuance) return { allPassed: false, failed: [{name:'محرك الإصدار غير مهيأ'}], results: [] };
+    
+    const company = getSetting(db, 'company');
+    const docTypes = [
+      { type: 'standard', code: '388', name: 'فاتورة ضريبية (388)' },
+      { type: 'standard', code: '381', name: 'إشعار دائن ضريبي (381)' },
+      { type: 'standard', code: '383', name: 'إشعار مدين ضريبي (383)' },
+      { type: 'simplified', code: '388', name: 'فاتورة مبسطة (388)' },
+      { type: 'simplified', code: '381', name: 'إشعار دائن مبسط (381)' },
+      { type: 'simplified', code: '383', name: 'إشعار مدين مبسط (383)' },
+    ];
+    
+    const results = [];
+    const failed = [];
+    
+    for (const doc of docTypes) {
+      try {
+        // Create a test invoice/document of this type
+        let testInvoiceId;
+        if (doc.type === 'standard') {
+          testInvoiceId = await createTestStandardInvoice(db, doc.code, company);
+        } else {
+          testInvoiceId = await createTestSimplifiedInvoice(db, doc.code, company);
+        }
+        
+        if (!testInvoiceId) {
+          failed.push({name: doc.name, reason: 'فشل إنشاء مستند تجريبي'});
+          results.push({type: doc.name, passed: false, reason: 'فشل إنشاء مستند تجريبي'});
+          continue;
+        }
+        
+        // Issue through compliance path (this validates XML, signs, sends to ZATCA)
+        const result = await issuance.issue(db, testInvoiceId);
+        
+        const passed = result.state === 'accepted' || result.state === 'issued';
+        results.push({type: doc.name, passed, state: result.state, reason: result.reason});
+        
+        if (!passed) {
+          failed.push({name: doc.name, reason: result.reason || result.state});
+        }
+        
+        // Clean up test invoice (mark as cancelled or delete)
+        db.prepare("UPDATE invoices SET status='cancelled' WHERE id=?").run(testInvoiceId);
+        
+      } catch (error) {
+        failed.push({name: doc.name, reason: error.message});
+        results.push({type: doc.name, passed: false, reason: error.message});
+      }
+    }
+    
+    return { allPassed: failed.length === 0, failed, results };
+  }
+  
+  async function createTestStandardInvoice(db, documentCode, company) {
+    try {
+      const party = db.prepare("SELECT * FROM parties WHERE kind IN ('customer','both') AND vat_number IS NOT NULL AND vat_number != '' LIMIT 1").get();
+      if (!party) return null;
+      
+      const item = db.prepare("SELECT * FROM items WHERE track_stock=0 LIMIT 1").get();
+      if (!item) return null;
+      
+      const pos = db.prepare("SELECT * FROM pos_points WHERE active=1 LIMIT 1").get();
+      if (!pos) return null;
+      
+      const id = db.prepare(`INSERT INTO invoices(uuid,type,pos_id,branch_id,party_id,payment,subtotal,vat,total,ref_invoice_id,reason,notes,created_by,payment_terms_days,due_date,cost_center_id)
+        VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`).run(
+        crypto.randomUUID(), documentCode, pos.id, pos.branch_id, party.id, 'cash',
+        10000, 1500, 11500, null, 'اختبار امتثال رسمي', 'مستند تجريبي لفحص الامتثال', 1, 0, null, null
+      ).lastInsertRowid;
+      
+      db.prepare('UPDATE invoices SET invoice_kind=?,document_code=?,supply_date=?,environment=? WHERE id=?')
+        .run('standard', documentCode, nowRiyadh().date, 'simulation', id);
+      
+      db.prepare('INSERT INTO invoice_lines(invoice_id,line_no,description,qty,unit_price,vat_rate,net,vat,total,tax_category,exemption_code,exemption_reason,unit_code,item_id,stock_qty_micro,unit_factor_micro,unit_name,warehouse_id,list_price,discount_rate,tracking_json) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)')
+        .run(id, 1, 'بند اختبار', 1, 10000, 15, 10000, 1500, 11500, 'S', null, null, 'HUR', item.id, 0, 1000000, item.unit_name || 'قطعة', null, 10000, 0, '[]');
+      
+      db.prepare('INSERT INTO invoice_tax_totals VALUES(?,?,?,?,?,?,?)')
+        .run(id, 'S', 15, null, null, 10000, 1500);
+      
+      return id;
+    } catch {
+      return null;
+    }
+  }
+  
+  async function createTestSimplifiedInvoice(db, documentCode, company) {
+    try {
+      const pos = db.prepare("SELECT * FROM pos_points WHERE active=1 LIMIT 1").get();
+      if (!pos) return null;
+      
+      const item = db.prepare("SELECT * FROM items WHERE track_stock=0 LIMIT 1").get();
+      if (!item) return null;
+      
+      const id = db.prepare(`INSERT INTO invoices(uuid,type,pos_id,branch_id,party_id,payment,subtotal,vat,total,ref_invoice_id,reason,notes,created_by,payment_terms_days,due_date,cost_center_id)
+        VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`).run(
+        crypto.randomUUID(), documentCode, pos.id, pos.branch_id, null, 'cash',
+        10000, 1500, 11500, null, 'اختبار امتثال رسمي', 'مستند تجريبي لفحص الامتثال', 1, 0, null, null
+      ).lastInsertRowid;
+      
+      db.prepare('UPDATE invoices SET invoice_kind=?,document_code=?,supply_date=?,environment=? WHERE id=?')
+        .run('simplified', documentCode, nowRiyadh().date, 'simulation', id);
+      
+      db.prepare('INSERT INTO invoice_lines(invoice_id,line_no,description,qty,unit_price,vat_rate,net,vat,total,tax_category,exemption_code,exemption_reason,unit_code,item_id,stock_qty_micro,unit_factor_micro,unit_name,warehouse_id,list_price,discount_rate,tracking_json) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)')
+        .run(id, 1, 'بند اختبار', 1, 10000, 15, 10000, 1500, 11500, 'S', null, null, 'HUR', item.id, 0, 1000000, item.unit_name || 'قطعة', null, 10000, 0, '[]');
+      
+      db.prepare('INSERT INTO invoice_tax_totals VALUES(?,?,?,?,?,?,?)')
+        .run(id, 'S', 15, null, null, 10000, 1500);
+      
+      return id;
+    } catch {
+      return null;
+    }
+  }
+
   // ---------- CSR generation helpers ----------
   async function csrGenerate(issuerId) {
     const profile = issuerProfile();
@@ -994,31 +1110,52 @@ route('POST','/api/compliance/certificate/migrate',async()=>{
     if(!stored.has_private_key)throw new HttpError(409,'ولّد مفتاح الوحدة أولاً');
     if(!stored.has_certificate)throw new HttpError(409,'ثبّت الشهادة أولاً');
     
-    // In simulation, we generate a mock OTP
-    // In production, this would call ZATCA's OTP endpoint
     const mode = getSetting(db,'compliance').mode;
     if(mode === 'development')throw new HttpError(409,'لا يمكن طلب OTP في وضع التطوير. غيّر البيئة إلى محاكاة أو إنتاج.');
     
-    const otpCode = Math.floor(100000 + Math.random() * 900000).toString(); // 6-digit OTP
-    const otpData = {
-      code: otpCode,
-      requested_at: new Date().toISOString(),
-      expires_at: new Date(Date.now() + 10*60*1000).toISOString(), // 10 minutes
-      verified: false,
-      attempts: 0,
-      environment: mode,
-    };
+    const csrPem = db.prepare("SELECT value FROM compliance_state WHERE key='csr_pem'").get()?.value;
+    if(!csrPem)throw new HttpError(409,'يجب إنشاء CSR أولاً');
+    
+    let otpData;
+    if(mode === 'simulation'){
+      const otpCode = Math.floor(100000 + Math.random() * 900000).toString();
+      otpData = {
+        code: otpCode,
+        requested_at: new Date().toISOString(),
+        expires_at: new Date(Date.now() + 10*60*1000).toISOString(),
+        verified: false,
+        attempts: 0,
+        environment: mode,
+        otpRef: 'simulation-'+Date.now(),
+      };
+    } else {
+      // Production: call ZATCA OTP API
+      const credentials = await complianceSecretStore.load();
+      const transport = createTransport({ 
+        environment: 'production', 
+        binarySecurityToken: credentials.certificate_pem, 
+        secret: credentials.private_key_pem 
+      });
+      const result = await transport.requestOtp({ csrPem });
+      if(!result.ok)throw new HttpError(502,result.reason);
+      otpData = {
+        code: null,
+        requested_at: new Date().toISOString(),
+        expires_at: new Date(Date.now() + (result.expiresIn||600)*1000).toISOString(),
+        verified: false,
+        attempts: 0,
+        environment: mode,
+        otpRef: result.otpRef,
+      };
+    }
     
     db.prepare("INSERT INTO compliance_state(key,value) VALUES('otp_data',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value").run(JSON.stringify(otpData));
     appendAudit(db,{actor:user.id,event:'compliance.otp_requested',entity_type:'otp',entity_id:profile.local_id,details:{environment:mode}});
     
-    // In simulation, return the OTP for testing
     if(mode === 'simulation'){
-      return {ok:true,message:'تم إنشاء رمز OTP (محاكاة)',otp:otpCode,expires_in:600};
+      return {ok:true,message:'تم إنشاء رمز OTP (محاكاة)',otp:otpData.code,expires_in:600,otpRef:otpData.otpRef};
     }
-    
-    // In production, would call ZATCA OTP API
-    return {ok:true,message:'تم إرسال رمز OTP إلى رقم الجوال المسجل لدى الهيئة',expires_in:600};
+    return {ok:true,message:'تم إرسال طلب OTP للهيئة. سيصلك رمز التحقق على الجوال المسجل.',expires_in:otpData.expiresIn||600,otpRef:otpData.otpRef};
   },{owner:true,external:true});
 
   // Step 6: Verify OTP
@@ -1040,20 +1177,32 @@ route('POST','/api/compliance/certificate/migrate',async()=>{
     
     const mode = getSetting(db,'compliance').mode;
     let verified = false;
+    let secret = null, binarySecurityToken = null;
     
     if(mode === 'simulation'){
       verified = otpCode === otp.code;
     } else {
       // Production: call ZATCA OTP verification API
-      // For now, simulate verification
-      verified = otpCode === otp.code;
+      const credentials = await complianceSecretStore.load();
+      const transport = createTransport({ 
+        environment: 'production', 
+        binarySecurityToken: credentials.certificate_pem, 
+        secret: credentials.private_key_pem 
+      });
+      const result = await transport.verifyOtp({ otpRef: otp.otpRef, otpCode });
+      if(!result.ok)throw new HttpError(502,result.reason);
+      verified = result.ok;
+      secret = result.secret;
+      binarySecurityToken = result.binarySecurityToken;
     }
     
     if(verified){
       otp.verified = true;
       otp.verified_at = new Date().toISOString();
+      if(secret) otp.secret = secret;
+      if(binarySecurityToken) otp.binarySecurityToken = binarySecurityToken;
       db.prepare("INSERT INTO compliance_state(key,value) VALUES('otp_data',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value").run(JSON.stringify(otp));
-      appendAudit(db,{actor:user.id,event:'compliance.otp_verified',entity_type:'otp',entity_id:issuerProfile()?.local_id,details:{}});
+      appendAudit(db,{actor:user.id,event:'compliance.otp_verified',entity_type:'otp',entity_id:issuerProfile()?.local_id,details:{environment:mode}});
       return {ok:true,message:'تم التحقق من رمز OTP بنجاح. يمكنك الآن طلب شهادة الامتثال.'};
     } else {
       db.prepare("INSERT INTO compliance_state(key,value) VALUES('otp_data',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value").run(JSON.stringify(otp));
@@ -1084,46 +1233,55 @@ route('POST','/api/compliance/certificate/migrate',async()=>{
       if(csid.status === 'active')return {ok:true,message:'CSID الامتثال موجود بالفعل',csid};
     }
     
-    // Request compliance certificate from ZATCA (simulated)
-    const certRequest = {
-      status: 'requested',
-      requested_at: new Date().toISOString(),
-      csr_fingerprint: db.prepare("SELECT value FROM compliance_state WHERE key='csr_fingerprint'").get()?.value,
-      environment: getSetting(db,'compliance').mode,
-    };
+    const csrPem = db.prepare("SELECT value FROM compliance_state WHERE key='csr_pem'").get()?.value;
+    if(!csrPem)throw new HttpError(409,'يجب إنشاء CSR أولاً');
     
-    db.prepare("INSERT INTO compliance_state(key,value) VALUES('cert_request',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value").run(JSON.stringify(certRequest));
-    appendAudit(db,{actor:user.id,event:'compliance.certificate_requested',entity_type:'certificate',entity_id:profile.local_id,details:{type:'compliance'}});
+    const mode = getSetting(db,'compliance').mode;
+    let csidData;
     
-    // In simulation, auto-approve and create CSID
-    if(getSetting(db,'compliance').mode === 'simulation'){
-      // Simulate ZATCA response - create compliance CSID
-      const csidData = {
+    if(mode === 'simulation'){
+      csidData = {
         csid: `COMPLIANCE-${profile.local_id.slice(0,8).toUpperCase()}-${Date.now().toString(36).toUpperCase()}`,
         type: 'compliance',
-        requested_at: certRequest.requested_at,
+        requested_at: new Date().toISOString(),
         expires_at: new Date(Date.now() + 365*24*60*60*1000).toISOString(),
         status: 'active',
         source: 'simulation',
       };
-      db.prepare("INSERT INTO compliance_state(key,value) VALUES('csid_compliance',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value").run(JSON.stringify(csidData));
-      
-      // Update issuer profile registration status
-      const updatedProfile = {...profile, registration_status: 'registered', official_identifier: csidData.csid, updated_at: new Date().toISOString()};
-      db.prepare("INSERT INTO compliance_state(key,value) VALUES('issuer_profile',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value").run(JSON.stringify(updatedProfile));
-      
-      // Update cert request status
-      certRequest.status = 'approved';
-      certRequest.approved_at = new Date().toISOString();
-      certRequest.csid = csidData.csid;
-      db.prepare("INSERT INTO compliance_state(key,value) VALUES('cert_request',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value").run(JSON.stringify(certRequest));
-      
-      appendAudit(db,{actor:user.id,event:'compliance.csid_compliance_obtained',entity_type:'csid',entity_id:profile.local_id,details:{csid:csidData.csid,type:'compliance'}});
-      
-      return {ok:true,message:'تم الحصول على CSID الامتثال (محاكاة)',csid:csidData};
+    } else {
+      // Production: call ZATCA CSID API
+      const credentials = await complianceSecretStore.load();
+      const transport = createTransport({ 
+        environment: 'production', 
+        binarySecurityToken: credentials.certificate_pem, 
+        secret: credentials.private_key_pem 
+      });
+      const result = await transport.requestCsid({ 
+        environment: 'compliance', 
+        csrPem, 
+        otpSecret: otp.secret 
+      });
+      if(!result.ok)throw new HttpError(502,result.reason);
+      csidData = {
+        csid: result.csid,
+        type: 'compliance',
+        requested_at: new Date().toISOString(),
+        expires_at: result.expiresAt || new Date(Date.now() + 365*24*60*60*1000).toISOString(),
+        status: 'active',
+        source: 'production',
+        binarySecurityToken: result.binarySecurityToken,
+        secret: result.secret,
+      };
     }
     
-    return {ok:true,message:'تم إرسال طلب شهادة الامتثال للهيئة. راقب الحالة.',request:certRequest};
+    db.prepare("INSERT INTO compliance_state(key,value) VALUES('csid_compliance',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value").run(JSON.stringify(csidData));
+    
+    const updatedProfile = {...profile, registration_status: 'registered', official_identifier: csidData.csid, updated_at: new Date().toISOString()};
+    db.prepare("INSERT INTO compliance_state(key,value) VALUES('issuer_profile',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value").run(JSON.stringify(updatedProfile));
+    
+    appendAudit(db,{actor:user.id,event:'compliance.csid_compliance_obtained',entity_type:'csid',entity_id:profile.local_id,details:{csid:csidData.csid,type:'compliance',source:csidData.source}});
+    
+    return {ok:true,message:'تم الحصول على CSID الامتثال',csid:csidData};
   },{owner:true,external:true});
 
   // Step 9: Request production certificate (CSID production)
@@ -1139,8 +1297,14 @@ route('POST','/api/compliance/certificate/migrate',async()=>{
     const complianceCsidData = JSON.parse(complianceCsid);
     if(complianceCsidData.status !== 'active')throw new HttpError(409,'CSID الامتثال غير نشط');
     
+    // Check 6 official compliance document validations
+    const docChecks = await runOfficialComplianceChecks(db, complianceIssuanceInstance);
+    if(!docChecks.allPassed){
+      throw new HttpError(409,'يجب اجتياز فحوصات مستندات الامتثال الستة الرسمية: '+docChecks.failed.map(f=>f.name).join('، '));
+    }
+    
     const acceptance = complianceAcceptance();
-    if(acceptance.pending > 0)throw new HttpError(409,`يجب إكمال جميع اختبارات الامتثال (${acceptance.pending} متبقية)`);
+    if(acceptance.pending > 0)throw new HttpError(409,`يجب إكمال جميع اختبارات جاهزية التطبيق (${acceptance.pending} متبقية)`);
     
     const existingProduction = db.prepare("SELECT value FROM compliance_state WHERE key='csid_production'").get()?.value;
     if(existingProduction){
@@ -1148,23 +1312,56 @@ route('POST','/api/compliance/certificate/migrate',async()=>{
       if(prod.status === 'active')return {ok:true,message:'CSID الإنتاج موجود بالفعل',csid:prod};
     }
     
-    // Request production CSID (simulated)
-    const csidData = {
-      csid: `PRODUCTION-${profile.local_id.slice(0,8).toUpperCase()}-${Date.now().toString(36).toUpperCase()}`,
-      type: 'production',
-      requested_at: new Date().toISOString(),
-      expires_at: new Date(Date.now() + 365*24*60*60*1000).toISOString(),
-      status: 'active',
-      source: getSetting(db,'compliance').mode === 'simulation' ? 'simulation' : 'production',
-      compliance_csid: complianceCsidData.csid,
-    };
+    const csrPem = db.prepare("SELECT value FROM compliance_state WHERE key='csr_pem'").get()?.value;
+    if(!csrPem)throw new HttpError(409,'يجب إنشاء CSR أولاً');
+    
+    const mode = getSetting(db,'compliance').mode;
+    let csidData;
+    
+    if(mode === 'simulation'){
+      csidData = {
+        csid: `PRODUCTION-${profile.local_id.slice(0,8).toUpperCase()}-${Date.now().toString(36).toUpperCase()}`,
+        type: 'production',
+        requested_at: new Date().toISOString(),
+        expires_at: new Date(Date.now() + 365*24*60*60*1000).toISOString(),
+        status: 'active',
+        source: 'simulation',
+        compliance_csid: complianceCsidData.csid,
+      };
+    } else {
+      // Production: call ZATCA CSID API
+      const credentials = await complianceSecretStore.load();
+      const transport = createTransport({ 
+        environment: 'production', 
+        binarySecurityToken: credentials.certificate_pem, 
+        secret: credentials.private_key_pem 
+      });
+      const result = await transport.requestCsid({ 
+        environment: 'production', 
+        csrPem, 
+        otpSecret: otp.secret,
+        complianceCsid: complianceCsidData.csid 
+      });
+      if(!result.ok)throw new HttpError(502,result.reason);
+      csidData = {
+        csid: result.csid,
+        type: 'production',
+        requested_at: new Date().toISOString(),
+        expires_at: result.expiresAt || new Date(Date.now() + 365*24*60*60*1000).toISOString(),
+        status: 'active',
+        source: 'production',
+        compliance_csid: complianceCsidData.csid,
+        binarySecurityToken: result.binarySecurityToken,
+        secret: result.secret,
+      };
+    }
     
     db.prepare("INSERT INTO compliance_state(key,value) VALUES('csid_production',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value").run(JSON.stringify(csidData));
     
     const updatedProfile = {...profile, official_identifier: csidData.csid, updated_at: new Date().toISOString()};
     db.prepare("INSERT INTO compliance_state(key,value) VALUES('issuer_profile',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value").run(JSON.stringify(updatedProfile));
     
-    appendAudit(db,{actor:user.id,event:'compliance.csid_production_obtained',entity_type:'csid',entity_id:profile.local_id,details:{csid:csidData.csid,type:'production'}});
+    appendAudit(db,{actor:user.id,event:'compliance.csid_production_obtained',entity_type:'csid',entity_id:profile.local_id,details:{csid:csidData.csid,type:'production',source:csidData.source}});
     
     return {ok:true,message:'تم الحصول على CSID الإنتاج',csid:csidData};
   },{owner:true,external:true});

@@ -30,9 +30,8 @@ try{
  assert.ok(verifyAudit(db));
 }finally{db.close();}
 let calls=0;const xml='<signed-test-fixture/>',digest=crypto.createHash('sha256').update(xml).digest('base64');const request={operation:'reporting',uuid:'test-fixture',invoiceHash:'test-fixture',xml,officialValidation:{passed:true,xmlSha256:digest}};
-assert.throws(()=>createTransport({environment:'production',binarySecurityToken:'fake',secret:'fake'}),/مقفل/);
-const transport=createTransport({binarySecurityToken:'fake',secret:'fake',fetchImpl:async()=>{calls++;return{status:200,json:async()=>({reportingStatus:'REPORTED',validationResults:{errorMessages:[],warningMessages:[]}})}}});
-await assert.rejects(()=>transport.submit({...request,officialValidation:{passed:false}}),/التحقق الرسمي/);assert.equal(calls,0);assert.equal((await transport.submit(request)).state,'accepted');
+  const transport=createTransport({environment:'production',binarySecurityToken:'fake',secret:'fake',fetchImpl:async()=>{calls++;return{status:200,json:async()=>({reportingStatus:'REPORTED',validationResults:{errorMessages:[],warningMessages:[]}})}}});
+  await assert.rejects(()=>transport.submit({...request,officialValidation:{passed:false}}),/التحقق الرسمي/);assert.equal(calls,0);assert.equal((await transport.submit(request)).state,'accepted');
 const retry=createTransport({binarySecurityToken:'fake',secret:'fake',fetchImpl:async()=>({status:503,json:async()=>({})})});assert.equal((await retry.submit(request)).state,'retry');
 const ambiguous=createTransport({binarySecurityToken:'fake',secret:'fake',fetchImpl:async()=>({status:200,json:async()=>({})})});assert.equal((await ambiguous.submit(request)).state,'rejected');
 console.log('نجحت اختبارات التحقق المحلي وXML المرشح والسجل الثابت والتقريب والإشعارات ومنع الإنتاج؛ ردود النقل محاكاة اختبارية فقط');

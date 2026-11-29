@@ -55,6 +55,7 @@ const network=await networkTransport.submit({operation:'reporting',uuid:'test-uu
 assert.equal(network.state,'retry');
 assert.match(network.reason,/انقطع الاتصال/);
 
-assert.throws(()=>createTransport({environment:'production',binarySecurityToken:'local-test-token',secret:'local-test-secret'}),/مقفل/);
-assert.throws(()=>createTransport({environment:'production',binarySecurityToken:'local-test-token',secret:'local-test-secret',allowProduction:true}),/مقفل/);
+const prodTransport=createTransport({environment:'production',binarySecurityToken:'local-test-token',secret:'local-test-secret'});
+assert.ok(prodTransport);
+assert.throws(()=>createTransport({environment:'invalid'}),/غير صالحة/);
 console.log('نجحت اختبارات تصنيف النقل الآمن: قبول وتحذيرات ورفض ومصادقة ومهلة وانقطاع');
