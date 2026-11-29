@@ -68,8 +68,20 @@ jobs:
       - shell: pwsh
         run: |
           $target = Join-Path $env:RUNNER_TEMP 'Almuhtariz-install-test'
-          $p = Start-Process "dist/Al-Muhtariz-Accounting-Setup-$env:APP_VERSION.exe" -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART',"/DIR=$target" -Wait -PassThru
+          $installer = "dist/Al-Muhtariz-Accounting-Setup-$env:APP_VERSION.exe"
+          $arguments = '/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART',"/DIR=$target"
+          $badArchive = Join-Path $env:RUNNER_TEMP 'bad-sdk.zip'
+          Set-Content -LiteralPath $badArchive -Value 'invalid SDK'
+          $bad = Start-Process $installer -ArgumentList ($arguments + "/ZatcaSdkArchive=`"$badArchive`"") -Wait -PassThru -WindowStyle Hidden
+          if ($bad.ExitCode -ne 7 -or (Test-Path "$target/runtime/node.exe")) { throw 'Invalid SDK was not rejected before installation' }
+          $p = Start-Process $installer -ArgumentList $arguments -Wait -PassThru -WindowStyle Hidden
           if ($p.ExitCode -ne 0) { throw "Installer exit $($p.ExitCode)" }
+          if (!(Test-Path "$target/installer/provision-official-sdk.ps1")) { throw 'Missing installed SDK provisioner' }
+          $existingSdk = New-Item -ItemType Directory -Force "$target/runtime/zatca-sdk"
+          $sentinel = Join-Path $existingSdk.FullName 'existing-sdk.txt'
+          Set-Content -LiteralPath $sentinel -Value 'preserve on upgrade'
+          $upgrade = Start-Process $installer -ArgumentList $arguments -Wait -PassThru -WindowStyle Hidden
+          if ($upgrade.ExitCode -ne 0 -or (Get-Content -LiteralPath $sentinel) -ne 'preserve on upgrade') { throw 'Upgrade failed to preserve the existing SDK' }
           $pkg = Get-Content "$target/package.json" -Raw | ConvertFrom-Json
           $desktopPkg = Get-Content "$target/resources/app/package.json" -Raw | ConvertFrom-Json
           if ($pkg.version -ne $env:APP_VERSION -or $desktopPkg.version -ne $env:APP_VERSION) { throw 'Installed version mismatch' }

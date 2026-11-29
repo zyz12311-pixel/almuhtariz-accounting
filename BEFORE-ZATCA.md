@@ -61,3 +61,10 @@ sample certificate directory. The installed runtime detects runtime/zatca-sdk
 and uses its bundled Java 11. An operator can also point ZATCA_SDK_HOME at their
 own extracted SDK. ZATCA_SDK_COMMAND_CONFIG continues to override auto-detection.
 The standard CI artifact excludes the official SDK.
+
+The Windows installer now offers a ZATCA SDK page. Select the original Java SDK
+3.4.8 ZIP obtained from ZATCA to install it for the current Windows user. For
+silent Setup, use /ZatcaSdkArchive="C:\path\to\official-sdk.zip".
+Setup checks the archive SHA-256 and provisions runtime/zatca-sdk atomically.
+You can leave the SDK selection blank during upgrades. An existing SDK remains
+in place, and Setup continues to use the original database and DPAPI locations.
