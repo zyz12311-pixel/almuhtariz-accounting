@@ -450,19 +450,243 @@ const tabs = {
   async invoice() {
     const profile=sessionStorage.printProfile==='pos'?'pos':'accountant', key=profile==='pos'?'invoice_pos':'invoice';
     const [s,c]=await Promise.all([api('settings/'+key),api('settings/company')]);
-    $('#tab').innerHTML='<div class="print-intro"><div><span class="eyebrow">مركز الطباعة</span><h2>فاتورتك، على مقاس عملك</h2><p>قالبان مستقلان وبيانات منشأة واحدة. تعديل أحد القالبين لا يغيّر الآخر.</p></div><div class="profile-switch"><button data-print-profile="accountant" class="'+(profile==='accountant'?'on':'')+'">â–¤ طباعة المحاسب</button><button data-print-profile="pos" class="'+(profile==='pos'?'on':'')+'">â–£ إيصال نقطة البيع</button></div></div><details class="card identity-panel"><summary>بيانات المنشأة وشعار العميل <small>مشتركة بين القالبين</small></summary><div id="company-form"></div></details><div class="split print-split"><section class="card print-controls" id="f"><div class="section-heading"><div><h3>'+ (profile==='pos'?'قالب نقطة البيع':'قالب المحاسب')+'</h3><p>يحفظ هذا القالب بشكل مستقل</p></div><span class="status issued">'+(profile==='pos'?'POS':'ACCOUNTING')+'</span></div><label>مقاس الورق</label><div class="paper-presets"><button type="button" data-paper="A4">A4 <small>مستند كامل</small></button><button type="button" data-paper="A5">A5 <small>مستند مختصر</small></button><button type="button" data-paper="80mm">80 mm <small>إيصال حراري</small></button></div>'+fld('paper','القياس المختار',s.paper,'select',[['A4','A4 آ· 210 أ— 297 مم'],['A5','A5 آ· 148 أ— 210 مم'],['80mm','حراري آ· عرض 80 مم']])+'<div class="row">'+fld('fontSize','حجم الخط (نقطة)',s.fontSize,'number')+fld('accent','لون الطباعة',s.accent,'color')+'</div><h4>هوامش الورق (مم)</h4><div class="row">'+fld('marginTop','أعلى',s.marginTop,'number')+fld('marginBottom','أسفل',s.marginBottom,'number')+'</div><div class="row">'+fld('marginRight','يمين',s.marginRight,'number')+fld('marginLeft','يسار',s.marginLeft,'number')+'</div><h4>مساحتك الخاصة</h4>'+fld('headerText','الترويسة آ· عنوان، أرقام تواصل، معلومات إضافية',s.headerText,'textarea')+fld('footerText','التذييل آ· رسالة العميل أو معلوماته',s.footerText,'textarea')+fld('terms','شروط البيع أو التأجير أو تنفيذ الأعمال',s.terms,'textarea')+'<details class="advanced-print"><summary>خيارات إضافية للشعار والأعمدة والتباعد</summary><div class="row">'+fld('logoPosition','موضع شعار العميل',s.logoPosition,'select',[['right','يمين'],['center','وسط'],['left','يسار']])+fld('logoSize','حجم الشعار (بكسل)',s.logoSize,'number')+'</div><div class="row">'+fld('headerAlign','محاذاة الترويسة',s.headerAlign,'select',[['right','يمين'],['center','وسط'],['left','يسار']])+fld('lineSpacing','تباعد الأسطر',s.lineSpacing,'number')+'</div><div class="row">'+fld('qrPosition','موضع QR',s.qrPosition,'select',[['bottom-right','أسفل يمين'],['bottom-center','أسفل وسط'],['bottom-left','أسفل يسار']])+fld('qrSize','حجم QR (بكسل)',s.qrSize,'number')+'</div>'+fld('cellPadding','مسافة داخل خلايا الجدول (بكسل)',s.cellPadding,'number')+fld('showItemNo','ترقيم البنود',s.showItemNo,'checkbox')+fld('showUnitPrice','إظهار سعر الوحدة',s.showUnitPrice,'checkbox')+fld('showVatCol','إظهار نسبة الضريبة لكل بند',s.showVatCol,'checkbox')+fld('showPayment','طريقة الدفع',s.showPayment,'checkbox')+fld('showSignature','التوقيع والختم',s.showSignature,'checkbox')+fld('watermark','علامة مائية',s.watermark)+'</details><div class="fixed-fields"><b>بيانات ثابتة دائمًا</b><p>هوية المنشأة ورقمها الضريبي والسجل عند إدخاله، رقم الفاتورة وتاريخها، بيانات العميل المسجلة، الإجماليات والضريبة وQR.</p></div><div class="row"><button class="p" id="save">حفظ قالب '+(profile==='pos'?'نقطة البيع':'المحاسب')+'</button><button id="reset-print">إلغاء التغييرات</button></div><p class="hint">اختر الورق نفسه من نافذة الطباعة. الإيصال الحراري يتطلب ضبط الطابعة على عرض 80 مم؛ لا يختار المتصفح جهاز الطابعة تلقائيًا.</p></section><section class="print-preview"><div class="section-heading"><h3>معاينة مباشرة</h3><span id="preview-state" class="hint">جاري التحميل…</span></div><iframe class="pv" id="pv" title="معاينة قالب الطباعة" sandbox="allow-scripts"></iframe></section></div>';
+    
+    // Default values for paper size presets
+    const paperPresets = {
+      A4: {paper:'A4',fontSize:13,marginTop:8,marginBottom:8,marginLeft:8,marginRight:8,showItemNo:true,showUnitPrice:true,showVatCol:true,logoPosition:'right',logoSize:90,qrSize:110,logoOffsetX:0,logoOffsetY:0,logoHeaderGap:8,headerPosition:'right',headerAlign:'right',headerOffsetX:0,headerOffsetY:0,headerCompanyNameSize:18,headerCompanyNameWeight:'700',headerDetailsSize:10,headerLineSpacing:1.6,headerTitleGap:10,qrOffsetX:0,qrOffsetY:0,totalsAlign:'left',totalsFontSize:11,totalsHighlight:true,totalsLineSpacing:1.2,totalsTableGap:10,footerAlign:'center',footerFontSize:9,footerFontWeight:'400',footerLineSpacing:1.5,footerOffsetX:0,footerOffsetY:0,colWidthNo:5,colWidthDesc:35,colWidthQty:12,colWidthUnitPrice:15,colWidthVat:10,colWidthTotal:23,headerFontSize:10,bodyFontSize:10,rowHeight:28,borderWidth:1,titleOffsetX:0,titleOffsetY:0,titleMarginTop:6,titleMarginBottom:6,fontWeight:'700'},
+      A5: {paper:'A5',fontSize:12,marginTop:8,marginBottom:8,marginLeft:8,marginRight:8,showItemNo:true,showUnitPrice:true,showVatCol:true,logoPosition:'right',logoSize:80,qrSize:100,logoOffsetX:0,logoOffsetY:0,logoHeaderGap:8,headerPosition:'right',headerAlign:'right',headerOffsetX:0,headerOffsetY:0,headerCompanyNameSize:16,headerCompanyNameWeight:'700',headerDetailsSize:9,headerLineSpacing:1.5,headerTitleGap:8,qrOffsetX:0,qrOffsetY:0,totalsAlign:'left',totalsFontSize:10,totalsHighlight:true,totalsLineSpacing:1.2,totalsTableGap:8,footerAlign:'center',footerFontSize:9,footerFontWeight:'400',footerLineSpacing:1.5,footerOffsetX:0,footerOffsetY:0,colWidthNo:5,colWidthDesc:35,colWidthQty:12,colWidthUnitPrice:15,colWidthVat:10,colWidthTotal:23,headerFontSize:9,bodyFontSize:9,rowHeight:26,borderWidth:1,titleOffsetX:0,titleOffsetY:0,titleMarginTop:6,titleMarginBottom:6,fontWeight:'700'},
+      '80mm': {paper:'80mm',fontSize:11,marginTop:3,marginBottom:3,marginLeft:3,marginRight:3,showItemNo:false,showUnitPrice:false,showVatCol:false,logoPosition:'center',logoSize:60,qrSize:100,logoOffsetX:0,logoOffsetY:0,logoHeaderGap:6,headerPosition:'center',headerAlign:'center',headerOffsetX:0,headerOffsetY:0,headerCompanyNameSize:14,headerCompanyNameWeight:'700',headerDetailsSize:9,headerLineSpacing:1.4,headerTitleGap:6,qrOffsetX:0,qrOffsetY:0,totalsAlign:'left',totalsFontSize:10,totalsHighlight:true,totalsLineSpacing:1.1,totalsTableGap:6,footerAlign:'center',footerFontSize:8,footerFontWeight:'400',footerLineSpacing:1.4,footerOffsetX:0,footerOffsetY:0,colWidthNo:5,colWidthDesc:40,colWidthQty:15,colWidthUnitPrice:15,colWidthVat:0,colWidthTotal:25,headerFontSize:9,bodyFontSize:9,rowHeight:22,borderWidth:1,titleOffsetX:0,titleOffsetY:0,titleMarginTop:6,titleMarginBottom:6,fontWeight:'700'}
+    };
+
+    const makeSlider = (key, label, value, min, max, step, unit='', suffix='') => {
+      return `<label class="slider-field" data-k="${key}">${label}<div class="slider-row"><input type="range" min="${min}" max="${max}" step="${step}" value="${value}"><input type="number" data-k="${key}" min="${min}" max="${max}" step="${step}" value="${value}" style="width:80px">${unit?`<span class="unit">${unit}</span>`:''}</div></label>`;
+    };
+
+    const makeSelect = (key, label, value, options) => `<label>${label}<select data-k="${key}">${options.map(([v,t])=>`<option value="${v}" ${String(value)===String(v)?'selected':''}>${t}</option>`).join('')}</select></label>`;
+
+    const makeCheckbox = (key, label, value) => `<label class="ck"><input type="checkbox" data-k="${key}" ${value?'checked':''}> ${label}</label>`;
+
+    const makeTextarea = (key, label, value) => `<label>${label}<textarea data-k="${key}" rows="3">${esc(value)}</textarea></label>`;
+
+    const section = (title, id, content) => `
+      <details class="print-section" id="${id}" open>
+        <summary class="section-summary">
+          <span>${title}</span>
+          <div class="section-actions">
+            <button type="button" class="reset-section" data-section="${id}" title="استعادة إعدادات هذا القسم">↺</button>
+          </div>
+        </summary>
+        <div class="section-content">${content}</div>
+      </details>`;
+
+    // 1. الورق والهوامش
+    const paperSection = section('الورق والهوامش', 'section-paper', `
+      <label>مقاس الورق</label>
+      <div class="paper-presets">
+        <button type="button" data-paper="A4">A4 <small>مستند كامل</small></button>
+        <button type="button" data-paper="A5">A5 <small>مستند مختصر</small></button>
+        <button type="button" data-paper="80mm">80 mm <small>إيصال حراري</small></button>
+      </div>
+      ${makeSelect('paper','القياس المختار',s.paper,[['A4','A4 · 210 × 297 مم'],['A5','A5 · 148 × 210 مم'],['80mm','حراري · عرض 80 مم']])}
+      <div class="row">
+        ${makeSlider('fontSize','حجم الخط الأساسي (نقطة)',s.fontSize,8,24,0.5,'نقطة')}
+        ${fld('accent','لون الطباعة',s.accent,'color')}
+      </div>
+      <h4>هوامش الورق (مم)</h4>
+      <div class="row">${makeSlider('marginTop','أعلى',s.marginTop,0,25,0.5,'مم')}${makeSlider('marginBottom','أسفل',s.marginBottom,0,25,0.5,'مم')}</div>
+      <div class="row">${makeSlider('marginRight','يمين',s.marginRight,0,25,0.5,'مم')}${makeSlider('marginLeft','يسار',s.marginLeft,0,25,0.5,'مم')}</div>
+    `);
+
+    // 2. الشعار
+    const logoSection = section('الشعار', 'section-logo', `
+      ${makeSelect('logoPosition','موقع الشعار',s.logoPosition,[['right','يمين'],['center','وسط'],['left','يسار']])}
+      ${makeSlider('logoSize','حجم الشعار (بكسل)',s.logoSize,30,180,1,'بكسل')}
+      <div class="row">${makeSlider('logoOffsetX','إزاحة أفقية',s.logoOffsetX,-50,50,1,'مم')}${makeSlider('logoOffsetY','إزاحة عمودية',s.logoOffsetY,-50,50,1,'مم')}</div>
+      ${makeSlider('logoHeaderGap','المسافة بين الشعار والترويسة',s.logoHeaderGap,0,30,1,'مم')}
+    `);
+
+    // 3. ترويسة المنشأة
+    const headerSection = section('ترويسة المنشأة', 'section-header', `
+      ${makeSelect('headerPosition','موقع الترويسة',s.headerPosition,[['right','يمين'],['center','وسط'],['left','يسار']])}
+      ${makeSelect('headerAlign','محاذاة نص الترويسة',s.headerAlign,[['right','يمين'],['center','وسط'],['left','يسار']])}
+      <div class="row">${makeSlider('headerOffsetX','إزاحة أفقية',s.headerOffsetX,-50,50,1,'مم')}${makeSlider('headerOffsetY','إزاحة عمودية',s.headerOffsetY,-50,50,1,'مم')}</div>
+      <div class="row">${makeSlider('headerCompanyNameSize','حجم خط اسم المنشأة',s.headerCompanyNameSize,8,28,0.5,'نقطة')}${makeSelect('headerCompanyNameWeight','سماكة خط اسم المنشأة',s.headerCompanyNameWeight,[['400','عادي'],['500','متوسط'],['600','شبه سميك'],['700','سميك']])}</div>
+      ${makeSlider('headerDetailsSize','حجم خط بيانات المنشأة',s.headerDetailsSize,7,16,0.5,'نقطة')}
+      ${makeSlider('headerLineSpacing','المسافة بين الأسطر',s.headerLineSpacing,1,2.4,0.1)}
+      ${makeSlider('headerTitleGap','المسافة بين الترويسة وعنوان الفاتورة',s.headerTitleGap,0,30,1,'مم')}
+    `);
+
+    // 4. عنوان الفاتورة
+    const titleSection = section('عنوان الفاتورة', 'section-title', `
+      ${makeSelect('headerAlign','محاذاة العنوان',s.headerAlign,[['right','يمين'],['center','وسط'],['left','يسار']])}
+      ${makeSlider('fontSize','حجم الخط',s.fontSize,8,24,0.5,'نقطة')}
+      ${makeSelect('fontWeight','سماكة الخط',s.fontWeight || '700',[['400','عادي'],['500','متوسط'],['600','شبه سميك'],['700','سميك']])}
+      <div class="row">${makeSlider('titleOffsetX','إزاحة أفقية',s.titleOffsetX || 0,-50,50,1,'مم')}${makeSlider('titleOffsetY','إزاحة عمودية',s.titleOffsetY || 0,-50,50,1,'مم')}</div>
+      <div class="row">${makeSlider('titleMarginTop','المسافة قبل العنوان',s.titleMarginTop || 6,0,30,1,'مم')}${makeSlider('titleMarginBottom','المسافة بعد العنوان',s.titleMarginBottom || 6,0,30,1,'مم')}</div>
+      ${makeTextarea('title','عنوان الفاتورة (القياسية)',s.title)}
+      ${makeTextarea('creditTitle','عنوان إشعار الدائن',s.creditTitle)}
+    `);
+
+    // 5. جدول الأصناف
+    const tableSection = section('جدول الأصناف', 'section-table', `
+      <h4>عرض الأعمدة (%)</h4>
+      <div class="row">${makeSlider('colWidthNo','#',s.colWidthNo,3,15,1,'%')}${makeSlider('colWidthDesc','الوصف',s.colWidthDesc,20,50,1,'%')}</div>
+      <div class="row">${makeSlider('colWidthQty','الكمية',s.colWidthQty,8,20,1,'%')}${makeSlider('colWidthUnitPrice','سعر الوحدة',s.colWidthUnitPrice,10,25,1,'%')}</div>
+      <div class="row">${makeSlider('colWidthVat','الضريبة %',s.colWidthVat,0,15,1,'%')}${makeSlider('colWidthTotal','الإجمالي',s.colWidthTotal,15,30,1,'%')}</div>
+      <div class="row">
+        ${makeSlider('headerFontSize','حجم خط العناوين',s.headerFontSize,7,14,0.5,'نقطة')}
+        ${makeSlider('bodyFontSize','حجم خط المحتوى',s.bodyFontSize,7,14,0.5,'نقطة')}
+      </div>
+      <div class="row">${makeSlider('rowHeight','ارتفاع الصف',s.rowHeight,16,40,1,'بكسل')}${makeSlider('borderWidth','سماكة الحدود',s.borderWidth,0,3,0.5,'بكسل')}</div>
+      <div class="row">${makeSlider('cellPadding','التباعد الداخلي',s.cellPadding,2,12,1,'بكسل')}${makeSlider('lineSpacing','تباعد الأسطر',s.lineSpacing,1,2.4,0.1)}</div>
+      <div class="row">
+        ${makeCheckbox('showItemNo','إظهار رقم البند',s.showItemNo)}
+        ${makeCheckbox('showUnitPrice','إظهار سعر الوحدة',s.showUnitPrice)}
+      </div>
+      <div class="row">
+        ${makeCheckbox('showVatCol','إظهار عمود الضريبة',s.showVatCol)}
+        ${makeCheckbox('showPayment','إظهار طريقة الدفع',s.showPayment)}
+      </div>
+    `);
+
+    // 6. الإجماليات
+    const totalsSection = section('الإجماليات', 'section-totals', `
+      ${makeSelect('totalsAlign','محاذاة مجموعة الإجماليات',s.totalsAlign,[['left','يسار'],['center','وسط'],['right','يمين']])}
+      ${makeSlider('totalsFontSize','حجم خط الإجماليات',s.totalsFontSize,8,16,0.5,'نقطة')}
+      ${makeCheckbox('totalsHighlight','إبراز الإجمالي النهائي',s.totalsHighlight)}
+      ${makeSlider('totalsLineSpacing','التباعد بين الأسطر',s.totalsLineSpacing,1,2,0.1)}
+      ${makeSlider('totalsTableGap','المسافة بين الجدول والإجماليات',s.totalsTableGap,0,30,1,'مم')}
+    `);
+
+    // 7. الكيوار QR
+    const qrSection = section('الكيوار QR', 'section-qr', `
+      ${makeSelect('qrPosition','موقع الكيوار',s.qrPosition,[['bottom-right','أسفل يمين'],['bottom-center','أسفل وسط'],['bottom-left','أسفل يسار']])}
+      ${makeSlider('qrSize','حجم الكيوار (بكسل)',s.qrSize,80,180,1,'بكسل')}
+      <div class="row">${makeSlider('qrOffsetX','إزاحة أفقية',s.qrOffsetX,-50,50,1,'مم')}${makeSlider('qrOffsetY','إزاحة عمودية',s.qrOffsetY,-50,50,1,'مم')}</div>
+      <p class="hint">يتم المحافظة على المساحة البيضاء المحيطة بالكيوار ومنع تداخله مع الإجماليات أو التذييل.</p>
+    `);
+
+    // 8. التذييل
+    const footerSection = section('التذييل والهوامش', 'section-footer', `
+      ${makeSelect('footerAlign','محاذاة نص التذييل',s.footerAlign,[['left','يسار'],['center','وسط'],['right','يمين']])}
+      ${makeSlider('footerFontSize','حجم الخط',s.footerFontSize,7,14,0.5,'نقطة')}
+      ${makeSelect('footerFontWeight','سماكة الخط',s.footerFontWeight,[['400','عادي'],['500','متوسط'],['600','شبه سميك'],['700','سميك']])}
+      ${makeSlider('footerLineSpacing','التباعد بين الأسطر',s.footerLineSpacing,1,2,0.1)}
+      <div class="row">${makeSlider('footerOffsetX','إزاحة أفقية',s.footerOffsetX,-50,50,1,'مم')}${makeSlider('footerOffsetY','إزاحة عمودية',s.footerOffsetY,-50,50,1,'مم')}</div>
+      ${makeTextarea('footerText','نص التذييل',s.footerText)}
+      ${makeTextarea('terms','الشروط والأحكام',s.terms)}
+      ${makeTextarea('watermark','العلامة المائية',s.watermark)}
+      ${makeCheckbox('showSignature','إظهار سطر التوقيع',s.showSignature)}
+    `);
+
+    $('#tab').innerHTML = `
+      <div class="print-intro">
+        <div><span class="eyebrow">مركز الطباعة</span><h2>فاتورتك، على مقاس عملك</h2><p>قالبان مستقلان وبيانات منشأة واحدة. تعديل أحد القالبين لا يغيّر الآخر.</p></div>
+        <div class="profile-switch">
+          <button data-print-profile="accountant" class="${profile==='accountant'?'on':''}">▤ طباعة المحاسب</button>
+          <button data-print-profile="pos" class="${profile==='pos'?'on':''}">▣ إيصال نقطة البيع</button>
+        </div>
+      </div>
+      <details class="card identity-panel">
+        <summary>بيانات المنشأة وشعار العميل <small>مشتركة بين القالبين</small></summary>
+        <div id="company-form"></div>
+      </details>
+      <div class="split print-split">
+        <section class="card print-controls" id="f">
+          <div class="section-heading"><div><h3>${profile==='pos'?'قالب نقطة البيع':'قالب المحاسب'}</h3><p>يحفظ هذا القالب بشكل مستقل</p></div><span class="status issued">${profile==='pos'?'POS':'ACCOUNTING'}</span></div>
+          ${paperSection}${logoSection}${headerSection}${titleSection}${tableSection}${totalsSection}${qrSection}${footerSection}
+          <button class="p" id="save">حفظ القالب</button>
+          <button id="reset-print" class="d" style="margin-right:8px">إلغاء التغييرات</button>
+        </section>
+        <aside class="print-preview">
+          <div class="section-heading"><span id="preview-state">جاري تحميل المعاينة…</span></div>
+          <iframe class="pv" id="pv" sandbox="allow-scripts allow-same-origin"></iframe>
+        </aside>
+      </div>
+    `;
+
     let dirty=false,timer,version=0,companyDraft={...c};const form=$('#f'),frame=$('#pv'),previewState=$('#preview-state');
+    
     const preview=()=>{clearTimeout(timer);const current=++version;timer=setTimeout(async()=>{try {const r=await fetch('/api/invoice-preview',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({profile,settings:collect(form),company:companyDraft})});const text=await r.text();if(current!==version||!frame.isConnected)return;if(!r.ok)throw new Error(JSON.parse(text).error||'تعذر عرض المعاينة');frame.srcdoc=text;previewState.textContent='معاينة '+(profile==='pos'?'نقطة البيع':'المحاسب');}catch(e){if(current===version){previewState.textContent=e.message;}}},180);};
+    
     bindCompanyForm(c,data=>{companyDraft=data;preview();});
     form.oninput=()=>{dirty=true;preview();};
-    $$('[data-paper]').forEach(b=>b.onclick=()=>{const paper=b.dataset.paper;const values=paper==='80mm'?{paper,fontSize:11,marginTop:3,marginBottom:3,marginLeft:3,marginRight:3,showItemNo:false,showUnitPrice:false,showVatCol:false,logoPosition:'center',logoSize:60,qrSize:100}:{paper,fontSize:13,marginTop:8,marginBottom:8,marginLeft:8,marginRight:8,showItemNo:true,showUnitPrice:true,showVatCol:true,logoPosition:'right',logoSize:90,qrSize:110};Object.entries(values).forEach(([k,v])=>{const el=$('[data-k="'+k+'"]',form);if(el.type==='checkbox')el.checked=v;else el.value=v;});dirty=true;preview();});
-    const limits={fontSize:[8,24,.5],logoSize:[30,180,1],qrSize:[80,180,1],marginTop:[0,25,.5],marginBottom:[0,25,.5],marginLeft:[0,25,.5],marginRight:[0,25,.5],lineSpacing:[1,2.4,.1],cellPadding:[2,12,1]};Object.entries(limits).forEach(([k,v])=>{const el=$('[data-k="'+k+'"]',form);el.min=v[0];el.max=v[1];el.step=v[2];});
-    $$('[data-print-profile]').forEach(b=>b.onclick=()=>{if(b.dataset.printProfile===profile)return;if(dirty)return msg('احفظ القالب أو اضغط إلغاء التغييرات قبل الانتقال للقالب الآخر');sessionStorage.printProfile=b.dataset.printProfile;tabs.invoice();});
+    
+    // Paper preset buttons
+    $$('[data-paper]').forEach(b=>b.onclick=()=>{
+      const paper=b.dataset.paper;
+      const values=paperPresets[paper];
+      Object.entries(values).forEach(([k,v])=>{
+        const el=$('[data-k="'+k+'"]',form)[0];
+        if(el){if(el.type==='checkbox')el.checked=v;else if(el.tagName==='SELECT')el.value=v;else el.value=v;}
+      });
+      dirty=true;preview();
+    });
+    
+    // Set min/max/step for all number/range inputs
+    const limits={
+      fontSize:[8,24,.5],logoSize:[30,180,1],logoOffsetX:[-50,50,1],logoOffsetY:[-50,50,1],logoHeaderGap:[0,30,1],
+      headerOffsetX:[-50,50,1],headerOffsetY:[-50,50,1],headerCompanyNameSize:[8,28,.5],headerDetailsSize:[7,16,.5],headerLineSpacing:[1,2.4,.1],headerTitleGap:[0,30,1],
+      marginTop:[0,25,.5],marginBottom:[0,25,.5],marginLeft:[0,25,.5],marginRight:[0,25,.5],
+      qrSize:[80,180,1],qrOffsetX:[-50,50,1],qrOffsetY:[-50,50,1],
+      lineSpacing:[1,2.4,.1],cellPadding:[2,12,1],
+      colWidthNo:[3,15,1],colWidthDesc:[20,50,1],colWidthQty:[8,20,1],colWidthUnitPrice:[10,25,1],colWidthVat:[0,15,1],colWidthTotal:[15,30,1],
+      headerFontSize:[7,14,.5],bodyFontSize:[7,14,.5],rowHeight:[16,40,1],borderWidth:[0,3,.5],
+      totalsFontSize:[8,16,.5],totalsLineSpacing:[1,2,.1],totalsTableGap:[0,30,1],
+      footerFontSize:[7,14,.5],footerLineSpacing:[1,2,.1],footerOffsetX:[-50,50,1],footerOffsetY:[-50,50,1],
+      titleOffsetX:[-50,50,1],titleOffsetY:[-50,50,1],titleMarginTop:[0,30,1],titleMarginBottom:[0,30,1]
+    };
+    Object.entries(limits).forEach(([k,v])=>{
+      $$('[data-k="'+k+'"]',form).forEach(el=>{
+        if(el.tagName==='INPUT' && (el.type==='number' || el.type==='range')){el.min=v[0];el.max=v[1];el.step=v[2];}
+      });
+    });
+    
+    // Sync range and number inputs
+    form.addEventListener('input', e => {
+      if(e.target.type === 'range'){
+        const num = form.querySelector('input[type="number"][data-k="'+e.target.dataset.k+'"]');
+        if(num) num.value = e.target.value;
+      }else if(e.target.type === 'number' && e.target.dataset.k){
+        const range = form.querySelector('input[type="range"][data-k="'+e.target.dataset.k+'"]');
+        if(range) range.value = e.target.value;
+      }
+    });
+    
+    // Section reset buttons
+    $$('.reset-section', form).forEach(btn=>{
+      btn.onclick = () => {
+        const sectionId = btn.dataset.section;
+        const preset = paperPresets[s.paper];
+        const sectionEl = $('#'+sectionId, form);
+        const keys = Object.keys(preset);
+        $$('[data-k]', sectionEl).forEach(el=>{
+          const k = el.dataset.k;
+          if(keys.includes(k)){
+            const v = preset[k];
+            if(el.type==='checkbox')el.checked=v;
+            else if(el.tagName==='SELECT')el.value=v;
+            else el.value=v;
+            // sync range
+            const range = sectionEl.querySelector('input[type="range"][data-k="'+k+'"]');
+            const num = sectionEl.querySelector('input[type="number"][data-k="'+k+'"]');
+            if(range) range.value=v;
+            if(num) num.value=v;
+          }
+        });
+        dirty=true;preview();
+      };
+    });
+    
+    // Reset all to defaults
     $('#reset-print').onclick=()=>tabs.invoice();
+    
+    // Profile switch
+    $$('[data-print-profile]').forEach(b=>b.onclick=()=>{if(b.dataset.printProfile===profile)return;if(dirty)return msg('احفظ القالب أو اضغط إلغاء التغييرات قبل الانتقال للقالب الآخر');sessionStorage.printProfile=b.dataset.printProfile;tabs.invoice();});
+    
     $('#save').onclick=guard(async()=>{await api('settings/'+key,{method:'PUT',body:collect(form)});dirty=false;msg('تم حفظ قالب '+(profile==='pos'?'نقطة البيع':'المحاسب')+' وحده',true);preview();});
     preview();
-  },
-  async company() {
+  },async company() {
     const c=await api('settings/company');$('#tab').innerHTML='<div class="card"><h3>بيانات منشأة العميل</h3><p class="hint">هذه البيانات وشعار العميل تظهر في المستندات. شعار المحترز خاص بالتطبيق.</p><div id="company-form"></div></div>';bindCompanyForm(c);
   },
   async pos() {
