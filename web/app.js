@@ -102,12 +102,21 @@ const canOpenLocalPage = (role, key) => {
 };
 let workspace = 'trade';
 if (!WORKSPACES[workspace]) workspace = 'trade';
+let portalExitPending = false;
 function shell(body) {
+  const previousNav = $('#app > .shell > nav');
+  const navScroll = previousNav?.scrollTop ?? 0;
+  const navScrollLeft = previousNav?.scrollLeft ?? 0;
   const cur = location.hash.slice(1) || (S.state.user.role === 'staff' ? 'pos' : 'dashboard'), w = WORKSPACES[workspace];
   $('#app').innerHTML = '<div class="shell"><nav aria-label="القائمة الرئيسية"><a class="brand" href="#'+(S.state.user.role==='staff'?'pos':'dashboard')+'"><img class="brand-logo" src="/assets/almuhtariz-logo.png" alt="شعار المحترز"><strong dir="rtl">المحترز للمحاسبة<small>وإدارة الأعمال</small></strong></a><div class="workspace-label">مساحة العمل</div><select id="workspace" aria-label="النشاط">' + Object.entries(WORKSPACES).filter(([key])=>visibleWorkspace(key)).map(([k,v])=>'<option value="'+k+'" '+(k===workspace?'selected':'')+'>'+v.name+'</option>').join('') + '</select><div class="nav-label">إدارة الأعمال</div>'+NAV.filter(([k]) => canOpenLocalPage(S.state.user.role, k)).map(([k,t])=>'<a class="'+(cur===k?'on':'')+'" href="#'+k+'" '+(cur===k?'aria-current="page"':'')+'><span class="nav-icon" aria-hidden="true">'+ICONS[k]+'</span>'+t+'</a>').join('')+'<div class="nav-bottom"><div class="profile"><span class="avatar">'+esc(S.state.user.username.slice(0,1))+'</span><div><b>'+esc(S.state.user.username)+'</b><small>'+({owner:'مالك المنشأة',accountant:'محاسب',staff:'موظف'}[S.state.user.role]||'')+'</small></div><button id="out" aria-label="تسجيل الخروج">â†ھ</button></div></div></nav><main><header class="topbar"><div><span class="eyebrow">'+esc(w.name)+'</span><span class="top-divider">/</span><span>'+esc(NAV.find(([k])=>k===cur)?.[1]||'نظرة عامة')+'</span></div><div class="top-actions"><button type="button" id="return-portals" class="button" style="font-weight:700;border:1px solid currentColor;white-space:nowrap" aria-label="العودة إلى بوابات الدخول وتسجيل الخروج">← العودة إلى بوابات الدخول</button><span class="today">'+fdate(S.state.today)+'</span><a id="top-primary-action" class="button p" href="#new">ï¼‹ فاتورة جديدة</a></div></header><div class="content"><div id="msg" class="msg" role="status" hidden></div>'+(S.state.compliance_mode==='production'?'': '<div class="development-notice">'+(S.state.compliance_mode==='simulation'?'بيئة المحاكاة — المستندات غير صالحة للاستخدام الضريبي':'بيئة التطوير — المستندات غير صالحة للاستخدام الضريبي')+'</div>')+''+body+'</div><footer class="app-footer"><span dir="rtl">المحترز للمحاسبة</span><span>تفاصيل أقل. وضوح أكثر. · '+esc(S.state.version||'')+'</span></footer></main></div>';
+  const nextNav = $('#app > .shell > nav');
+  if(nextNav){nextNav.scrollTop=navScroll;nextNav.scrollLeft=navScrollLeft;}
   if(S.state.user.role==='staff'){$('#workspace').hidden=true;$('.workspace-label').hidden=true;$('#top-primary-action').href='#pos';$('#top-primary-action').textContent='نقطة البيع';}
   $('#workspace').onchange = e => { workspace=visibleWorkspace(e.target.value)?e.target.value:'trade';localStorage.setItem('smartz.workspace',workspace); route(); };
   const returnToPortals = guard(async () => {
+    if(portalExitPending)return;
+    portalExitPending=true;
+    try {
     await api('logout', { method: 'POST', body: {} });
     delete sessionStorage.localAuthenticated;delete sessionStorage.skipActivityOnce;
     // Don't wait for IndexedDB cleanup - reload immediately
@@ -117,6 +126,7 @@ function shell(body) {
     }
     history.replaceState(null,'',location.pathname+location.search);
     location.reload();
+    } catch(error){portalExitPending=false;throw error;}
   });
   $('#out').onclick = returnToPortals;
   $('#return-portals').onclick = returnToPortals;
@@ -532,7 +542,17 @@ async function reviewInvoice(total, count) {
 }
 
 // ---------- التشغيل ----------
+let routeRunning=false, routePending=false;
 async function route() {
+ if(portalExitPending)return;
+ routePending=true;
+ if(routeRunning)return;
+ routeRunning=true;
+ try {
+   while(routePending&&!portalExitPending){routePending=false;await renderRoute();}
+ } finally {routeRunning=false;}
+}
+async function renderRoute() {
  if(S.state.mode==='cloud' && S.state.user){const cloud=await import('./cloud-workspace.js');return cloud.renderCloudWorkspace(S.state,api);}
  if(S.state?.user?.role==='staff'){workspace='trade';S.activitySelected=true;if(location.hash!=='#pos')history.replaceState(null,'','#pos');}
  if (!S.introComplete && sessionStorage.almuhtarizOpened !== '1') return openingScreen();
@@ -546,7 +566,8 @@ async function route() {
  try {
    await pages[page]();
  } catch (error) {
-   shell(`<div class="msg">${esc(error.message)}</div>`);
+   if(!routePending&&!portalExitPending)shell(`<div class="msg" role="alert">${esc(error.message)}</div><button type="button" id="retry-page">إعادة المحاولة</button>`);
+   const retry=$('#retry-page');if(retry)retry.onclick=()=>route();
  }
 }
 (async () => {
