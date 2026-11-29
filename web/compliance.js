@@ -59,11 +59,11 @@ export async function renderCompliance({api,shell,esc}){
      <p id="compliance-migration-result" role="status"></p>
      <div class="compliance-actions">
        <button type="button" id="compliance-generate-csr" ${issuer&&issuerKey?.state==='generated'&&issuer.company_vat_matches?'':'disabled'} title="توليد طلب توقيع شهادة (CSR)">إنشاء CSR</button>
-       <button type="button" disabled title="إجراء التجديد والإلغاء غير منفذ">تجديد / إلغاء الشهادة</button>
+       <button type="button" id="compliance-revoke-local" ${!csid.certificate_configured||csid.certificate_revoked?'disabled':''}>إيقاف الشهادة محلياً</button>
      </div>
      <p id="compliance-csr-result" role="status"></p>
      ${state.csr_generated?'<div class="compliance-csr-display"><h4>CSR مولد</h4><pre class="csr-pem" dir="ltr">'+esc(state.csr_pem)+'</pre><button type="button" id="compliance-download-csr">تنزيل CSR</button></div>':''}
-     <p class="hint">لن تظهر مفاتيح خاصة أو رموز مصادقة هنا. التجديد والإلغاء لم يكتمل تنفيذهما.</p>
+     <p class="hint">لن تظهر مفاتيح خاصة أو رموز مصادقة هنا. الإلغاء الرسمي والتحقق منه عبر بوابة فاتورة.</p>
     <div class="compliance-alert"><strong>حماية المفتاح والاستعادة</strong><span>يحمي DPAPI المفتاح ضمن حساب Windows الحالي. النسخ العادية تشمل قاعدة البيانات فقط؛ استعادة المفتاح تتطلب نسخة Windows محمية لحساب DPAPI على المضيف والحساب نفسيهما. عند فقدهما، يلزم إعادة تهيئة الوحدة بمفتاح جديد.</span></div>
     </article>
   </section>
@@ -82,9 +82,9 @@ export async function renderCompliance({api,shell,esc}){
      ${csidCard(csid,'production')}
      ${csid.csid_renewal?'<div class="compliance-alert"><strong>طلب تجديد معلق</strong><span>تم طلب التجديد في '+esc(dateLabel(csid.csid_renewal.requested_at))+' — يجب إنشاء CSR جديد وتقديمه للهيئة.</span></div>':''}
      <div class="compliance-actions">
-       <label for="compliance-otp">رمز الربط OTP من منصة فاتورة</label><input id="compliance-otp" type="password" inputmode="numeric" autocomplete="off" maxlength="6" pattern="[0-9]{6}" /><button type="button" class="p" id="compliance-request-csid-compliance" ${state.csr_generated && !csid.compliance && issuer && issuer.registration_status==='not_registered'?'':'disabled'} title="طلب CSID الامتثال">طلب CSID الامتثال</button>
+       <label for="compliance-otp">رمز الربط أو التجديد من منصة فاتورة</label><input id="compliance-otp" type="password" inputmode="numeric" autocomplete="off" maxlength="6" pattern="[0-9]{6}" /><button type="button" class="p" id="compliance-request-csid-compliance" ${state.csr_generated && !csid.compliance && issuer && issuer.registration_status==='not_registered'?'':'disabled'} title="طلب CSID الامتثال">طلب CSID الامتثال</button>
        <button type="button" class="p" id="compliance-request-csid-production" ${csid.compliance && csid.compliance.status==='active' && !csid.production && ['388:01','381:01','383:01','388:02','381:02','383:02'].every(k=>csid.checks?.[k]?.passed)?'':'disabled'} title="طلب شهادة التشغيل للبيئة المختارة">طلب CSID الإنتاج</button>
-       <button type="button" class="p" id="compliance-renew-csid" disabled title="التجديد غير متاح بعد">طلب تجديد</button>
+       <button type="button" class="p" id="compliance-renew-csid" ${csid.production?.environment===state.mode&&!csid.certificate_revoked?'':'disabled'}>طلب تجديد</button>
      </div>
      <button type="button" id="activate-issuance" ${!csid.production||state.mode!=='development'?'disabled':''}>تفعيل بيئة الإصدار المسجلة</button>
      <p id="activate-issuance-result" role="status"></p>
@@ -289,14 +289,31 @@ catch(error){result.textContent=error.message;}finally{if(button.isConnected)but
     }
     catch(error){result.textContent=error.message;requestCsidProduction.disabled=false;}
   };
+  const revokeLocal=document.querySelector('#compliance-revoke-local');
+  if(revokeLocal)revokeLocal.onclick=async()=>{
+    if(!window.confirm('إيقاف هذه الشهادة محلياً يوقف إصدار وإرسال الفواتير التنظيمية. هل تريد المتابعة؟'))return;
+    revokeLocal.disabled=true;
+    try{
+      await api('compliance/certificate/revoke',{method:'POST',body:{}});
+      await renderCompliance({api,shell,esc});
+      document.querySelector('#compliance-csr-result').textContent='تم إيقاف الشهادة محلياً';
+    }catch(error){
+      document.querySelector('#compliance-csr-result').textContent=error.message;
+      revokeLocal.disabled=false;
+    }
+  };
   const renewCsid=document.querySelector('#compliance-renew-csid');
   if(renewCsid)renewCsid.onclick=async()=>{
     const result=document.querySelector('#compliance-csid-result');
+    const field=document.querySelector('#compliance-otp');
+    const otp=field.value.trim();
+    if(!/^\d{6}$/.test(otp.trim())){result.textContent='أدخل رمز التجديد المكوّن من ستة أرقام';return;}
+    field.value='';
     renewCsid.disabled=true;result.textContent='يجري طلب التجديد…';
     try{
-      const outcome=await api('compliance/csid/renew',{method:'POST',body:{}});
+      const outcome=await api('compliance/csid/renew',{method:'POST',body:{otp:otp.trim()}});
       await renderCompliance({api,shell,esc});
-      document.querySelector('#compliance-csid-result').textContent='تم طلب التجديد: '+outcome.renewal.message;
+      document.querySelector('#compliance-csid-result').textContent='تم تجديد شهادة التشغيل: '+outcome.csid.csid;
     }
     catch(error){result.textContent=error.message;renewCsid.disabled=false;}
   };

@@ -57,6 +57,8 @@ class Raw { constructor(body, type = 'text/html; charset=utf-8', headers = {}) {
 class FileRaw {constructor(download,headers){Object.assign(this,{download,headers});}}
 const MIME = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript', '.css': 'text/css', '.svg': 'image/svg+xml', '.png': 'image/png' };
 
+const onboardingOperations = new Set();
+
 export function createApp({ dbFile, licensePath, tls, complianceIssuance = null, complianceSecretStore: suppliedComplianceSecretStore = null, reportingIntervalMs = 0, releaseEnvironment, complianceCredentialsPath }) {
   if(complianceIssuance&&['issue','reportReady','retryClearances','processQueue'].some(name=>typeof complianceIssuance[name]!=='function'))throw new TypeError('موفر إصدار الامتثال غير صالح');
   const complianceSecretStore=suppliedComplianceSecretStore??(
@@ -79,7 +81,7 @@ export function createApp({ dbFile, licensePath, tls, complianceIssuance = null,
   const legacyComplianceCredentials=()=>{const settings=getSetting(db,'compliance');return {certificatePem:settings.certificate_pem||'',privateKeyPem:settings.private_key_pem||''};};
   const legacyComplianceCredentialsExist=()=>{const credentials=legacyComplianceCredentials();return Boolean(credentials.certificatePem||credentials.privateKeyPem);};
   const storedCredentialState=async issuerId=>{
-    if(!complianceSecretStore)return{available:false,issuer_matches:false,has_private_key:false,has_certificate:false,certificate_expires_at:null};
+    if(!complianceSecretStore)return{available:false,issuer_matches:false,has_private_key:false,has_certificate:false,certificate_expires_at:null,revoked:false,revocation_type:null,revoked_at:null};
     if(!complianceSecretStore.has())return{available:true,issuer_matches:false,has_private_key:false,has_certificate:false,certificate_expires_at:null};
     const stored=await complianceSecretStore.load();
     let certificate_expires_at = null;
@@ -95,6 +97,9 @@ export function createApp({ dbFile, licensePath, tls, complianceIssuance = null,
       has_private_key:Boolean(stored.private_key_pem),
       has_certificate:Boolean(stored.certificate_pem),
       certificate_expires_at,
+      revoked:stored.certificate_revoked===true,
+      revocation_type:stored.revocation_type||null,
+      revoked_at:stored.revoked_at||null,
     };
   };
   const route = (m, p, fn, o = {}) => routes.push({ m, re: new RegExp('^' + p.replace(/:(\w+)/g, '(?<$1>[^/]+)') + '$'), fn, ...o });
@@ -129,6 +134,7 @@ export function createApp({ dbFile, licensePath, tls, complianceIssuance = null,
       const profile = issuerProfile();
       if (!profile) throw new HttpError(409, 'أنشئ ملف وحدة الإصدار المحلي أولاً');
       const stored = await storedCredentialState(profile.local_id);
+      if(stored.revoked)throw new HttpError(409,'الشهادة موقوفة محلياً');
       if (!stored.issuer_matches || !stored.has_certificate || !stored.has_private_key) {
         throw new HttpError(400, 'الشهادة والمفتاح المطابقان غير مهيأين لوحدة الإصدار المحلية');
       }
@@ -162,7 +168,7 @@ export function createApp({ dbFile, licensePath, tls, complianceIssuance = null,
       const profile=issuerProfile();
       const stored=await complianceSecretStore.load();
       const credentials=stored.production_credential;
-      if(!profile?.company_vat_matches||stored.issuer_id!==profile.local_id||!['simulation','production'].includes(environment)||credentials?.environment!==environment||!credentials.binarySecurityToken||!credentials.secret){
+      if(stored.certificate_revoked||stored.renewal?.status==='pending_confirmation'||!profile?.company_vat_matches||stored.issuer_id!==profile.local_id||!['simulation','production'].includes(environment)||credentials?.environment!==environment||!credentials.binarySecurityToken||!credentials.secret){
         return {state:'blocked',reason:'شهادة التشغيل وبيانات المصادقة المطابقة للبيئة غير مهيأة'};
       }
       return createTransport({environment,binarySecurityToken:credentials.binarySecurityToken,secret:credentials.secret}).submit(request);
@@ -171,6 +177,7 @@ export function createApp({ dbFile, licensePath, tls, complianceIssuance = null,
       const profile = issuerProfile();
       if (!profile) return { state: 'unconfigured', expiresAt: null, message: 'ملف وحدة الإصدار غير مهيأ' };
       const stored = await storedCredentialState(profile.local_id);
+      if(stored.revoked)return {state:'revoked',expiresAt:stored.certificate_expires_at,message:'الشهادة موقوفة محلياً'};
       if (!stored.issuer_matches || !stored.has_certificate || !stored.has_private_key) return { state: 'missing', expiresAt: null, message: 'الشهادة أو المفتاح غير مهيأ' };
       const credentials=(await complianceSecretStore.load()).production_credential;
       if(credentials?.environment!==getSetting(db,'compliance').mode||!credentials?.binarySecurityToken||!credentials?.secret)return {state:'missing',expiresAt:null,message:'شهادة التشغيل المطابقة للبيئة غير مهيأة'};
@@ -225,6 +232,7 @@ export function createApp({ dbFile, licensePath, tls, complianceIssuance = null,
       throw new HttpError(400, 'الشهادة والمفتاح المطابقان غير مهيأين لوحدة الإصدار المحلية');
     }
     const credentials = await complianceSecretStore.load();
+    if(credentials.certificate_revoked||credentials.renewal?.status==='pending_confirmation')throw new HttpError(409,'الاعتماد موقوف محلياً أو قيد التجديد');
     const privateKey = loadEcdsaPrivateKey(credentials.private_key_pem);
     const certificate = loadEcdsaCertificate(credentials.certificate_pem);
 
@@ -356,7 +364,7 @@ export function createApp({ dbFile, licensePath, tls, complianceIssuance = null,
         const checks=JSON.parse(complianceValue('onboarding_checks')||'{}');
         if(!profile?.company_vat_matches||stored?.issuer_id!==profile.local_id||credential?.environment!==body.mode||!credential?.binarySecurityToken||!credential?.secret||!['388:01','381:01','383:01','388:02','381:02','383:02'].every(k=>checks[k]?.passed&&checks[k]?.requestID===stored.compliance_credential?.requestID))throw new HttpError(409,'أكمل تسجيل الوحدة وفحوصات الامتثال وشهادة التشغيل المطابقة');
         const cert=await storedCredentialState(profile.local_id);
-        if(!cert.issuer_matches||!cert.has_certificate||!cert.has_private_key||!(Date.parse(cert.certificate_expires_at)>Date.now()))throw new HttpError(409,'الشهادة أو المفتاح أو إعداد SDK غير جاهز');
+        if(cert.revoked||!cert.issuer_matches||!cert.has_certificate||!cert.has_private_key||!(Date.parse(cert.certificate_expires_at)>Date.now()))throw new HttpError(409,'الشهادة أو المفتاح أو إعداد SDK غير جاهز');
         const {checkOfficialSdkConfiguration,getOfficialSdkRuntime}=await import('./zatca/runtime-sdk.js');
         try{await getOfficialSdkRuntime();if(process.env.ZATCA_SDK_COMMAND_CONFIG)await checkOfficialSdkConfiguration();}catch(error){throw new HttpError(409,'إعداد SDK غير جاهز: '+error.message);}
       }
@@ -598,7 +606,7 @@ export function createApp({ dbFile, licensePath, tls, complianceIssuance = null,
       key_configured:stored.issuer_matches&&stored.has_private_key,
       issuer_key:issuerKey,
       certificate_migration_required:legacyComplianceCredentialsExist(),
-      credential:credentialStatus(),
+      credential:stored.revoked?{...credentialStatus(),state:'revoked',message:'الشهادة موقوفة محلياً'}:credentialStatus(),
       issuance_flow_configured:Boolean(complianceIssuanceInstance),
       counts:{cleared:counts.cleared||0,reported:counts.reported||0,pending:counts.pending||0,rejected:counts.rejected||0,blocked:counts.blocked||0},
       reporting_ready:db.prepare("SELECT COUNT(*) n FROM regulatory_queue WHERE operation='reporting' AND state='ready'").get().n,
@@ -690,7 +698,7 @@ export function createApp({ dbFile, licensePath, tls, complianceIssuance = null,
   route('GET','/api/compliance/certificate',async()=>{
     const profile=issuerProfile(),stored=await storedCredentialState(profile?.local_id);
     const configured=stored.issuer_matches&&stored.has_certificate;
-    return {configured,has_certificate:configured,migration_required:legacyComplianceCredentialsExist()};
+    return {configured,has_certificate:configured,migration_required:legacyComplianceCredentialsExist(),revoked:stored.revoked,revocation_type:stored.revocation_type,revoked_at:stored.revoked_at};
   },{owner:true});
   route('PUT','/api/compliance/certificate',async({body,user})=>{
     if(user.role!=='owner')throw new HttpError(403,'للاللمك');
@@ -734,13 +742,14 @@ route('POST','/api/compliance/certificate/migrate',async()=>{
 
   // Onboarding credentials remain in the issuer-bound DPAPI store.
   const onboardingEnvironment=()=>['simulation','production'].includes(releaseEnvironment)?releaseEnvironment:complianceValue('onboarding_environment')||'simulation';
-  let onboardingBusy=false;
+  const onboardingKey=path.resolve(dbFile);
+  const onboardingBusy=()=>onboardingOperations.has(onboardingKey);
   async function onboardingExclusive(fn){
     if(releaseEnvironment==='development')throw new HttpError(409,'الربط متاح في بيئة المحاكاة أو الإنتاج');
-    if(onboardingBusy)throw new HttpError(409,'يوجد طلب ربط قيد التنفيذ');
-    onboardingBusy=true;try{return await fn();}finally{onboardingBusy=false;}
+    if(onboardingBusy())throw new HttpError(409,'يوجد طلب ربط قيد التنفيذ');
+    onboardingOperations.add(onboardingKey);try{return await fn();}finally{onboardingOperations.delete(onboardingKey);}
   }
-  async function saveOnboardingCredential(profile,stage,result,environment){
+  async function saveOnboardingCredential(profile,stage,result,environment,renewal){
     const stored=await complianceSecretStore.load();
     if(stored.issuer_id!==profile.local_id)throw new HttpError(409,'هوية مخزن الاعتماد غير مطابقة');
     let pem=Buffer.from(result.binarySecurityToken,'base64').toString('utf8');
@@ -748,8 +757,9 @@ route('POST','/api/compliance/certificate/migrate',async()=>{
     const cert=loadEcdsaCertificate(pem);
     const pub=crypto.createPublicKey(loadEcdsaPrivateKey(stored.private_key_pem).nodeKey).export({format:'der',type:'spki'});
     if(!pub.equals(cert.publicKey.export({format:'der',type:'spki'})))throw new HttpError(409,'الشهادة المستلمة لا تطابق مفتاح الوحدة');
+    if(renewal&&(Date.parse(cert.validFrom)>Date.now()||Date.parse(cert.validTo)<=Date.now()))throw new HttpError(409,'شهادة التجديد خارج فترة صلاحيتها');
     const metadata={csid:String(result.requestID),status:'active',requested_at:new Date().toISOString(),environment};
-    await complianceSecretStore.save({...stored,certificate_pem:pem,[stage+'_credential']:{binarySecurityToken:result.binarySecurityToken,secret:result.secret,requestID:result.requestID,environment}});
+    await complianceSecretStore.save({...stored,certificate_revoked:false,revocation_type:null,revoked_at:null,...(renewal?{renewal:{...renewal,status:'completed',completed_at:new Date().toISOString()}}:{}),certificate_pem:pem,[stage+'_credential']:{binarySecurityToken:result.binarySecurityToken,secret:result.secret,requestID:result.requestID,environment}});
     tx(db,()=>{
       db.prepare("INSERT INTO compliance_state(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value").run('csid_'+stage,JSON.stringify(metadata));
       const updated={...profile,registration_status:'registered',official_identifier:String(result.requestID)};
@@ -760,7 +770,7 @@ route('POST','/api/compliance/certificate/migrate',async()=>{
   route('PUT','/api/compliance/onboarding/environment',({body})=>{
     if(!['simulation','production'].includes(body.environment))throw new HttpError(400,'بيئة الربط غير صالحة');
     if(releaseEnvironment&&body.environment!==releaseEnvironment)throw new HttpError(409,'بيئة الربط لا تطابق مسار البيانات المحدد');
-    if(onboardingBusy||complianceValue('csid_compliance')||complianceValue('csr_pem'))throw new HttpError(409,'اختر البيئة قبل إنشاء CSR');
+    if(onboardingBusy()||complianceValue('csid_compliance')||complianceValue('csr_pem'))throw new HttpError(409,'اختر البيئة قبل إنشاء CSR');
     db.prepare("INSERT INTO compliance_state(key,value) VALUES('onboarding_environment',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value").run(body.environment);
     return {environment:body.environment};
   },{owner:true});
@@ -777,6 +787,7 @@ route('POST','/api/compliance/certificate/migrate',async()=>{
       compliance: complianceCsid ? (({csid,status,requested_at,environment})=>({csid,status,requested_at,environment}))(JSON.parse(complianceCsid)) : null,
       production: productionCsid ? (({csid,status,requested_at,environment})=>({csid,status,requested_at,environment}))(JSON.parse(productionCsid)) : null,
       certificate_configured: certStatus.has_certificate,
+      certificate_revoked: certStatus.revoked,
       certificate_expires_at: certStatus.certificate_expires_at || null,
     };
   },{owner:true});
@@ -887,7 +898,93 @@ route('POST','/api/compliance/certificate/migrate',async()=>{
     });
   },{owner:true,external:true});
 
-  route('POST','/api/compliance/csid/renew',()=>{throw new HttpError(501,'مسار التجديد الرسمي غير متاح بعد؛ لم يرسل طلب تجديد');},{owner:true});
+  const lifecycleCredential=async()=>{
+    const profile=issuerProfile();
+    if(!profile||!complianceSecretStore?.has())throw new HttpError(409,'بيانات وحدة الإصدار غير مهيأة');
+    const stored=await complianceSecretStore.load();
+    if(stored.issuer_id!==profile.local_id)throw new HttpError(409,'مخزن الاعتماد لا يطابق الوحدة');
+    return {profile,stored};
+  };
+
+  route('POST','/api/compliance/certificate/revoke',({body,user})=>onboardingExclusive(async()=>{
+    if(body.revocation_type!==undefined&&body.revocation_type!=='local_revoked')throw new HttpError(409,'يتم الإلغاء الرسمي من بوابة فاتورة');
+    const {profile,stored}=await lifecycleCredential();
+    if(stored.certificate_revoked)return {ok:true,revocation_type:'local_revoked'};
+    if(!stored.certificate_pem)throw new HttpError(409,'لا توجد شهادة لإيقافها');
+    await complianceSecretStore.save({...stored,certificate_revoked:true,revocation_type:'local_revoked',revoked_at:new Date().toISOString()});
+    appendAudit(db,{actor:user.id,event:'compliance.certificate_revoked',entity_type:'certificate',entity_id:profile.local_id,details:{revocation_type:'local_revoked'}});
+    return {ok:true,revocation_type:'local_revoked'};
+  }),{owner:true,external:true});
+
+  route('POST','/api/compliance/issuer/reinitialize',({body,user})=>onboardingExclusive(async()=>{
+    if(body.confirm!==true)throw new HttpError(400,'يلزم تأكيد إعادة تهيئة الاعتماد');
+    const {profile,stored}=await lifecycleCredential();
+    if(!stored.certificate_revoked&&!complianceValue('issuer_reset_pending'))throw new HttpError(409,'أوقف الاعتماد محلياً قبل إعادة التهيئة');
+    tx(db,()=>{
+      if(db.prepare("SELECT 1 FROM regulatory_queue q JOIN invoices i ON i.id=q.invoice_id WHERE i.environment<>'development' AND q.state IN ('ready','sending','retry','blocked') LIMIT 1").get()){
+        throw new HttpError(409,'توجد مستندات تنظيمية معلقة؛ بقيت السجلات والاعتماد محفوظة');
+      }
+      db.prepare("INSERT OR REPLACE INTO compliance_state(key,value) VALUES('issuer_reset_pending',?)").run(profile.local_id);
+    });
+    await complianceSecretStore.save({issuer_id:profile.local_id,certificate_revoked:true,revocation_type:'local_revoked'});
+    tx(db,()=>{
+      const updated={...profile,registration_status:'not_registered',official_identifier:null};
+      delete updated.company_vat_matches;
+      db.prepare("UPDATE compliance_state SET value=? WHERE key='issuer_profile'").run(JSON.stringify(updated));
+      db.prepare("DELETE FROM compliance_state WHERE key IN ('csid_compliance','csid_production','csr_pem','csr_fingerprint','onboarding_checks','issuer_reset_pending') OR key GLOB 'credential_*'").run();
+      appendAudit(db,{actor:user.id,event:'compliance.issuer_reinitialized',entity_type:'issuer_profile',entity_id:profile.local_id,details:{}});
+    });
+    return {ok:true};
+  }),{owner:true,external:true});
+
+  route('POST','/api/compliance/certificate/revoke/verify-official',()=>{
+    throw new HttpError(501,'تحقق من إلغاء الشهادة في قائمة الوحدات ببوابة فاتورة');
+  },{owner:true});
+
+  route('POST','/api/compliance/csid/renew',({body,user})=>onboardingExclusive(async()=>{
+    const {profile,stored}=await lifecycleCredential();
+    const environment=getSetting(db,'compliance').mode;
+    const credentials=stored.production_credential;
+    const csr=complianceValue('csr_pem');
+    if(!profile.company_vat_matches||stored.certificate_revoked||!csr||!credentials||
+      !['simulation','production'].includes(environment)||credentials.environment!==environment||
+      !credentials.binarySecurityToken||!credentials.secret)throw new HttpError(409,'شهادة تشغيل الوحدة أو طلب CSR غير مهيأ للبيئة الحالية');
+    if(!/^\d{6}$/.test(body.otp||''))throw new HttpError(400,'أدخل رمز التجديد من بوابة فاتورة');
+    if(stored.renewal?.status==='pending_confirmation')throw new HttpError(409,'نتيجة المحاولة السابقة غير مؤكدة؛ راجع حالة الوحدة في بوابة فاتورة');
+    const {verifyZatcaCsr}=await import('./zatca/csr.js');
+    const publicKey=crypto.createPublicKey(loadEcdsaPrivateKey(stored.private_key_pem).nodeKey).export({format:'der',type:'spki'});
+    if(verifyZatcaCsr(csr).publicKeyFingerprint!==crypto.createHash('sha256').update(publicKey).digest('hex')){
+      throw new HttpError(409,'طلب CSR لا يطابق المفتاح المحفوظ للوحدة');
+    }
+    const renewal={status:'pending_confirmation',requested_at:new Date().toISOString()};
+    await complianceSecretStore.save({...stored,renewal});
+    let result;
+    try {
+      result=await requestOnboarding({environment,stage:'renewal',otp:body.otp,csr,credentials});
+    } catch(error) {
+      if([400,401,403,422].includes(error.httpStatus)){
+        await complianceSecretStore.save({...stored,renewal:{...renewal,status:'rejected',http_status:error.httpStatus}});
+        throw new HttpError(409,'رفضت الهيئة طلب التجديد عبر واجهة فاتورة');
+      }
+      throw new HttpError(502,'نتيجة طلب التجديد غير مؤكدة؛ راجع بوابة فاتورة قبل المحاولة مجدداً');
+    }
+    try {
+      const saved=await saveOnboardingCredential(profile,'production',result,environment,renewal);
+      appendAudit(db,{actor:user.id,event:'compliance.certificate_renewed',entity_type:'certificate',entity_id:profile.local_id,details:{environment}});
+      return saved;
+    } catch {
+      throw new HttpError(502,'تعذر إكمال حفظ التجديد؛ راجع حالة الاعتماد وبوابة فاتورة');
+    }
+  }),{owner:true,external:true});
+
+  route('GET','/api/compliance/csid/renew/status',async()=>{
+    if(!issuerProfile()||!complianceSecretStore?.has())return {ok:true,renewal:null};
+    const {stored}=await lifecycleCredential();
+    const {status,requested_at,completed_at,http_status}=stored.renewal||{};
+    return {ok:true,renewal:status?{status,requested_at,completed_at,http_status}:null};
+  },{owner:true});
+
+
 
   route('POST','/api/compliance/csr/generate',async({body,user})=>{
     if(user.role!=='owner')throw new HttpError(403,'إدارة CSR للمالك فقط');
