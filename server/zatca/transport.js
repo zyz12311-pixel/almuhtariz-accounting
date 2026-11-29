@@ -23,6 +23,25 @@ export function createTransport({environment='simulation',binarySecurityToken,se
 }
 async function sha256(xml){const {createHash}=await import('node:crypto');return createHash('sha256').update(xml).digest('base64');}
 
+export class OnboardingGatewayError extends Error {
+ constructor(message, status, httpStatus) {
+  super(message);
+  this.status=status;
+  this.httpStatus=httpStatus;
+ }
+}
+
+function onboardingRejection(stage,status) {
+ const code=` (HTTP ${status})`;
+ if([400,401,403,422].includes(status)){
+  const reason=stage==='compliance'||stage==='renewal'
+   ? 'رفضت الهيئة طلب الشهادة. تحقق من رمز بوابة فاتورة للبيئة المختارة ومن طلب CSR'
+   : 'رفضت الهيئة الطلب. تحقق من بيانات اعتماد الامتثال وبيانات الطلب';
+  return new OnboardingGatewayError(reason+code,422,status);
+ }
+ return new OnboardingGatewayError('تعذر إكمال طلب الربط لدى الهيئة'+code,502,status);
+}
+
 export async function requestOnboarding({environment,stage,otp,csr,requestId,credentials,invoice,fetchImpl=globalThis.fetch}){
  if(!['simulation','production'].includes(environment))throw Error('اختر بيئة الربط');
  const paths={compliance:'/compliance',check:'/compliance/invoices',production:'/production/csids',renewal:'/production/csids'};
@@ -43,9 +62,34 @@ export async function requestOnboarding({environment,stage,otp,csr,requestId,cre
   if(stage==='production'&&!requestId)throw Error('معرف طلب الامتثال مطلوب');
   if(stage==='check'&&(!invoice?.uuid||!invoice?.invoiceHash||!invoice?.invoice))throw Error('مستند الامتثال غير مكتمل');
  }
- const response=await fetchImpl(BASES[environment]+paths[stage],{method:stage==='renewal'?'PATCH':'POST',headers,body:JSON.stringify(body),redirect:'error',signal:AbortSignal.timeout(30000)});
- if(!response.ok)throw Object.assign(new Error('رفض طلب الربط: HTTP '+response.status),{httpStatus:response.status});
- const result=await response.json();
- if(stage!=='check'&&(!result.binarySecurityToken||!result.secret||!result.requestID))throw Error('استجابة الشهادة غير مكتملة');
+ const signal=AbortSignal.timeout(30000);
+ let response;
+ try {
+  response=await fetchImpl(BASES[environment]+paths[stage],{method:stage==='renewal'?'PATCH':'POST',headers,body:JSON.stringify(body),redirect:'error',signal});
+ } catch(error) {
+  if(signal.aborted||error.name==='TimeoutError'||error.code==='ETIMEDOUT'||error.cause?.code==='UND_ERR_CONNECT_TIMEOUT'){
+   throw new OnboardingGatewayError('انتهت مهلة الاتصال بالهيئة. راجع حالة الوحدة في بوابة فاتورة قبل إعادة الطلب',504);
+  }
+  throw new OnboardingGatewayError('تعذر الاتصال بالهيئة. راجع حالة الوحدة في بوابة فاتورة قبل إعادة الطلب',502);
+ }
+ if(!response.ok){
+  await response.body?.cancel().catch(()=>{});
+  throw onboardingRejection(stage,response.status);
+ }
+ let result;
+ try {
+  result=await response.json();
+ } catch {
+  if(signal.aborted)throw new OnboardingGatewayError('انتهت مهلة قراءة رد الهيئة. راجع حالة الوحدة في بوابة فاتورة قبل إعادة الطلب',504);
+  throw new OnboardingGatewayError('رد الهيئة غير قابل للقراءة. راجع حالة الوحدة في بوابة فاتورة',502);
+ }
+ if(!result||typeof result!=='object'||Array.isArray(result)||
+   (stage!=='check'&&(
+    typeof result.binarySecurityToken!=='string'||!result.binarySecurityToken.trim()||
+    typeof result.secret!=='string'||!result.secret.trim()||
+    !(Number.isSafeInteger(result.requestID)&&result.requestID>0||typeof result.requestID==='string'&&result.requestID.trim())
+   ))){
+  throw new OnboardingGatewayError('رد الهيئة لا يحتوي على بيانات الربط المطلوبة. راجع حالة الوحدة في بوابة فاتورة',502);
+ }
  return result;
 }

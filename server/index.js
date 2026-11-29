@@ -46,7 +46,7 @@ import { loadEcdsaCertificate, loadEcdsaPrivateKey } from './zatca/node-crypto.j
 import { signInvoiceXml } from './zatca/signature.js';
 import { buildInvoiceXml, candidateHash, regulatoryCandidateHash } from './zatca/xml.js';
 import { createComplianceIssuance } from './zatca/issuance.js';
-import { createTransport, requestOnboarding } from './zatca/transport.js';
+import { createTransport, OnboardingGatewayError, requestOnboarding } from './zatca/transport.js';
 import { extractZatcaQr } from './zatca/qr.js';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
@@ -749,6 +749,14 @@ route('POST','/api/compliance/certificate/migrate',async()=>{
     if(onboardingBusy())throw new HttpError(409,'يوجد طلب ربط قيد التنفيذ');
     onboardingOperations.add(onboardingKey);try{return await fn();}finally{onboardingOperations.delete(onboardingKey);}
   }
+  async function saveNewOnboardingCredential(profile,stage,result,environment){
+    try {
+      return await saveOnboardingCredential(profile,stage,result,environment);
+    } catch(error) {
+      if(error instanceof HttpError)throw error;
+      throw new OnboardingGatewayError('تعذر التحقق من الشهادة المستلمة أو حفظها محلياً. راجع حالة الوحدة في بوابة فاتورة قبل إعادة الطلب',502);
+    }
+  }
   async function saveOnboardingCredential(profile,stage,result,environment,renewal){
     const stored=await complianceSecretStore.load();
     if(stored.issuer_id!==profile.local_id)throw new HttpError(409,'هوية مخزن الاعتماد غير مطابقة');
@@ -808,7 +816,7 @@ route('POST','/api/compliance/certificate/migrate',async()=>{
       if(complianceValue('csid_compliance'))throw new HttpError(409,'شهادة الامتثال موجودة بالفعل');
       const environment=onboardingEnvironment();
       const result=await requestOnboarding({environment,stage:'compliance',otp:body.otp,csr});
-      return saveOnboardingCredential(profile,'compliance',result,environment);
+      return saveNewOnboardingCredential(profile,'compliance',result,environment);
     });
   },{owner:true,external:true});
 
@@ -894,7 +902,7 @@ route('POST','/api/compliance/certificate/migrate',async()=>{
       const checks=JSON.parse(complianceValue('onboarding_checks')||'{}');
       if(!['388:01','381:01','383:01','388:02','381:02','383:02'].every(k=>checks[k]?.requestID===credentials.requestID&&checks[k]?.passed===true))throw new HttpError(409,'أكمل فحوصات الامتثال الستة أولاً');
       const result=await requestOnboarding({environment,stage:'production',requestId:credentials.requestID,credentials});
-      return saveOnboardingCredential(profile,'production',result,environment);
+      return saveNewOnboardingCredential(profile,'production',result,environment);
     });
   },{owner:true,external:true});
 
@@ -964,16 +972,16 @@ route('POST','/api/compliance/certificate/migrate',async()=>{
     } catch(error) {
       if([400,401,403,422].includes(error.httpStatus)){
         await complianceSecretStore.save({...stored,renewal:{...renewal,status:'rejected',http_status:error.httpStatus}});
-        throw new HttpError(409,'رفضت الهيئة طلب التجديد عبر واجهة فاتورة');
+        throw error;
       }
-      throw new HttpError(502,'نتيجة طلب التجديد غير مؤكدة؛ راجع بوابة فاتورة قبل المحاولة مجدداً');
+      throw new OnboardingGatewayError('نتيجة طلب التجديد غير مؤكدة. راجع بوابة فاتورة قبل إعادة الطلب',error.status===504?504:502);
     }
     try {
       const saved=await saveOnboardingCredential(profile,'production',result,environment,renewal);
       appendAudit(db,{actor:user.id,event:'compliance.certificate_renewed',entity_type:'certificate',entity_id:profile.local_id,details:{environment}});
       return saved;
     } catch {
-      throw new HttpError(502,'تعذر إكمال حفظ التجديد؛ راجع حالة الاعتماد وبوابة فاتورة');
+      throw new OnboardingGatewayError('تعذر إكمال حفظ التجديد. راجع حالة الاعتماد وبوابة فاتورة',502);
     }
   }),{owner:true,external:true});
 
@@ -1121,7 +1129,7 @@ route('POST','/api/compliance/certificate/migrate',async()=>{
     } catch (e) {
       if(res.headersSent){res.destroy();return;}
       const st = e.status || 400;
-      send(st, JSON.stringify({ error: st >= 500 ? 'خطأ داخلي' : e.message }));
+      send(st, JSON.stringify({ error: st >= 500 && !(e instanceof OnboardingGatewayError) ? 'خطأ داخلي' : e.message }));
     }
   };
   const server = tls ? https.createServer(tls, handler) : http.createServer(handler);

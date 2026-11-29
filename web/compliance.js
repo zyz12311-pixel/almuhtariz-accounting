@@ -8,13 +8,13 @@ const acceptanceStatusLabels={passed:'مجتاز',pending:'قيد التنفيذ
 const modeLabels={development:'تطوير',simulation:'محاكاة',production:'إنتاج'};
 const dateLabel=value=>value?new Date(value).toLocaleString('ar-SA-u-nu-latn'):'—';
 
-export async function renderCompliance({api,shell,esc}){
+export async function renderCompliance({api,shell,esc,loadSignal}){
   const [state,queuePage,attemptPage,acceptance,csid]=await Promise.all([
-    api('compliance/status'),
-    api('compliance/lists/queue'),
-    api('compliance/attempts'),
-    api('compliance/acceptance'),
-    api('compliance/csid'),
+    api('compliance/status',{signal:loadSignal}),
+    api('compliance/lists/queue',{signal:loadSignal}),
+    api('compliance/attempts',{signal:loadSignal}),
+    api('compliance/acceptance',{signal:loadSignal}),
+    api('compliance/csid',{signal:loadSignal}),
   ]);
   const {pagedView}=await import('./paged-view.js');
   const credentialState=state.certificate_configured?(credentialLabels[state.credential.state]||'غير معروفة'):'غير مهيأة';
@@ -256,20 +256,46 @@ catch(error){result.textContent=error.message;}finally{if(button.isConnected)but
       document.querySelector('#onboarding-environment-result').textContent='تم حفظ بيئة التسجيل';
     }catch(error){result.textContent=error.message;saveEnvironment.disabled=false;}
   };
-  const requestCsidCompliance=document.querySelector('#compliance-request-csid-compliance');
-  if(requestCsidCompliance)requestCsidCompliance.onclick=async()=>{
+  const submitCsid=async(button,path,body,pending,success)=>{
     const result=document.querySelector('#compliance-csid-result');
-    requestCsidCompliance.disabled=true;result.textContent='يجري طلب CSID الامتثال…';
-    try{
-      const otpInput=document.querySelector('#compliance-otp');
-      const otp=otpInput.value.trim();
-      if(!/^\d{6}$/.test(otp))throw Error('أدخل رمز الربط المكون من ستة أرقام');
-      otpInput.value='';
-      const outcome=await api('compliance/csid/compliance',{method:'POST',body:{otp}});
-      await renderCompliance({api,shell,esc});
-      document.querySelector('#compliance-csid-result').textContent='تم الحصول على CSID الامتثال: '+outcome.csid.csid;
+    button.disabled=true;
+    result.textContent=pending;
+    const signal=AbortSignal.timeout(90000);
+    let outcome;
+    try {
+      outcome=await api(path,{method:'POST',body,signal});
+      if(!outcome?.csid?.csid)throw Error('تعذر قراءة نتيجة الطلب. راجع حالة الشهادة قبل إعادة الطلب');
+    } catch(error) {
+      result.textContent=signal.aborted
+        ? 'انتهت مهلة انتظار النتيجة. راجع حالة الشهادة قبل إعادة الطلب'
+        : error.message;
+      button.disabled=false;
+      return;
     }
-    catch(error){result.textContent=error.message;requestCsidCompliance.disabled=false;}
+
+    const confirmation=success+outcome.csid.csid;
+    result.textContent=confirmation;
+    if(!result.isConnected)return;
+    const refreshSignal=AbortSignal.timeout(30000);
+    try {
+      await renderCompliance({api,shell,esc,loadSignal:refreshSignal});
+      document.querySelector('#compliance-csid-result').textContent=confirmation;
+    } catch {
+      const current=document.querySelector('#compliance-csid-result');
+      if(current)current.textContent=confirmation+' — تعذر تحديث عرض الحالة. افتح صفحة الامتثال مجدداً';
+    }
+  };
+  const requestCsidCompliance=document.querySelector('#compliance-request-csid-compliance');
+  if(requestCsidCompliance)requestCsidCompliance.onclick=()=>{
+    const otpInput=document.querySelector('#compliance-otp');
+    const otp=otpInput.value.trim();
+    if(!/^\d{6}$/.test(otp)){
+      document.querySelector('#compliance-csid-result').textContent='أدخل رمز الربط المكون من ستة أرقام';
+      return;
+    }
+    otpInput.value='';
+    return submitCsid(requestCsidCompliance,'compliance/csid/compliance',{otp},
+      'يجري طلب CSID الامتثال…','تم الحصول على CSID الامتثال: ');
   };
   let samples=[];
   const generateSamples=document.querySelector('#generate-compliance-samples');
@@ -314,16 +340,9 @@ catch(error){result.textContent=error.message;}finally{if(button.isConnected)but
     }catch(error){result.textContent=error.message;}finally{if(checkSubmit.isConnected)checkSubmit.disabled=false;}
   };
   const requestCsidProduction=document.querySelector('#compliance-request-csid-production');
-  if(requestCsidProduction)requestCsidProduction.onclick=async()=>{
-    const result=document.querySelector('#compliance-csid-result');
-    requestCsidProduction.disabled=true;result.textContent='يجري طلب CSID الإنتاج…';
-    try{
-      const outcome=await api('compliance/csid/production',{method:'POST',body:{}});
-      await renderCompliance({api,shell,esc});
-      document.querySelector('#compliance-csid-result').textContent='تم الحصول على CSID الإنتاج: '+outcome.csid.csid;
-    }
-    catch(error){result.textContent=error.message;requestCsidProduction.disabled=false;}
-  };
+  if(requestCsidProduction)requestCsidProduction.onclick=()=>submitCsid(
+    requestCsidProduction,'compliance/csid/production',{},
+    'يجري طلب CSID الإنتاج…','تم الحصول على CSID الإنتاج: ');
   const revokeLocal=document.querySelector('#compliance-revoke-local');
   if(revokeLocal)revokeLocal.onclick=async()=>{
     if(!window.confirm('إيقاف هذه الشهادة محلياً يوقف إصدار وإرسال الفواتير التنظيمية. هل تريد المتابعة؟'))return;
@@ -342,15 +361,10 @@ catch(error){result.textContent=error.message;}finally{if(button.isConnected)but
     const result=document.querySelector('#compliance-csid-result');
     const field=document.querySelector('#compliance-otp');
     const otp=field.value.trim();
-    if(!/^\d{6}$/.test(otp.trim())){result.textContent='أدخل رمز التجديد المكوّن من ستة أرقام';return;}
+    if(!/^\d{6}$/.test(otp)){result.textContent='أدخل رمز التجديد المكوّن من ستة أرقام';return;}
     field.value='';
-    renewCsid.disabled=true;result.textContent='يجري طلب التجديد…';
-    try{
-      const outcome=await api('compliance/csid/renew',{method:'POST',body:{otp:otp.trim()}});
-      await renderCompliance({api,shell,esc});
-      document.querySelector('#compliance-csid-result').textContent='تم تجديد شهادة التشغيل: '+outcome.csid.csid;
-    }
-    catch(error){result.textContent=error.message;renewCsid.disabled=false;}
+    return submitCsid(renewCsid,'compliance/csid/renew',{otp},
+      'يجري طلب التجديد…','تم تجديد شهادة التشغيل: ');
   };
 
   let queueView;
