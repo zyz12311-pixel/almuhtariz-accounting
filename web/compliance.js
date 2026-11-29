@@ -4,6 +4,8 @@ const issuerScopeLabels={central_server:'الخادم المركزي للمنش�
 const issuerKeyStateLabels={generated:'مولد ومحفوظ داخل DPAPI',missing:'لم يولّد بعد',identity_required:'أنشئ ملف الوحدة أولاً',identity_mismatch:'المخزن لا يطابق هوية الوحدة',invalid:'المفتاح المحفوظ غير صالح',unavailable:'DPAPI غير متاح على هذا الخادم'};
 const csidTypeLabels={compliance:'CSID الامتثال',production:'CSID الإنتاج'};
 const csidStatusLabels={active:'نشط',pending_csr:'في انتظار CSR',expired:'منتهي',revoked:'ملغى'};
+const acceptanceStatusLabels={passed:'مجتاز',pending:'قيد التنفيذ',failed:'فاشل',not_started:'لم يبدأ'};
+const modeLabels={development:'تطوير',simulation:'محاكاة',production:'إنتاج'};
 const dateLabel=value=>value?new Date(value).toLocaleString('ar-SA-u-nu-latn'):'—';
 
 export async function renderCompliance({api,shell,esc}){
@@ -19,6 +21,31 @@ export async function renderCompliance({api,shell,esc}){
   const issuer=state.issuer_profile;
   const issuerKey=state.issuer_key;
   const issuerKeyState=issuerKey?.configured?(issuerKeyStateLabels[issuerKey.state]||'مولد'):issuerKeyStateLabels[issuerKey?.state]||'غير معروف';
+
+  // Dynamic mode label
+  const modeLabel = modeLabels[state.mode] || state.mode;
+
+  // Dynamic production alert based on actual state
+  let productionAlert = '';
+  if (state.restart_required) {
+    productionAlert = '<section class="compliance-alert" role="status"><strong>يلزم إعادة تشغيل التطبيق</strong><span>بيئة الإصدار المحددة: '+esc(modeLabel)+'</span></section>';
+  } else if (state.mode !== 'production') {
+    productionAlert = '<section class="compliance-alert" role="status"><strong>وضع التشغيل الحالي: '+esc(modeLabel)+'</strong><span>التطبيق يعمل في بيئة '+esc(modeLabel)+'. للانتقال إلى الإنتاج، يجب استكمال جميع متطلبات الهيئة.</span></section>';
+  } else {
+    const hasProductionCsid = csid.production?.status === 'active' && csid.production.environment === 'production';
+    const engineReady = state.issuance_flow_configured && state.certificate_configured && state.key_configured && state.issuer_configured;
+    const acceptancePassed = state.acceptance?.pending === 0 && state.acceptance?.passed === state.acceptance?.total;
+    if (state.production_ready) {
+      productionAlert = '<section class="compliance-alert" role="status" style="background:#e8f5e9;border-color:#4caf50;color:#2e7d32;"><strong>الإنتاج مفعّل وجاهز</strong><span>محرك الإصدار الرسمي جاهز، شهادة الإنتاج نشطة، وقائمة القبول مكتملة.</span></section>';
+    } else if (hasProductionCsid && engineReady && acceptancePassed) {
+      productionAlert = '<section class="compliance-alert" role="status" style="background:#fff3e0;border-color:#ff9800;color:#e65100;"><strong>الإنتاج مفعّل لكن المحرك غير جاهز</strong><span>يرجى التحقق من حالة محرك الإصدار والشهادة.</span></section>';
+    } else if (hasProductionCsid) {
+      productionAlert = '<section class="compliance-alert" role="status"><strong>CSID الإنتاج موجود لكن المحرك غير جاهز</strong><span>يجب تهيئة محرك الإصدار (مفتاح/شهادة/مخزن DPAPI) واستكمال اختبارات القبول.</span></section>';
+    } else {
+      productionAlert = '<section class="compliance-alert" role="status"><strong>الإنتاج مفعّل لكن CSID الإنتاج غير موجود</strong><span>يجب طلب CSID الإنتاج من الهيئة بعد استيفاء متطلبات CSID الامتثال.</span></section>';
+    }
+  }
+
   const metric=(label,value,detail)=>'<article class="card compliance-metric"><span>'+label+'</span><strong>'+esc(value)+'</strong><small>'+detail+'</small></article>';
   const queueRows=rows=>rows.map(row=>{
     const retry=row.state==='blocked'&&String(row.last_error||'').startsWith('auth:');
@@ -26,18 +53,26 @@ export async function renderCompliance({api,shell,esc}){
     return '<tr><td>'+esc(row.number||'—')+'</td><td>'+(row.operation==='clearance'?'تخليص':'إبلاغ')+'</td><td><span class="status '+(row.state==='accepted'?'issued':row.state==='rejected'?'compliance-failed':'draft')+'">'+esc(stateLabels[row.state]||row.state)+'</span><small class="compliance-substatus">محاسبي: '+esc(row.accounting_status)+'</small></td><td>'+esc(row.last_error||'—')+'</td><td>'+documentLink+(retry?'<button type="button" class="compliance-retry" data-retry="'+esc(row.invoice_id)+'">إعادة للطابور</button>':'')+'</td></tr>';
   }).join('');
   const attemptRows=rows=>rows.map(row=>'<tr><td>'+esc(row.number||'—')+'</td><td>'+(row.operation==='clearance'?'تخليص':'إبلاغ')+'</td><td>'+esc(stateLabels[row.outcome]||row.outcome)+'</td><td>'+esc(row.response_code??'—')+'</td><td>'+esc(dateLabel(row.finished_at))+'</td><td><details><summary>عرض التفاصيل</summary><pre class="compliance-response" dir="auto">'+esc(row.response_summary)+'</pre></details></tr>').join('');
-  const acceptanceRows=acceptance.items.map((item,index)=>'<tr><td>'+(index+1)+'</td><td>'+esc(item.label)+'</td><td>'+esc(item.scope)+'</td><td><span class="status draft">قيد التنفيذ</span></td><td>لا يوجد دليل مسجل</td></tr>').join('');
+
+  // Dynamic acceptance rows based on actual state
+  const acceptanceRows=acceptance.items.map((item,index)=>{
+    const itemStatus = acceptanceStatusLabels[item.status] || item.status || 'قيد التنفيذ';
+    const statusClass = item.status === 'passed' ? 'issued' : item.status === 'failed' ? 'compliance-failed' : 'draft';
+    const evidence = item.evidence ? esc(item.evidence) : 'لا يوجد دليل مسجل';
+    return '<tr><td>'+(index+1)+'</td><td>'+esc(item.label)+'</td><td>'+esc(item.scope)+'</td><td><span class="status '+statusClass+'">'+esc(itemStatus)+'</span></td><td>'+evidence+'</td></tr>';
+  }).join('');
+
   const csidCard=(csid,type)=>{const c=csid[type];if(!c)return'<p class="hint">'+csidTypeLabels[type]+' غير مطلوب بعد.</p>';return'<dl class="compliance-facts"><div><dt>CSID</dt><dd dir="ltr">'+esc(c.csid)+'</dd></div><div><dt>الحالة</dt><dd><span class="status '+(c.status==='active'?'issued':'draft')+'">'+esc(csidStatusLabels[c.status]||c.status)+'</span></dd></div><div><dt>تاريخ الطلب</dt><dd>'+esc(dateLabel(c.requested_at))+'</dd></div><div><dt>تاريخ الانتهاء</dt><dd>'+esc(dateLabel(c.expires_at))+'</dd></div>'+(c.compliance_csid?'<div><dt>CSID الامتثال المرجعي</dt><dd dir="ltr">'+esc(c.compliance_csid)+'</dd></div>':'')+'</dl>';};
-  shell(`<header class="page-heading compliance-heading"><div><span class="eyebrow">مركز قيادة الربط</span><h1>الفوترة والهيئة</h1><p>حالة مستقلة لوحدة الإصدار والاعتماد التنظيمي؛ لا تؤثر على حالة القيود المحاسبية.</p></div><span class="status draft">بيئة ${esc(state.mode)}</span></header>
-  <section class="compliance-alert" role="status"><strong>${state.restart_required?'يلزم إعادة تشغيل التطبيق':state.mode==='development'?'الإصدار الرسمي غير مفعّل':'بيئة الإصدار: '+esc(state.mode)}</strong><span>${csid.production?'تم تسجيل شهادة تشغيل؛ لا يثبت ذلك نجاح إصدار فاتورة رسمية.':'لم تستلم شهادة التشغيل بعد.'}</span></section>
+  shell(`<header class="page-heading compliance-heading"><div><span class="eyebrow">مركز قيادة الربط</span><h1>الفوترة والهيئة</h1><p>حالة مستقلة لوحدة الإصدار والاعتماد التنظيمي؛ لا تؤثر على حالة القيود المحاسبية.</p></div><span class="status draft">بيئة ${esc(modeLabel)}</span></header>
+  ${productionAlert}
   <section class="grid compliance-metrics" aria-label="ملخص حالات الامتثال">
     ${metric('الفواتير المعتمدة',Number(state.counts.cleared)+Number(state.counts.reported),'تخليص وإبلاغ مقبولان')}
     ${metric('الفواتير المعلقة',state.counts.pending,'جاهزة أو قيد الإرسال أو إعادة المحاولة')}
     ${metric('مرفوضة أو محجوبة',Number(state.counts.rejected)+Number(state.counts.blocked),'تحتاج مراجعة المالك')}
-    ${metric('اختبارات القبول',acceptance.passed+' / '+acceptance.total,'لم تسجل أدلة جديدة بعد')}
+    ${metric('اختبارات القبول',state.acceptance?.passed+' / '+state.acceptance?.total, state.acceptance?.pending > 0 ? state.acceptance.pending+' بند قيد التنفيذ' : 'مكتملة')}
   </section>
   <section class="grid compliance-two">
-    <article class="card"><div class="section-heading"><h3>بيانات المنشأة ووحدة الإصدار</h3><span class="status draft">${issuer?(state.issuer_configured?'وحدة مسجلة وشهادة محفوظة':'ملف وحدة محلي'):'هوية الوحدة غير مهيأة'}</span></div>
+    <article class="card"><div class="section-heading"><h3>بيانات المنشأة ووحدة الإصدار</h3><span class="status draft">${issuer?(state.issuer_configured?'وحدة مسجلة وشهادة محفوظة':issuer.registration_status==='registered'?'وحدة مسجلة والاعتماد غير مهيأ':'ملف وحدة محلي غير مسجل'):'هوية الوحدة غير مهيأة'}</span></div>
      <dl class="compliance-facts"><div><dt>المنشأة</dt><dd>${esc(state.company.name_ar||'غير مكتمل')}</dd></div><div><dt>الرقم الضريبي</dt><dd dir="ltr">${esc(state.company.vat_number||'غير مكتمل')}</dd></div>${issuer?'<div><dt>معرّف الملف المحلي (ليس EGS رسميًا)</dt><dd dir="ltr">'+esc(issuer.local_id)+'</dd></div><div><dt>نطاق الخادم</dt><dd>'+esc(issuerScopeLabels[issuer.scope]||'غير معروف')+'</dd></div><div><dt>ربط الرقم الضريبي</dt><dd>'+(issuer.company_vat_matches?'مطابق':'غير مطابق؛ أوقف التهيئة وراجع بيانات المنشأة')+'</dd></div>':'<div><dt>هوية EGS الرسمية</dt><dd>غير مسجلة</dd></div>'}</dl>
      <p class="hint">هذا سجل محلي مرتبط بوحدة الإصدار على هذا الخادم فقط؛ المعرّف المحلي ليس الرقم التسلسلي الرسمي ولا يُستخدم في CSR. الفرع المستقل يحتاج تثبيتًا ومخزن مفاتيح منفصلين.</p>
      ${state.seller_errors.length?'<ul class="compliance-errors">'+state.seller_errors.map(error=>'<li>'+esc(error)+'</li>').join('')+'</ul>':'<p class="compliance-ok">اجتازت بيانات المنشأة فحوص الحقول المحلية فقط.</p>'}
@@ -68,7 +103,7 @@ export async function renderCompliance({api,shell,esc}){
     </article>
   </section>
   <section class="grid compliance-two">
-    <article class="card"><div class="section-heading"><h3>CSID — معرفات وحدة الإصدار</h3><span class="status draft">${csid.compliance?'نشط':'غير مطلوب بعد'}</span></div>
+    <article class="card"><div class="section-heading"><h3>CSID — معرفات وحدة الإصدار</h3><span class="status draft">${csid.production?'CSID الإنتاج مسجل':csid.compliance?'CSID الامتثال مسجل':'CSID الامتثال مطلوب أولًا'}</span></div>
      <label for="onboarding-environment">بيئة التسجيل</label>
      <select id="onboarding-environment" ${state.csr_generated||csid.compliance?'disabled':''}>
        <option value="simulation" ${csid.environment!=='production'?'selected':''}>المحاكاة</option>
@@ -101,9 +136,9 @@ export async function renderCompliance({api,shell,esc}){
      <p id="compliance-csid-result" role="status"></p>
      <p class="hint">اختر البيئة قبل إنشاء CSR، ثم أدخل رمز الربط الصادر للبيئة نفسها.</p>
     </article>
-    <article class="card"><div class="section-heading"><h3>اختبارات الامتثال — قائمة القبول الجديدة</h3><p>النتائج السابقة لا تُحتسب ضمن هذه القائمة؛ يلزم دليل مولّد من مسار التطبيق نفسه.</p></div><strong class="compliance-score">${acceptance.passed} / ${acceptance.total}</strong></div>
+    <article class="card"><div class="section-heading"><h3>اختبارات الامتثال — قائمة القبول الجديدة</h3><p>النتائج السابقة لا تُحتسب ضمن هذه القائمة؛ يلزم دليل مولّد من مسار التطبيق نفسه.</p></div><strong class="compliance-score">${state.acceptance?.passed} / ${state.acceptance?.total}</strong></div>
       <div class="table-scroll"><table><thead><tr><th>#</th><th>معيار القبول</th><th>النطاق</th><th>الحالة</th><th>الدليل</th></tr></thead><tbody>${acceptanceRows}</tbody></table></div>
-      <p class="hint">الحالة الحالية ${acceptance.pending} بنداً قيد التنفيذ. لا يوجد زر لتسجيل نجاح يدوي؛ يجب ربط النتيجة باختبار فعلي وسجل دليل موثوق.</p>
+      <p class="hint">الحالة الحالية ${state.acceptance?.pending} بنداً قيد التنفيذ. لا يوجد زر لتسجيل نجاح يدوي؛ يجب ربط النتيجة باختبار فعلي وسجل دليل موثوق.</p>
     </article>
   </section>
   <section class="card"><div class="section-heading"><div><h3>طابور الاعتماد والإبلاغ</h3><p>الحالة التنظيمية منفصلة عن الحالة المحاسبية.</p></div><button type="button" class="p" id="compliance-run" ${state.issuance_flow_configured?'':'disabled'}>تشغيل الطابور</button></div>
