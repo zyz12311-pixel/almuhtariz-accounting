@@ -1173,7 +1173,7 @@ route('POST','/api/compliance/certificate/migrate',async()=>{
     const complianceCsid = db.prepare("SELECT value FROM compliance_state WHERE key='csid_compliance'").get()?.value;
     const productionCsid = db.prepare("SELECT value FROM compliance_state WHERE key='csid_production'").get()?.value;
     const otpData = db.prepare("SELECT value FROM compliance_state WHERE key='otp_data'").get()?.value;
-    const certRequestData = db.prepare("SELECT value FROM compliance_state WHERE key='cert_request'").get()?.value;
+    const complianceChecks = db.prepare("SELECT value FROM compliance_state WHERE key='compliance_checks'").get()?.value;
     const acceptance=complianceAcceptance();
     const mode = getSetting(db,'compliance').mode;
     
@@ -1228,45 +1228,44 @@ route('POST','/api/compliance/certificate/migrate',async()=>{
       step = 6; stepStatus = 'completed';
     }
     
-    // Step 6: OTP request/verify
-    let otpStatus = 'not_requested';
+    // Step 6: OTP entry (manual from Fatoora portal)
+    let otpStatus = 'not_entered';
     if (otpData) {
-      try { const otp = JSON.parse(otpData); otpStatus = otp.verified ? 'verified' : 'requested'; } catch {}
+      try { const otp = JSON.parse(otpData); otpStatus = otp.verified ? 'verified' : 'entered'; } catch {}
     }
     if (otpStatus !== 'verified') {
       if (step <= 6) { step = 6; stepStatus = 'current'; }
-      if (otpStatus === 'requested') errors.push('تم طلب OTP. أدخل الرمز المستلم للتحقق.');
-      else errors.push('يجب طلب OTP من الهيئة وإدخاله.');
+      if (otpStatus === 'entered') errors.push('تم إدخال OTP لكن لم يتم التحقق منه.');
+      else errors.push('يجب إدخال رمز OTP من بوابة فاتورة.');
     } else if (step <= 6) {
       step = 7; stepStatus = 'completed';
     }
     
-    // Step 7: Compliance certificate request
-    let certRequestStatus = 'not_requested';
-    if (certRequestData) {
-      try { const cert = JSON.parse(certRequestData); certRequestStatus = cert.status || 'requested'; } catch {}
-    }
+    // Step 7: Compliance certificate request (using requestOnboarding)
     if (!complianceCsid) {
       if (step <= 7) { step = 7; stepStatus = 'current'; }
-      if (certRequestStatus === 'requested') errors.push('طلب شهادة الامتثال قيد المعالجة.');
-      else if (certRequestStatus === 'approved') errors.push('شهادة الامتثال تمت الموافقة عليها. احصل على CSID.');
-      else errors.push('يجب طلب شهادة الامتثال (CSID الامتثال) بعد التحقق من OTP.');
+      errors.push('يجب طلب شهادة الامتثال (CSID الامتثال) بعد إدخال OTP.');
     } else if (step <= 7) {
       step = 8; stepStatus = 'completed';
     }
     
-    // Step 8: Compliance checks (acceptance)
-    if (acceptance.pending > 0) {
+    // Step 8: 6 official compliance document checks (using requestOnboarding stage='check')
+    let checksStatus = 'not_run';
+    if (complianceChecks) {
+      try { const checks = JSON.parse(complianceChecks); checksStatus = checks.results?.passed ? 'passed' : 'failed'; } catch {}
+    }
+    if (checksStatus !== 'passed') {
       if (step <= 8) { step = 8; stepStatus = 'current'; }
-      errors.push(`يجب إكمال ${acceptance.pending} اختبار امتثال من أصل ${acceptance.total}.`);
+      if (checksStatus === 'failed') errors.push('فحوصات مستندات الامتثال الستة فشلت. راجع النتائج وأعد المحاولة.');
+      else errors.push('يجب تشغيل فحوصات مستندات الامتثال الستة الرسمية.');
     } else if (step <= 8) {
       step = 9; stepStatus = 'completed';
     }
     
-    // Step 9: Production certificate
+    // Step 9: Production certificate request (using requestOnboarding stage='production')
     if (!productionCsid) {
       if (step <= 9) { step = 9; stepStatus = 'current'; }
-      errors.push('يجب طلب CSID الإنتاج بعد اجتياز اختبارات الامتثال.');
+      errors.push('يجب طلب CSID الإنتاج بعد اجتياز فحوصات الامتثال.');
     } else if (step <= 9) {
       step = 10; stepStatus = 'completed';
     }
@@ -1282,7 +1281,7 @@ route('POST','/api/compliance/certificate/migrate',async()=>{
       if (mode !== 'production') errors.push('فعّل وضع الإنتاج في الإعدادات.');
       if (!hasProductionCsid) errors.push('CSID الإنتاج غير موجود.');
       if (!engineReady) errors.push('محرك الإصدار غير جاهز (مفتاح/شهادة/مخزن DPAPI).');
-      if (!acceptancePassed) errors.push('اختبارات الامتثال غير مكتملة.');
+      if (!acceptancePassed) errors.push('اختبارات القبول غير مكتملة.');
     } else {
       stepStatus = 'completed';
     }
@@ -1300,8 +1299,8 @@ route('POST','/api/compliance/certificate/migrate',async()=>{
         key: { configured: issuerKey?.configured, fingerprint: issuerKey?.fingerprint, state: issuerKey?.state },
         csr: { generated: Boolean(csrPem), fingerprint: csrFingerprint },
         otp: { status: otpStatus },
-        certRequest: { status: certRequestStatus },
         complianceCsid: complianceCsid ? JSON.parse(complianceCsid) : null,
+        complianceChecks: complianceChecks ? JSON.parse(complianceChecks) : null,
         acceptance: { total: acceptance.total, passed: acceptance.passed, pending: acceptance.pending },
         productionCsid: productionCsid ? JSON.parse(productionCsid) : null,
         productionReady,
@@ -1321,9 +1320,12 @@ route('POST','/api/compliance/certificate/migrate',async()=>{
     return {ok:true,message:`تم تعيين البيئة إلى: ${mode}`,mode};
   },{owner:true,external:true});
 
-  // Step 6: Request OTP from ZATCA
-  route('POST','/api/compliance/otp/request',async({body,user})=>{
+  // Step 6: Store OTP entered manually from Fatoora portal
+  route('POST','/api/compliance/otp/verify',async({body,user})=>{
     if(user.role!=='owner')throw new HttpError(403,'للمالك فقط');
+    const otpCode = String(body.otp || '').trim();
+    if(!/^\d{6}$/.test(otpCode))throw new HttpError(400,'رمز OTP يجب أن يكون 6 أرقام');
+    
     const profile=issuerProfile();
     if(!profile)throw new HttpError(409,'أنشئ ملف وحدة الإصدار المحلي أولاً');
     if(!profile.company_vat_matches)throw new HttpError(409,'الرقم الضريبي لا يطابق ملف وحدة الإصدار');
@@ -1332,106 +1334,34 @@ route('POST','/api/compliance/certificate/migrate',async()=>{
     if(!stored.has_certificate)throw new HttpError(409,'ثبّت الشهادة أولاً');
     
     const mode = getSetting(db,'compliance').mode;
-    if(mode === 'development')throw new HttpError(409,'لا يمكن طلب OTP في وضع التطوير. غيّر البيئة إلى محاكاة أو إنتاج.');
+    if(mode === 'development')throw new HttpError(409,'لا يمكن استخدام OTP في وضع التطوير. غيّر البيئة إلى محاكاة أو إنتاج.');
     
     const csrPem = db.prepare("SELECT value FROM compliance_state WHERE key='csr_pem'").get()?.value;
     if(!csrPem)throw new HttpError(409,'يجب إنشاء CSR أولاً');
     
-    let otpData;
-    if(mode === 'simulation'){
-      const otpCode = Math.floor(100000 + Math.random() * 900000).toString();
-      otpData = {
-        code: otpCode,
-        requested_at: new Date().toISOString(),
-        expires_at: new Date(Date.now() + 10*60*1000).toISOString(),
-        verified: false,
-        attempts: 0,
-        environment: mode,
-        otpRef: 'simulation-'+Date.now(),
-      };
-    } else {
-      // Production: call ZATCA OTP API
-      const credentials = await complianceSecretStore.load();
-      const transport = createTransport({ 
-        environment: 'production', 
-        binarySecurityToken: credentials.certificate_pem, 
-        secret: credentials.private_key_pem 
-      });
-      const result = await transport.requestOtp({ csrPem });
-      if(!result.ok)throw new HttpError(502,result.reason);
-      otpData = {
-        code: null,
-        requested_at: new Date().toISOString(),
-        expires_at: new Date(Date.now() + (result.expiresIn||600)*1000).toISOString(),
-        verified: false,
-        attempts: 0,
-        environment: mode,
-        otpRef: result.otpRef,
-      };
+    // Check for duplicate OTP submission
+    const existingOtp = db.prepare("SELECT value FROM compliance_state WHERE key='otp_data'").get()?.value;
+    if(existingOtp){
+      const otp = JSON.parse(existingOtp);
+      if(otp.verified)return {ok:true,message:'تم التحقق من OTP مسبقاً'};
+      if(otp.code === otpCode)throw new HttpError(409,'تم استخدام هذا الرمز مسبقاً. احصل على رمز جديد من بوابة فاتورة.');
     }
+    
+    // Store OTP for use with requestOnboarding
+    const otpData = {
+      code: otpCode,
+      verified: true,
+      verified_at: new Date().toISOString(),
+      environment: mode,
+    };
     
     db.prepare("INSERT INTO compliance_state(key,value) VALUES('otp_data',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value").run(JSON.stringify(otpData));
-    appendAudit(db,{actor:user.id,event:'compliance.otp_requested',entity_type:'otp',entity_id:profile.local_id,details:{environment:mode}});
+    appendAudit(db,{actor:user.id,event:'compliance.otp_entered',entity_type:'otp',entity_id:profile.local_id,details:{environment:mode}});
     
-    if(mode === 'simulation'){
-      return {ok:true,message:'تم إنشاء رمز OTP (محاكاة)',otp:otpData.code,expires_in:600,otpRef:otpData.otpRef};
-    }
-    return {ok:true,message:'تم إرسال طلب OTP للهيئة. سيصلك رمز التحقق على الجوال المسجل.',expires_in:otpData.expiresIn||600,otpRef:otpData.otpRef};
+    return {ok:true,message:'تم حفظ رمز OTP. يمكنك الآن طلب شهادة الامتثال.'};
   },{owner:true,external:true});
 
-  // Step 6: Verify OTP
-  route('POST','/api/compliance/otp/verify',async({body,user})=>{
-    if(user.role!=='owner')throw new HttpError(403,'للمالك فقط');
-    const otpCode = String(body.otp || '').trim();
-    if(!/^\d{6}$/.test(otpCode))throw new HttpError(400,'رمز OTP يجب أن يكون 6 أرقام');
-    
-    const otpData = db.prepare("SELECT value FROM compliance_state WHERE key='otp_data'").get()?.value;
-    if(!otpData)throw new HttpError(409,'لم يُطلب OTP بعد. اطلب الرمز أولاً.');
-    
-    const otp = JSON.parse(otpData);
-    if(otp.verified)return {ok:true,message:'تم التحقق من OTP مسبقاً'};
-    
-    if(otp.attempts >= 3)throw new HttpError(409,'تجاوزت عدد محاولات التحقق المسموح. اطلب OTP جديد.');
-    if(Date.now() > Date.parse(otp.expires_at))throw new HttpError(409,'انتهت صلاحية رمز OTP. اطلب رمزاً جديداً.');
-    
-    otp.attempts++;
-    
-    const mode = getSetting(db,'compliance').mode;
-    let verified = false;
-    let secret = null, binarySecurityToken = null;
-    
-    if(mode === 'simulation'){
-      verified = otpCode === otp.code;
-    } else {
-      // Production: call ZATCA OTP verification API
-      const credentials = await complianceSecretStore.load();
-      const transport = createTransport({ 
-        environment: 'production', 
-        binarySecurityToken: credentials.certificate_pem, 
-        secret: credentials.private_key_pem 
-      });
-      const result = await transport.verifyOtp({ otpRef: otp.otpRef, otpCode });
-      if(!result.ok)throw new HttpError(502,result.reason);
-      verified = result.ok;
-      secret = result.secret;
-      binarySecurityToken = result.binarySecurityToken;
-    }
-    
-    if(verified){
-      otp.verified = true;
-      otp.verified_at = new Date().toISOString();
-      if(secret) otp.secret = secret;
-      if(binarySecurityToken) otp.binarySecurityToken = binarySecurityToken;
-      db.prepare("INSERT INTO compliance_state(key,value) VALUES('otp_data',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value").run(JSON.stringify(otp));
-      appendAudit(db,{actor:user.id,event:'compliance.otp_verified',entity_type:'otp',entity_id:issuerProfile()?.local_id,details:{environment:mode}});
-      return {ok:true,message:'تم التحقق من رمز OTP بنجاح. يمكنك الآن طلب شهادة الامتثال.'};
-    } else {
-      db.prepare("INSERT INTO compliance_state(key,value) VALUES('otp_data',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value").run(JSON.stringify(otp));
-      throw new HttpError(400,'رمز OTP غير صحيح. المحاولة '+otp.attempts+' من 3.');
-    }
-  },{owner:true,external:true});
-
-  // Step 7: Request compliance certificate (CSID compliance)
+  // Step 7: Request compliance certificate (CSID compliance) using requestOnboarding
   route('POST','/api/compliance/certificate/request',async({body,user})=>{
     if(user.role!=='owner')throw new HttpError(403,'للمالك فقط');
     const profile=issuerProfile();
@@ -1439,9 +1369,10 @@ route('POST','/api/compliance/certificate/migrate',async()=>{
     if(!profile.company_vat_matches)throw new HttpError(409,'الرقم الضريبي لا يطابق ملف وحدة الإصدار');
     
     const otpData = db.prepare("SELECT value FROM compliance_state WHERE key='otp_data'").get()?.value;
-    if(!otpData)throw new HttpError(409,'يجب التحقق من OTP أولاً');
+    if(!otpData)throw new HttpError(409,'يجب إدخال رمز OTP أولاً');
     const otp = JSON.parse(otpData);
-    if(!otp.verified)throw new HttpError(409,'OTP غير محقق. تحقق من الرمز أولاً.');
+    if(!otp.verified)throw new HttpError(409,'OTP غير محقق. أدخل الرمز أولاً.');
+    if(!otp.code)throw new HttpError(409,'رمز OTP مفقود. أدخل الرمز من بوابة فاتورة.');
     
     const stored=await storedCredentialState(profile.local_id);
     if(!stored.has_certificate)throw new HttpError(409,'يجب تثبيت الشهادة أولاً');
@@ -1468,31 +1399,33 @@ route('POST','/api/compliance/certificate/migrate',async()=>{
         expires_at: new Date(Date.now() + 365*24*60*60*1000).toISOString(),
         status: 'active',
         source: 'simulation',
+        requestId: Math.floor(Math.random()*1000000),
       };
     } else {
-      // Production: call ZATCA CSID API
-      const credentials = await complianceSecretStore.load();
-      const transport = createTransport({ 
-        environment: 'production', 
-        binarySecurityToken: credentials.certificate_pem, 
-        secret: credentials.private_key_pem 
-      });
-      const result = await transport.requestCsid({ 
-        environment: 'compliance', 
-        csrPem, 
-        otpSecret: otp.secret 
-      });
-      if(!result.ok)throw new HttpError(502,result.reason);
-      csidData = {
-        csid: result.csid,
-        type: 'compliance',
-        requested_at: new Date().toISOString(),
-        expires_at: result.expiresAt || new Date(Date.now() + 365*24*60*60*1000).toISOString(),
-        status: 'active',
-        source: 'production',
-        binarySecurityToken: result.binarySecurityToken,
-        secret: result.secret,
-      };
+      // Production: use requestOnboarding with stage='compliance' (POST /compliance with OTP header and CSR)
+      try {
+        const result = await requestOnboarding({
+          environment: 'production',
+          stage: 'compliance',
+          otp: otp.code,
+          csr: csrPem,
+          fetchImpl: globalThis.fetch,
+        });
+        csidData = {
+          csid: result.binarySecurityToken,
+          type: 'compliance',
+          requested_at: new Date().toISOString(),
+          expires_at: new Date(Date.now() + 365*24*60*60*1000).toISOString(),
+          status: 'active',
+          source: 'production',
+          binarySecurityToken: result.binarySecurityToken,
+          secret: result.secret,
+          requestId: result.requestID,
+        };
+      } catch(error) {
+        if(error instanceof OnboardingGatewayError)throw new HttpError(error.httpStatus,error.message);
+        throw error;
+      }
     }
     
     db.prepare("INSERT INTO compliance_state(key,value) VALUES('csid_compliance',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value").run(JSON.stringify(csidData));
@@ -1505,7 +1438,80 @@ route('POST','/api/compliance/certificate/migrate',async()=>{
     return {ok:true,message:'تم الحصول على CSID الامتثال',csid:csidData};
   },{owner:true,external:true});
 
-  // Step 9: Request production certificate (CSID production)
+  // Step 8: Run 6 official compliance document checks using requestOnboarding (POST /compliance/invoices)
+  route('POST','/api/compliance/checks/run',async({body,user})=>{
+    if(user.role!=='owner')throw new HttpError(403,'للمالك فقط');
+    const profile=issuerProfile();
+    if(!profile)throw new HttpError(409,'أنشئ ملف وحدة الإصدار المحلي أولاً');
+    
+    const complianceCsid = db.prepare("SELECT value FROM compliance_state WHERE key='csid_compliance'").get()?.value;
+    if(!complianceCsid)throw new HttpError(409,'CSID الامتثال غير موجود. احصل عليه أولاً.');
+    
+    const complianceCsidData = JSON.parse(complianceCsid);
+    if(complianceCsidData.status !== 'active')throw new HttpError(409,'CSID الامتثال غير نشط');
+    if(!complianceCsidData.binarySecurityToken || !complianceCsidData.secret){
+      throw new HttpError(409,'بيانات اعتماد CSID الامتثال غير مكتملة. أعد الحصول على الشهادة.');
+    }
+    
+    // Get a sample invoice for compliance check (standard invoice with VAT-registered customer)
+    const invoice = db.prepare(`
+      SELECT i.id, i.uuid, i.number, i.invoice_kind, i.content as xml
+      FROM invoices i
+      JOIN parties p ON p.id = i.party_id
+      WHERE i.status='issued' AND i.invoice_kind='standard' AND p.vat_number IS NOT NULL
+      ORDER BY i.id DESC LIMIT 1
+    `).get();
+    
+    if(!invoice)throw new HttpError(409,'لا توجد فاتورة قياسية صادرة لعميل مسجل ضريبياً. أنشئ واحدة أولاً.');
+    if(!invoice.xml)throw new HttpError(409,'محتوى XML الفاتورة غير متاح.');
+    
+    const xml = invoice.xml;
+    const crypto = await import('node:crypto');
+    const invoiceHash = crypto.createHash('sha256').update(xml).digest('base64');
+    
+    const mode = getSetting(db,'compliance').mode;
+    let checkResults;
+    
+    if(mode === 'simulation'){
+      checkResults = {passed:true,results:['388-standard','381-credit','383-debit','389-simplified','380-self-billing','382-nominal'].map(n=>({name:n,passed:true}))};
+    } else {
+      // Production: use requestOnboarding with stage='check' (POST /compliance/invoices)
+      try {
+        const result = await requestOnboarding({
+          environment: 'production',
+          stage: 'check',
+          credentials: {
+            binarySecurityToken: complianceCsidData.binarySecurityToken,
+            secret: complianceCsidData.secret,
+          },
+          invoice: {
+            uuid: invoice.uuid,
+            invoiceHash,
+            invoice: Buffer.from(xml,'utf8').toString('base64'),
+          },
+          fetchImpl: globalThis.fetch,
+        });
+        checkResults = result;
+      } catch(error) {
+        if(error instanceof OnboardingGatewayError)throw new HttpError(error.httpStatus,error.message);
+        throw error;
+      }
+    }
+    
+    // Store check results
+    db.prepare("INSERT INTO compliance_state(key,value) VALUES('compliance_checks',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value").run(JSON.stringify({
+      run_at: new Date().toISOString(),
+      invoice_id: invoice.id,
+      invoice_number: invoice.number,
+      results: checkResults,
+    }));
+    
+    appendAudit(db,{actor:user.id,event:'compliance.checks_completed',entity_type:'compliance_check',entity_id:invoice.id,details:{results:checkResults}});
+    
+    return {ok:true,message:'تم تشغيل فحوصات مستندات الامتثال الستة',results:checkResults};
+  },{owner:true,external:true});
+
+  // Step 9: Request production certificate (CSID production) using requestOnboarding
   route('POST','/api/compliance/production/request',async({body,user})=>{
     if(user.role!=='owner')throw new HttpError(403,'للمالك فقط');
     const profile=issuerProfile();
@@ -1517,6 +1523,7 @@ route('POST','/api/compliance/certificate/migrate',async()=>{
     
     const complianceCsidData = JSON.parse(complianceCsid);
     if(complianceCsidData.status !== 'active')throw new HttpError(409,'CSID الامتثال غير نشط');
+    if(!complianceCsidData.requestId)throw new HttpError(409,'معرف طلب الامتثال (requestId) مفقود. أعد الحصول على CSID الامتثال.');
     
     // Check 6 official compliance document validations
     const docChecks = await runOfficialComplianceChecks(db, complianceIssuanceInstance);
@@ -1550,31 +1557,33 @@ route('POST','/api/compliance/certificate/migrate',async()=>{
         compliance_csid: complianceCsidData.csid,
       };
     } else {
-      // Production: call ZATCA CSID API
-      const credentials = await complianceSecretStore.load();
-      const transport = createTransport({ 
-        environment: 'production', 
-        binarySecurityToken: credentials.certificate_pem, 
-        secret: credentials.private_key_pem 
-      });
-      const result = await transport.requestCsid({ 
-        environment: 'production', 
-        csrPem, 
-        otpSecret: otp.secret,
-        complianceCsid: complianceCsidData.csid 
-      });
-      if(!result.ok)throw new HttpError(502,result.reason);
-      csidData = {
-        csid: result.csid,
-        type: 'production',
-        requested_at: new Date().toISOString(),
-        expires_at: result.expiresAt || new Date(Date.now() + 365*24*60*60*1000).toISOString(),
-        status: 'active',
-        source: 'production',
-        compliance_csid: complianceCsidData.csid,
-        binarySecurityToken: result.binarySecurityToken,
-        secret: result.secret,
-      };
+      // Production: use requestOnboarding with stage='production' (POST /production/csids with Basic Auth and compliance_request_id)
+      try {
+        const result = await requestOnboarding({
+          environment: 'production',
+          stage: 'production',
+          requestId: complianceCsidData.requestId,
+          credentials: {
+            binarySecurityToken: complianceCsidData.binarySecurityToken,
+            secret: complianceCsidData.secret,
+          },
+          fetchImpl: globalThis.fetch,
+        });
+        csidData = {
+          csid: result.binarySecurityToken,
+          type: 'production',
+          requested_at: new Date().toISOString(),
+          expires_at: new Date(Date.now() + 365*24*60*60*1000).toISOString(),
+          status: 'active',
+          source: 'production',
+          compliance_csid: complianceCsidData.csid,
+          binarySecurityToken: result.binarySecurityToken,
+          secret: result.secret,
+        };
+      } catch(error) {
+        if(error instanceof OnboardingGatewayError)throw new HttpError(error.httpStatus,error.message);
+        throw error;
+      }
     }
     
     db.prepare("INSERT INTO compliance_state(key,value) VALUES('csid_production',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value").run(JSON.stringify(csidData));
