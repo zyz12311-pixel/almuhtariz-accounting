@@ -259,14 +259,31 @@ MIID3jCCA4SgAwIBAgITEQAAOAPF90Ajs/xcXwABAAA4AzAKBggqhkjOPQQDAjBiMRUwEwYKCZImiZPy
     const csrGen3 = await call3('POST', '/api/compliance/csr/generate', {}, cookie3);
     await call3('PUT', '/api/compliance/certificate', { certificate_pem: sdkCertificatePem3 }, cookie3);
 
+    // ===== اختبار 16أ: انقطاع الشبكة بعد قبول الهيئة (200) وقبل استلام الاستجابة =====
+    // محاكاة: الخادم أرسل 200 CLEARED/REPORTED لكن العميل لم يستلم الاستجابة
+    // يجب أن تتعافى عبر recoverInterruptedComplianceWork دون تكرار الإرسال
+    // والحفاظ على XML الموقع والبصمة وUUID
+    
     // إنشاء فاتورة وإصدارها
-    const party3 = (await call3('POST', '/api/parties', { name_ar: 'عميل', vat_number: '399999999800003', cr_number: '1234567890', street: 'شارع', building_number: '1', district: 'حي', city: 'الرياض', postal_code: '12345', country_code: 'SA' }, cookie3)).j.id;
+    const party3 = (await call3('POST', '/api/parties', { name_ar: 'عميل', vat_number: '399999999800003', cr_number: '1234567890', street: 'شارع', building_number: '1234', district: 'حي', city: 'الرياض', postal_code: '12345', country_code: 'SA' }, cookie3)).j.id;
     const draft3 = await call3('POST', '/api/invoices', { draft: true, lines: [{ description: 'صنف', qty: 1, unit_price: 100, vat_rate: 15 }], party_id: party3, supply_date: '2024-01-15' }, cookie3);
     const draftId3 = draft3.j.id;
     
+    // محاكاة: تم توقيع الفاتورة وجهزت للإرسال (XML موقع محفوظ في invoice_documents)
+    const signedXml = '<Invoice xmlns="urn:oasis:names:specification:ubl:schema:xsd:Invoice-2" xmlns:cac="urn:oasis:names:specification:ubl:schema:xsd:CommonAggregateComponents-2" xmlns:cbc="urn:oasis:names:specification:ubl:schema:xsd:CommonBasicComponents-2"><cbc:ID>TEST-001</cbc:ID><cbc:IssueDate>2024-01-15</cbc:IssueDate><cbc:InvoiceTypeCode>388</cbc:InvoiceTypeCode><cac:AdditionalDocumentReference><cbc:ID>QR</cbc:ID><cac:Attachment><cbc:EmbeddedDocumentBinaryObject>base64qrdata</cbc:EmbeddedDocumentBinaryObject></cac:Attachment></cac:AdditionalDocumentReference></Invoice>';
+    const qr = 'base64qrdata';
+    const crypto3 = await import('node:crypto');
+    const invoiceHash = crypto3.createHash('sha256').update(signedXml, 'utf8').digest('base64');
+    const uuid = crypto3.randomUUID();
+    
+    // حفظ XML الموقع والبصمة في قاعدة البيانات (كما يحدث بعد archiveSignedComplianceDocument)
+    const nowIso = new Date().toISOString();
+    db3.prepare('INSERT INTO invoice_documents VALUES(?,?,?,?,?,?)').run(draftId3, 'signed_xml', signedXml, invoiceHash, nowIso, nowIso);
+    db3.prepare('UPDATE invoices SET qr=? WHERE id=?').run(qr, draftId3);
+    
     // محاكاة حالة sending في الطابور (تم الإرسال للهيئة وقبل استلام الاستجابة)
     db3.prepare("INSERT INTO regulatory_queue(invoice_id,operation,state,attempts,updated_at) VALUES(?,?,?,?,?)").run(draftId3, 'clearance', 'sending', 1, new Date().toISOString());
-    db3.prepare("INSERT INTO invoice_issue_requests(request_id,user_id,operation,request_hash,invoice_id,created_at) VALUES(?,?,?,?,?,?)").run('123e4567-e89b-12d3-a456-426614174000', 1, 'invoice', 'a'.repeat(64), draftId3, new Date().toISOString());
+    db3.prepare("INSERT INTO invoice_issue_requests(request_id,user_id,operation,request_hash,invoice_id,created_at) VALUES(?,?,?,?,?,?)").run(uuid, 1, 'invoice', 'a'.repeat(64), draftId3, new Date().toISOString());
     
     // استدعاء recoverInterruptedComplianceWork
     const { recoverInterruptedComplianceWork: recover3 } = await import('../server/core.js');
@@ -284,7 +301,61 @@ MIID3jCCA4SgAwIBAgITEQAAOAPF90Ajs/xcXwABAAA4AzAKBggqhkjOPQQDAjBiMRUwEwYKCZImiZPy
     assert.equal(attempt.outcome, 'retry', 'يجب تسجيل المحاولة كـ retry');
     assert.ok(attempt.response_summary.includes('أعيدت بعد انقطاع'), 'يجب تسجيل السبب في المحاولة');
     
-    ok('اختبار انقطاع الشبكة بعد قبول الهيئة: تتحول sending → retry مع تسجيل محاولة دون تكرار الإرسال');
+    // التحقق الحاسم: XML الموقع والبصمة وUUID محفوظون ولم يتغيروا
+    const savedDoc = db3.prepare("SELECT content, sha256 FROM invoice_documents WHERE invoice_id=? AND kind='signed_xml'").get(draftId3);
+    assert.ok(savedDoc, 'يجب أن يكون XML الموقع محفوظاً');
+    assert.equal(savedDoc.content, signedXml, 'XML الموقع يجب أن يكون محفوظاً دون تغيير');
+    assert.equal(savedDoc.sha256, invoiceHash, 'بصمة XML يجب أن تطابق الأصل');
+    
+    const savedInvoice = db3.prepare("SELECT qr FROM invoices WHERE id=?").get(draftId3);
+    assert.equal(savedInvoice.qr, qr, 'رمز QR يجب أن يكون محفوظاً');
+    
+    const savedRequest = db3.prepare("SELECT request_id FROM invoice_issue_requests WHERE invoice_id=?").get(draftId3);
+    assert.equal(savedRequest.request_id, uuid, 'UUID طلب الإصدار يجب أن يكون محفوظاً دون تغيير');
+    
+    ok('اختبار انقطاع الشبكة بعد قبول الهيئة: تتحول sending → retry مع الحفاظ على XML الموقع والبصمة وUUID');
+    
+    // ===== اختبار 16ب: سيناريو قبول الهيئة الفعلي (محاكاة استجابة 200 CLEARED) =====
+    // محاكاة: الهيئة قبضت الفاتورة وأرجعت 200 CLEARED لكن العميل لم يستلم
+    // نتحقق من أن البيانات محفوظة بشكل صحيح للـ retry اللاحق
+    
+    // إنشاء فاتورة جديدة للسيناريو الثاني
+    const party3b = (await call3('POST', '/api/parties', { name_ar: 'عميل2', vat_number: '399999999800004', cr_number: '1234567891', street: 'شارع', building_number: '1234', district: 'حي', city: 'الرياض', postal_code: '12345', country_code: 'SA' }, cookie3)).j.id;
+    const draft3b = await call3('POST', '/api/invoices', { draft: true, lines: [{ description: 'صنف2', qty: 1, unit_price: 200, vat_rate: 15 }], party_id: party3b, supply_date: '2024-01-15' }, cookie3);
+    const draftId3b = draft3b.j.id;
+    
+    // محاكاة XML موقع وبصمة مختلفة
+    const signedXml2 = '<Invoice xmlns="urn:oasis:names:specification:ubl:schema:xsd:Invoice-2" xmlns:cac="urn:oasis:names:specification:ubl:schema:xsd:CommonAggregateComponents-2" xmlns:cbc="urn:oasis:names:specification:ubl:schema:xsd:CommonBasicComponents-2"><cbc:ID>TEST-002</cbc:ID><cbc:IssueDate>2024-01-15</cbc:IssueDate><cbc:InvoiceTypeCode>388</cbc:InvoiceTypeCode><cac:AdditionalDocumentReference><cbc:ID>QR</cbc:ID><cac:Attachment><cbc:EmbeddedDocumentBinaryObject>base64qrdata2</cbc:EmbeddedDocumentBinaryObject></cac:Attachment></cac:AdditionalDocumentReference></Invoice>';
+    const qr2 = 'base64qrdata2';
+    const invoiceHash2 = crypto3.createHash('sha256').update(signedXml2, 'utf8').digest('base64');
+    const uuid2 = crypto3.randomUUID();
+    
+    // حفظ XML الموقع - محاكاة archiveSignedComplianceDocument
+    db3.prepare('INSERT INTO invoice_documents VALUES(?,?,?,?,?,?)').run(draftId3b, 'signed_xml', signedXml2, invoiceHash2, nowIso, nowIso);
+    db3.prepare('UPDATE invoices SET qr=? WHERE id=?').run(qr2, draftId3b);
+    
+    // محاكاة أن الهيئة قبضت الفاتورة (200 CLEARED) لكن العميل لم يستلم
+    // الحالة في الطابور: sending (تم الإرسال، في انتظار الاستجابة)
+    db3.prepare("INSERT INTO regulatory_queue(invoice_id,operation,state,attempts,updated_at) VALUES(?,?,?,?,?)").run(draftId3b, 'clearance', 'sending', 1, new Date().toISOString());
+    db3.prepare("INSERT INTO invoice_issue_requests(request_id,user_id,operation,request_hash,invoice_id,created_at) VALUES(?,?,?,?,?,?)").run(uuid2, 1, 'invoice', 'b'.repeat(64), draftId3b, new Date().toISOString());
+    
+    // استدعاء recoverInterruptedComplianceWork - يجب أن يحول لـ retry
+    const recovered2 = recover3(db3, { now: new Date().toISOString() });
+    assert.equal(recovered2, 1, 'يجب استرداد العنصر الثاني');
+    
+    // التحقق من الحفاظ على البيانات
+    const queueAfterRecovery2 = db3.prepare("SELECT state, attempts FROM regulatory_queue WHERE invoice_id=?").get(draftId3b);
+    assert.equal(queueAfterRecovery2.state, 'retry', 'يجب أن تتحول الحالة إلى retry');
+    assert.equal(queueAfterRecovery2.attempts, 2, 'يجب زيادة المحاولات');
+    
+    const savedDoc2 = db3.prepare("SELECT content, sha256 FROM invoice_documents WHERE invoice_id=? AND kind='signed_xml'").get(draftId3b);
+    assert.equal(savedDoc2.content, signedXml2, 'XML الموقع الثاني محفوظ');
+    assert.equal(savedDoc2.sha256, invoiceHash2, 'بصمة XML الثاني محفوظة');
+    
+    const savedRequest2 = db3.prepare("SELECT request_id FROM invoice_issue_requests WHERE invoice_id=?").get(draftId3b);
+    assert.equal(savedRequest2.request_id, uuid2, 'UUID الثاني محفوظ');
+    
+    ok('اختبار قبول الهيئة قبل انقطاع الاتصال: البيانات محفوظة بشكل صحيح للـ retry اللاحق');
     
     // ===== اختبار إضافي: استعادة DPAPI من نسخة احتياطية =====
     // محاكاة: نسخة احتياطية لمخزن DPAPI تُستعاد على جهاز/بيئة جديدة

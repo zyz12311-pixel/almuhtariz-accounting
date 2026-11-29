@@ -751,7 +751,9 @@ route('POST','/api/compliance/certificate/migrate',async()=>{
     if(stored.certificate_revoked===true)throw new HttpError(409,'الشهادة ملغاة بالفعل');
 
     const revocationType = body?.revocation_type === 'officially_revoked' ? 'officially_revoked' : 'local_revoked';
+    
     if (revocationType === 'officially_revoked') {
+      // الإلغاء الرسمي يتطلب تحقق موثوق من الهيئة (ZATCA) عبر SDK
       const officialConfirmation = body?.official_confirmation;
       if (!officialConfirmation || typeof officialConfirmation !== 'string') {
         throw new HttpError(400,'الإلغاء الرسمي يتطلب تأكيداً موثوقاً من الهيئة (official_confirmation)');
@@ -762,6 +764,14 @@ route('POST','/api/compliance/certificate/migrate',async()=>{
       const trimmed = officialConfirmation.trim();
       if (!zatcaRefPattern.test(trimmed) && !officialRefPattern.test(trimmed)) {
         throw new HttpError(400,'الإلغاء الرسمي يتطلب مرجعاً رسمياً من الهيئة (تنسيق: ZATCA-REV-YYYY-NNNNNN أو مرجع رسمي معتمد)');
+      }
+      
+      // التحقق الفعلي من الإلغاء الرسمي لدى الهيئة يتطلب ZATCA SDK JAR
+      // يتم عبر استدعاء Java helper (RevocationCheck.java) الذي يستخدم SDK
+      const { checkOfficialRevocationWithSdk } = await import('./zatca/sdk-revocation.js');
+      const verification = await checkOfficialRevocationWithSdk(trimmed, profile.local_id);
+      if (!verification.officiallyRevoked) {
+        throw new HttpError(400, `الهيئة لا تؤكد إلغاء الشهادة: ${verification.reason || 'مرجع غير معروف'}`);
       }
     }
 
@@ -776,6 +786,49 @@ route('POST','/api/compliance/certificate/migrate',async()=>{
     appendAudit(db,{actor:user.id,event:'compliance.certificate_revoked',entity_type:'certificate',entity_id:profile.local_id,details:{revocation_type:revocationType}});
 
     return { ok: true, revocation_type: revocationType, message: revocationType === 'officially_revoked' ? 'تم إلغاء الشهادة رسمياً (بتأكيد من الهيئة)' : 'تم إلغاء الشهادة محلياً' };
+  },{owner:true,external:true});
+
+  // ---------- Official Revocation Verification (ZATCA SDK Integration) ----------
+  route('POST','/api/compliance/certificate/revoke/verify-official',async({body,user})=>{
+    if(user.role!=='owner')throw new HttpError(403,'التحقق من الإلغاء الرسمي للمالك فقط');
+    const profile=issuerProfile();
+    if(!profile)throw new HttpError(409,'أنشئ ملف وحدة الإصدار المحلي أولاً');
+    
+    const officialReference = body?.official_reference;
+    if (!officialReference || typeof officialReference !== 'string') {
+      throw new HttpError(400,'مرجع الإلغاء الرسمي مطلوب (official_reference)');
+    }
+    
+    // التحقق من تنسيق المرجع
+    const zatcaRefPattern = /^ZATCA-REV-\d{4}-\d{6,}$/;
+    const officialRefPattern = /^[A-Z]{2,}-\d{4,}-\d{4,}$/;
+    const trimmed = officialReference.trim();
+    if (!zatcaRefPattern.test(trimmed) && !officialRefPattern.test(trimmed)) {
+      throw new HttpError(400,'تنسيق مرجع الهيئة غير صحيح (ZATCA-REV-YYYY-NNNNNN أو مرجع رسمي معتمد)');
+    }
+    
+    // يتطلب ZATCA SDK JAR واتصال حقيقي بالهيئة
+    const { checkOfficialRevocationWithSdk } = await import('./zatca/sdk-revocation.js');
+    const verification = await checkOfficialRevocationWithSdk(trimmed, profile.local_id);
+    if (!verification.officiallyRevoked) {
+      return { ok: false, officially_revoked: false, reason: verification.reason || 'الهيئة لا تؤكد إلغاء الشهادة' };
+    }
+    
+    // إذا أكد الهيئة الإلغاء، نطبقه محلياً
+    if(!complianceSecretStore)throw new HttpError(503,'مخزن أسرار Windows DPAPI غير مهيأ');
+    const stored=await complianceSecretStore.load();
+    if(stored.issuer_id!==profile.local_id)throw new HttpError(409,'مخزن المفتاح لا يطابق هوية هذه الوحدة');
+    if(!stored.certificate_pem)throw new HttpError(409,'لا توجد شهادة لإلغائها');
+    
+    await complianceSecretStore.save({...stored, certificate_pem: '', certificate_revoked: true, revocation_type: 'officially_revoked', revoked_at: new Date().toISOString()});
+    
+    db.prepare("INSERT INTO compliance_state(key,value) VALUES('credential_status',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value").run('revoked');
+    db.prepare("INSERT INTO compliance_state(key,value) VALUES('credential_revocation_type',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value").run('officially_revoked');
+    db.prepare("INSERT INTO compliance_state(key,value) VALUES('credential_revoked_at',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value").run(new Date().toISOString());
+    
+    appendAudit(db,{actor:user.id,event:'compliance.certificate_revoked',entity_type:'certificate',entity_id:profile.local_id,details:{revocation_type:'officially_revoked', official_reference:trimmed, verification_details:verification}});
+    
+    return { ok: true, officially_revoked: true, message: 'تم التحقق من الإلغاء الرسمي لدى الهيئة وتطبيقه محلياً', verification_details: verification };
   },{owner:true,external:true});
 
   // ---------- Certificate Renewal Completion ----------
@@ -832,10 +885,14 @@ route('POST','/api/compliance/certificate/migrate',async()=>{
     if(!profile)throw new HttpError(409,'لا يوجد ملف وحدة إصدار لإعادة تهيئته');
     if(!complianceSecretStore)throw new HttpError(503,'مخزن أسرار Windows DPAPI غير مهيأ');
 
-    // التحقق من وجود مستندات تنظيمية معلقة لا يمكن استكمالها بعد إزالة الاعتماد
-    const pendingRegulatory = db.prepare("SELECT COUNT(*) n FROM regulatory_queue WHERE state IN ('sending','retry','blocked')").get().n;
+    // التحقق من وجود مستندات تنظيمية في حالات غير نهائية لا يمكن استكمالها بعد إزالة الاعتماد
+    // الحالات غير النهائية: ready (جاهز للإرسال), sending (قيد الإرسال), retry (إعادة محاولة), blocked (ممنوع)
+    // الحالات النهائية: accepted (مقبول), rejected (مرفوض) - لا تمنع إعادة التهيئة
+    const pendingRegulatory = db.prepare("SELECT COUNT(*) n FROM regulatory_queue WHERE state IN ('ready','sending','retry','blocked')").get().n;
     if(pendingRegulatory > 0){
-      throw new HttpError(409, `يوجد ${pendingRegulatory} مستند(ات) تنظيمية معلقة (sending/retry/blocked) لا يمكن استكمالها بعد إزالة الاعتماد. أكمل أو أرشف هذه المستندات أولاً.`);
+      const breakdown = db.prepare("SELECT state, COUNT(*) n FROM regulatory_queue WHERE state IN ('ready','sending','retry','blocked') GROUP BY state").all();
+      const details = breakdown.map(r => `${r.state}: ${r.n}`).join(', ');
+      throw new HttpError(409, `يوجد ${pendingRegulatory} مستند(ات) تنظيمية في حالات غير نهائية (${details}) لا يمكن استكمالها بعد إزالة الاعتماد. أكمل أو أرشف هذه المستندات أولاً.`);
     }
 
     // مسح بيانات الاعتماد فقط (وليس الفواتير أو الطابور أو سجلات الإصدار)
@@ -965,6 +1022,62 @@ route('POST','/api/compliance/certificate/migrate',async()=>{
     db.prepare("INSERT INTO compliance_state(key,value) VALUES('csid_renewal',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value").run(JSON.stringify(renewalData));
     appendAudit(db,{actor:user.id,event:'compliance.csid_renewal_requested',entity_type:'csid',entity_id:profile.local_id,details:{previous_csid:profile.official_identifier}});
     return { ok: true, renewal: renewalData };
+  },{owner:true,external:true});
+
+  // ---------- CSID Renewal - ZATCA SDK Integration ----------
+  // هذه النقاط تتطلب ZATCA SDK JAR واتصال حقيقي بالهيئة
+  // في بيئة الاختبار: ترجع 503 مع توضيح المتطلبات
+
+  route('POST','/api/compliance/csid/renew/submit-csr',async({body,user})=>{
+    if(user.role!=='owner')throw new HttpError(403,'تقديم CSR للتجديد للمالك فقط');
+    const profile=issuerProfile();
+    if(!profile)throw new HttpError(409,'أنشئ ملف وحدة الإصدار المحلي أولاً');
+    const certStatus = await storedCredentialState(profile.local_id);
+    if(certStatus.revoked)throw new HttpError(409, `الشهادة ${certStatus.revocation_type === 'officially_revoked' ? 'ملغاة رسمياً' : 'ملغاة محلياً'}؛ لا يمكن تجديد شهادة ملغاة`);
+
+    const renewalRequest = db.prepare("SELECT value FROM compliance_state WHERE key='csid_renewal'").get()?.value;
+    if(!renewalRequest)throw new HttpError(409,'لا يوجد طلب تجديد معلق؛ اطلب التجديد أولاً عبر /api/compliance/csid/renew');
+    const renewal = JSON.parse(renewalRequest);
+    if(renewal.status !== 'csr_submitted')throw new HttpError(409,'يجب إنشاء CSR للتجديد أولاً عبر /api/compliance/csr/generate-renewal');
+
+    const csrPem = db.prepare("SELECT value FROM compliance_state WHERE key='csr_pem'").get()?.value;
+    if(!csrPem)throw new HttpError(409,'CSR غير موجود');
+
+    // يتطلب ZATCA SDK JAR لتقديم CSR للهيئة والحصول على شهادة مجددة
+    const { submitCsrForRenewalWithSdk } = await import('./zatca/sdk-renewal.js');
+    const result = await submitCsrForRenewalWithSdk(csrPem, profile.local_id);
+    if (!result.success) {
+      throw new HttpError(400, `فشل تقديم CSR للهيئة: ${result.error || 'خطأ غير معروف'}`);
+    }
+
+    // تحديث حالة التجديد
+    renewal.status = 'certificate_received';
+    renewal.renewed_certificate_pem = result.certificate_pem;
+    renewal.received_at = new Date().toISOString();
+    renewal.renewal_reference = result.renewal_reference;
+    db.prepare("INSERT INTO compliance_state(key,value) VALUES('csid_renewal',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value").run(JSON.stringify(renewal));
+
+    appendAudit(db,{actor:user.id,event:'compliance.csid_renewal_csr_submitted',entity_type:'csid',entity_id:profile.local_id,details:{csr_fingerprint:renewal.csr_fingerprint}});
+    return { ok: true, message: 'تم تقديم CSR للهيئة واستلام الشهادة المجددة', certificate_pem: result.certificate_pem, renewal_reference: result.renewal_reference };
+  },{owner:true,external:true});
+
+  route('GET','/api/compliance/csid/renew/status',async({user})=>{
+    if(user.role!=='owner')throw new HttpError(403,'حالة التجديد للمالك فقط');
+    const profile=issuerProfile();
+    if(!profile)throw new HttpError(409,'أنشئ ملف وحدة الإصدار المحلي أولاً');
+
+    const renewalRequest = db.prepare("SELECT value FROM compliance_state WHERE key='csid_renewal'").get()?.value;
+    if(!renewalRequest)return { ok: true, renewal: null, message: 'لا يوجد طلب تجديد معلق' };
+    const renewal = JSON.parse(renewalRequest);
+
+    // إذا كان التجديد في حالة certificate_received، يمكن التحقق من حالة الشهادة لدى الهيئة
+    if (renewal.status === 'certificate_received' && renewal.renewal_reference) {
+      const { checkRenewalStatusWithSdk } = await import('./zatca/sdk-renewal.js');
+      const zatcaStatus = await checkRenewalStatusWithSdk(profile.local_id, renewal.renewal_reference);
+      return { ok: true, renewal, zatca_status: zatcaStatus };
+    }
+
+    return { ok: true, renewal };
   },{owner:true,external:true});
 
 route('POST','/api/compliance/csr/generate',async({body,user})=>{

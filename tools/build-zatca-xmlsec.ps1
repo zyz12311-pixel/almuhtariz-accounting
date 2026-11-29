@@ -1,7 +1,7 @@
 #!/usr/bin/env pwsh
 <#
 .SYNOPSIS
-Builds ZATCA Java cryptography helpers (C14n11, VerifyXades) using local, pinned dependencies.
+Builds ZATCA Java cryptography helpers (C14n11, VerifyXades, RevocationCheck, RenewalSubmit, RenewalStatusCheck) using local, pinned dependencies.
 
 DESCRIPTION
 Uses Apache Santuario xmlsec 1.5.8 + transitive deps from tools/zatca-lib/ (Apache 2.0, redistributable).
@@ -50,7 +50,10 @@ if (-not $SdkJar) {
 
 $javaSources = @(
   (Join-Path $PSScriptRoot '..\server\zatca\java\C14n11.java'),
-  (Join-Path $PSScriptRoot '..\server\zatca\java\VerifyXades.java')
+  (Join-Path $PSScriptRoot '..\server\zatca\java\VerifyXades.java'),
+  (Join-Path $PSScriptRoot '..\server\zatca\java\RevocationCheck.java'),
+  (Join-Path $PSScriptRoot '..\server\zatca\java\RenewalSubmit.java'),
+  (Join-Path $PSScriptRoot '..\server\zatca\java\RenewalStatusCheck.java')
 ) | ForEach-Object { (Resolve-Path -LiteralPath $_).Path }
 
 $output = Join-Path $PSScriptRoot '..\server\zatca\java\build'
