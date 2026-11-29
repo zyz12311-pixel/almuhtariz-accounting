@@ -6,7 +6,7 @@ import { calculateLines, taxBreakdown,sumCents } from './money.js';
 import { assertIssueData, assertSupported } from './compliance.js';
 import { validDate } from './dates.js';
 import { appendAudit } from './audit.js';
-import { buildInvoiceXml, candidateHash } from './zatca/xml.js';
+import { buildInvoiceXml, candidateHash, regulatoryCandidateHash } from './zatca/xml.js';
 import { extractZatcaQr } from './zatca/qr.js';
 import { DEFAULTS, CHART } from './defaults.js';
 import {prepareItemLines,postInvoiceStock,baseQuantity} from './inventory.js';
@@ -83,8 +83,9 @@ function insertInvoice(db, o) {
   if(o.party_id&&(!party||!['customer','both'].includes(party.kind)))throw Error('اختر عميلًا صالحًا لفاتورة البيع');
   const kind=o.invoice_kind||(party&&(party.vat_number||party.entity_type==='business')?'standard':'simplified');
   if(!['standard','simplified'].includes(kind))throw Error('نوع الفاتورة غير صالح');
-  const documentCode = o.document_code || (kind === 'simplified' ? '389' : o.type);
-  db.prepare('UPDATE invoices SET invoice_kind=?,document_code=?,supply_date=?,environment=? WHERE id=?').run(kind,documentCode,o.supply_date||null,'development',id);
+  const environment = getSetting(db,'compliance').mode;
+  const documentCode = o.document_code || (kind === 'simplified' && environment === 'development' ? '389' : o.type);
+  db.prepare('UPDATE invoices SET invoice_kind=?,document_code=?,supply_date=?,environment=? WHERE id=?').run(kind,documentCode,o.supply_date||null,environment,id);
   const st=db.prepare('INSERT INTO invoice_lines(invoice_id,line_no,description,qty,unit_price,vat_rate,net,vat,total,tax_category,exemption_code,exemption_reason,unit_code,item_id,stock_qty_micro,unit_factor_micro,unit_name,warehouse_id,list_price,discount_rate,tracking_json) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)');
   for(const l of o.lines)st.run(id,l.line_no,l.description,l.qty,l.unit_price,l.vat_rate,l.net,l.vat,l.total,l.tax_category,l.exemption_code,l.exemption_reason,l.unit_code,l.item_id||null,l.stock_qty_micro||0,l.unit_factor_micro||1000000,l.unit_name||'',l.warehouse_id||null,l.list_price??l.unit_price,l.discount_rate||0,JSON.stringify(l.tracking||[]));
   for(const g of taxes)db.prepare('INSERT INTO invoice_tax_totals VALUES(?,?,?,?,?,?,?)').run(id,g.tax_category,g.vat_rate,g.exemption_code,g.exemption_reason,g.taxable,g.vat);
@@ -98,7 +99,7 @@ function issueInvoiceAtomic(db, id) {
   if (inv.number || db.prepare('SELECT 1 FROM regulatory_queue WHERE invoice_id=?').get(id)) throw new Error('الفاتورة محجوزة لمسار الامتثال؛ أكمل المسار نفسه');
   if(db.prepare("SELECT 1 FROM invoices i JOIN regulatory_queue q ON q.invoice_id=i.id WHERE i.branch_id=? AND i.status='draft' LIMIT 1").get(inv.branch_id))throw new Error('يوجد إصدار امتثال غير مكتمل في هذا الفرع');
   const co = getSetting(db, 'company');
-  if(getSetting(db,'compliance').mode!=='development')throw Error('الإنتاج والمحاكاة مقفلان حتى تكتمل شهادة الجهاز والتوقيع والتحقق الرسمي');
+  if(getSetting(db,'compliance').mode!=='development')throw Error('يلزم استخدام محرك الإصدار التنظيمي؛ تحقق من تهيئة شهادة التشغيل وأعد تشغيل التطبيق');
   if (!co.name_ar || !/^3\d{13}3$/.test(co.vat_number)) throw new Error('أكمل بيانات الشركة والرقم الضريبي (15 رقمًا يبدأ وينتهي بـ 3) قبل إصدار الفواتير');
   const pos = db.prepare('SELECT * FROM pos_points WHERE id=? AND active=1').get(inv.pos_id);
   if (!pos) throw new Error('نقطة البيع موقوفة؛ اختر نقطة مفعّلة');
@@ -224,8 +225,9 @@ export function prepareComplianceIssue(db,id) { return tx(db,()=>{
   const {date,time}=nowRiyadh(),icv=egsChain.icv+1,pih=egsChain.last_hash;
   const taxes=db.prepare('SELECT * FROM invoice_tax_totals WHERE invoice_id=? ORDER BY tax_category,vat_rate,exemption_code').all(id);
   const reference=inv.ref_invoice_id?db.prepare('SELECT number FROM invoices WHERE id=?').get(inv.ref_invoice_id)?.number:null;
-  const document={...inv,number,issue_date:date,issue_time:time,icv,pih,ref_number:reference,lines};
-  const hash=candidateHash({invoice:document,company,buyer,taxes});
+  const documentCode = issuanceEnvironment !== 'development' && inv.invoice_kind === 'simplified' && inv.document_code === '389' ? '388' : inv.document_code;
+  const document={...inv,document_code:documentCode,number,issue_date:date,issue_time:time,icv,pih,ref_number:reference,lines};
+  const hash=(issuanceEnvironment==='development'?candidateHash:regulatoryCandidateHash)({invoice:document,company,buyer,taxes});
   const xml=buildInvoiceXml({invoice:document,company,buyer,taxes,includeQr:false});
   const due=resolveInvoiceDue(date,inv.payment_terms_days,inv.due_date),operation=inv.invoice_kind==='standard'?'clearance':'reporting',createdAt=new Date(now).toISOString();
   db.prepare('INSERT INTO invoice_snapshots(invoice_id,company,party) VALUES(?,?,?)').run(id,JSON.stringify(company),JSON.stringify(buyer));
@@ -237,8 +239,8 @@ export function prepareComplianceIssue(db,id) { return tx(db,()=>{
     db.prepare('UPDATE chain SET icv=?,last_hash=? WHERE branch_id=?').run(icv,hash,inv.branch_id);
   }
   db.prepare("INSERT INTO compliance_state(key,value) VALUES('last_issue_utc',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value").run(new Date(now).toISOString());
-  db.prepare('UPDATE invoices SET number=?,issue_date=?,issue_time=?,icv=?,pih=?,hash=?,qr=NULL,due_date=?,payment_terms_days=?,environment=?,issuer_profile_id=? WHERE id=?')
-    .run(number,date,time,icv,pih,hash,due.due_date,due.payment_terms_days,issuanceEnvironment,issuerProfileId,id);
+  db.prepare('UPDATE invoices SET number=?,issue_date=?,issue_time=?,icv=?,pih=?,hash=?,qr=NULL,due_date=?,payment_terms_days=?,environment=?,issuer_profile_id=?,document_code=? WHERE id=?')
+    .run(number,date,time,icv,pih,hash,due.due_date,due.payment_terms_days,issuanceEnvironment,issuerProfileId,documentCode,id);
   return {id:Number(id),operation,state:'ready',invoice:{...document,due_date:due.due_date,payment_terms_days:due.payment_terms_days},company,buyer,xml,hash,uuid:inv.uuid,number};
 });}
 
@@ -344,7 +346,7 @@ export function finalizeComplianceIssue(db,id,{documentKind,content,qr=null}={})
   const taxes=db.prepare('SELECT * FROM invoice_tax_totals WHERE invoice_id=? ORDER BY tax_category,vat_rate,exemption_code').all(id);
   const lines=db.prepare('SELECT * FROM invoice_lines WHERE invoice_id=? ORDER BY line_no').all(id);
   const reference=inv.ref_invoice_id?db.prepare('SELECT number FROM invoices WHERE id=?').get(inv.ref_invoice_id)?.number:null;
-  if(candidateHash({invoice:{...inv,ref_number:reference,lines},company,buyer,taxes})!==inv.hash)throw Error('تغيرت بيانات الفاتورة بعد حجز تسلسلها؛ لا يمكن ترحيلها');
+  if((inv.environment==='development'?candidateHash:regulatoryCandidateHash)({invoice:{...inv,ref_number:reference,lines},company,buyer,taxes})!==inv.hash)throw Error('تغيرت بيانات الفاتورة بعد حجز تسلسلها؛ لا يمكن ترحيلها');
   if(documentKind==='signed_xml'){
     const archived=db.prepare("SELECT content,sha256 FROM invoice_documents WHERE invoice_id=? AND kind='signed_xml'").get(id);
     if(archived){if(archived.content!==content||sha256b64(content)!==archived.sha256)throw Error('ملف XML الموقع لا يطابق النسخة المؤرشفة');}
@@ -364,7 +366,7 @@ export function finalizeComplianceIssue(db,id,{documentKind,content,qr=null}={})
   if(stockCost.cost>0)entryLines.push(side('5101',stockCost.cost,!cn),side('1401',stockCost.cost,cn));
   db.prepare("UPDATE invoices SET status='issued',qr=? WHERE id=?").run(queue.operation==='reporting'?qr:null,id);
   postEntry(db,{date:inv.issue_date,description:`${cn?'إشعار دائن':'فاتورة'} ${inv.number}`,source_type:'invoice',source_id:id,branch_id:inv.branch_id,lines:entryLines});
-  appendAudit(db,{actor:inv.created_by,event:'invoice.issued.development',entity_type:'invoice',entity_id:id,details:{uuid:inv.uuid,number:inv.number,document_code:inv.document_code,invoice_kind:inv.invoice_kind,hash:inv.hash,delivery:queue.operation==='reporting'?'signed_pending_reporting':'cleared',validation:'official'}});
+  appendAudit(db,{actor:inv.created_by,event:'invoice.issued.'+inv.environment,entity_type:'invoice',entity_id:id,details:{uuid:inv.uuid,number:inv.number,document_code:inv.document_code,invoice_kind:inv.invoice_kind,hash:inv.hash,delivery:queue.operation==='reporting'?'signed_pending_reporting':'cleared',validation:'official'}});
   const installation=db.prepare('SELECT id FROM installation LIMIT 1').get().id,payload=getInvoice(db,id);
   db.prepare('INSERT INTO sync_outbox(event_id,installation_id,aggregate_uuid,event_type,payload,created_at) VALUES(?,?,?,?,?,?)')
     .run(crypto.randomUUID(),installation,inv.uuid,'invoice.issued',JSON.stringify({version:1,installation_id:installation,invoice:payload}),new Date().toISOString());
@@ -420,10 +422,10 @@ export const remainingQty = (db, invId) => db.prepare(`
 // إشعار دائن كامل أو جزئي. body.lines = [{line_no, qty}] وإن غابت فالمتبقي كله.
 export const createCreditNote = (db, user, origId, b) => tx(db, () => {
   const o = db.prepare('SELECT * FROM invoices WHERE id=?').get(origId);
-  const isStandard = o.invoice_kind === 'standard';
+  const isStandard = o?.invoice_kind === 'standard';
   const validOriginal = isStandard 
-    ? (o.type === '388' && o.document_code === '388')
-    : (o.type === '388' && o.document_code === '389');
+    ? (o?.type === '388' && o.document_code === '388')
+    : (o?.type === '388' && ['388','389'].includes(o.document_code));
   if (!o || o.status !== 'issued' || !validOriginal) throw new Error('يمكن إصدار إشعار دائن لفاتورة صادرة فقط');
   if (!String(b.reason || '').trim()) throw new Error('سبب الإشعار مطلوب');
   const rem = Object.fromEntries(remainingQty(db, origId).map(r => [r.line_no, r.remaining]));

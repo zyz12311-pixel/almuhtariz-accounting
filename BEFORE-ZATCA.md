@@ -41,3 +41,23 @@
 تبدأ المحاكاة بملف وحدة إصدار محلي مستقل، لا بهوية رسمية لدى الهيئة. الملف يملك UUID داخلياً مرتبطاً بالمنشأة ونطاق الخادم، ولا يستخدم في CSR أو المستندات. DPAPI موصول بمسارات حفظ وترحيل الأسرار، لكن سياسة الاستعادة تعتمد نسخة Windows محمية لملف حساب الخدمة وملف DPAPI على المضيف والحساب نفسيهما؛ لم تُختبر على حساب خدمة بعد. قبل توليد CSR، يلزم التحقق من المواصفات الرسمية ومراجعة بيانات المنشأة مع المالك. لم تُرسل أي بيانات اعتماد أو مستندات إلى الهيئة في 26 نوفمبر 2026؛ تحقق الاتصال اقتصر على طلبات HEAD العامة للبوابتين. نجاح الاختبارات المحلية ليس اعتمادًا من الهيئة. لا تُطلب بيانات أو OTP عبر المحادثة أو تُسجل في السجلات. الإنتاج مؤجل إلى المرحلة العاشرة وموافقة الممثل المخول.
 
 مراجع: https://fatoora.zatca.gov.sa — https://sandbox.zatca.gov.sa/downloadSDK
+
+### Windows release data and official SDK
+
+Existing installations continue to open their original database and DPAPI store
+when no release environment is specified. To launch a separate installation
+profile, set ALMUHTARIZ_RELEASE_ENV to development, simulation, or production
+before launching the desktop app or start.cmd. Close any existing desktop
+instance first. Each profile creates its own data, backups and DPAPI store under
+ALMUHTARIZ_DATA/environments. The isolated profile starts empty. Existing
+invoices, reporting queues and credentials remain accessible through the
+original launch configuration. Onboard a new issuing unit inside each new
+regulatory profile.
+
+For a private Windows installer build, run installer/stage-official-sdk.ps1 with
+-SdkHome pointing to a clean, extracted ZATCA Java SDK 3.4.8 and -Stage pointing
+to installer-stage before invoking Inno Setup. Only use the vendor's original
+sample certificate directory. The installed runtime detects runtime/zatca-sdk
+and uses its bundled Java 11. An operator can also point ZATCA_SDK_HOME at their
+own extracted SDK. ZATCA_SDK_COMMAND_CONFIG continues to override auto-detection.
+The standard CI artifact excludes the official SDK.
