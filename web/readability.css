@@ -2,8 +2,8 @@
 :root{--tx:#182230;--mut:#475467;--sbt:#344054}
 [data-theme=dark]{--tx:#f2f5fa;--mut:#c1cad8;--sbt:#d8e0eb}
 .shell{line-height:1.7;font-weight:500}
-.shell nav>a:not(.brand){font-size:15px;font-weight:600;color:var(--sbt)}
-.shell nav a.on,.shell nav a:hover:not(.brand){color:var(--accent);font-weight:700}
+.shell>nav>a:not(.brand){font-size:15px;font-weight:600;color:var(--sbt)}
+.shell>nav a.on,.shell>nav a:hover:not(.brand){color:var(--accent);font-weight:700}
 .shell label,.shell .item-fields label,.shell .warehouse-grid label{font-size:15px;font-weight:600;color:var(--tx)}
 .shell input,.shell select,.shell textarea{font-size:16px;font-weight:500;color:var(--tx)}
 .shell input::placeholder,.shell textarea::placeholder{color:var(--mut);opacity:1;font-weight:400}
