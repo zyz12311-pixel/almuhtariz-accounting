@@ -724,7 +724,9 @@ const tabs = {
   },
   async sys() {
     const L = (await api('state')).license;
-    $('#tab').innerHTML = `<div class="card"><h3>الترخيص</h3><p>الحالة: <b>${L.status}</b> · العميل: ${esc(L.customer)} · نقاط البيع: ${L.max_pos} · المستخدمون: ${L.max_users} · ينتهي: ${esc(L.expires || '—')}</p>
+    const isTrial = L.status === 'trial' || L.status === 'local' || !L.customer;
+    const licenseLabel = isTrial ? 'نسخة محلية (غير مسجلة)' : (L.customer || 'ترخيص مهني');
+    $('#tab').innerHTML = `<div class="card"><h3>الترخيص</h3><p>الحالة: <b>${esc(licenseLabel)}</b> · نقاط البيع: ${L.max_pos} · المستخدمون: ${L.max_users} · ينتهي: ${esc(L.expires || '—')}</p>
     <label>الصق ملف الترخيص (JSON)<textarea id="lic" rows="4"></textarea></label><button id="al">تفعيل الترخيص</button></div>
     <div class="card"><h3>النسخ الاحتياطي</h3><p>نزّل نسخة كاملة من البيانات واحفظها خارج هذا الجهاز بانتظام.</p><a href="/api/backup"><button class="p">تنزيل نسخة احتياطية</button></a></div>`;
     $('#al').onclick = guard(async () => { await api('license', { method: 'POST', body: JSON.parse($('#lic').value) }); location.reload(); });
