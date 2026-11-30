@@ -96,7 +96,7 @@ function extensionRequest(config) {
   const generalNames = new asn1js.Sequence({ value: [directoryName] });
   const extensions = new asn1js.Sequence({
     value: [
-      extension(OID.certificateTemplate, encode(string(config.template))),
+      extension(OID.certificateTemplate, encode(string(config.template, true))),
       extension(OID.subjectAlternativeName, encode(generalNames)),
     ],
   });
