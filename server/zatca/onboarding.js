@@ -6,6 +6,7 @@ import { nowRiyadh } from '../lib.js';
 import { INIT_HASH } from '../core.js';
 import { signWithOfficialSdk } from './runtime-sdk.js';
 import { validateWithOfficialSdk } from './runtime-sdk.js';
+import { getOfficialSdkRuntime, checkOfficialSdkConfiguration } from './runtime-sdk.js';
 
 export async function getOnboardingEnvironment(db, releaseEnvironment) {
   return ['simulation', 'production'].includes(releaseEnvironment)
@@ -33,8 +34,11 @@ export async function requestComplianceCsid({ profile, otp, csrPem, db, complian
   });
 }
 
-export async function generateComplianceSamples({ profile, db, complianceSecretStore, releaseEnvironment, onboardingExclusive, getSetting, validateIdentity }) {
+export async function generateComplianceSamples({ profile, db, complianceSecretStore, releaseEnvironment, onboardingExclusive, getSetting, validateIdentity, regulatoryCandidateHash: customRegulatoryCandidateHash, buildInvoiceXml: customBuildInvoiceXml }) {
   const environment = await getOnboardingEnvironment(db, releaseEnvironment);
+  
+  const regulatoryCandidateHashFn = customRegulatoryCandidateHash || (await import('../zatca/xml.js')).regulatoryCandidateHash;
+  const buildInvoiceXmlFn = customBuildInvoiceXml || (await import('../zatca/xml.js')).buildInvoiceXml;
   
   return onboardingExclusive(async () => {
     const stored = await complianceSecretStore.load();
@@ -97,7 +101,7 @@ export async function generateComplianceSamples({ profile, db, complianceSecretS
           }]
         };
         
-        const xml = buildInvoiceXml({
+        const xml = buildInvoiceXmlFn({
           invoice,
           company,
           buyer: kind === 'standard' ? buyer : null,
@@ -105,7 +109,7 @@ export async function generateComplianceSamples({ profile, db, complianceSecretS
           includeQr: false
         });
         
-        pih = regulatoryCandidateHash({
+        pih = regulatoryCandidateHashFn({
           invoice,
           company,
           buyer: kind === 'standard' ? buyer : null,
@@ -243,7 +247,7 @@ export async function requestProductionCsid({ profile, db, complianceSecretStore
   });
 }
 
-export async function checkReadiness({ profile, db, complianceSecretStore, releaseEnvironment, storedCredentialState, getSetting, validateIdentity, issuerProfile, complianceValue, complianceAcceptance }) {
+export async function checkReadiness({ profile, db, complianceSecretStore, releaseEnvironment, storedCredentialState, getSetting, validateIdentity, issuerProfile, complianceValue, complianceAcceptance, getOfficialSdkRuntime: customGetOfficialSdkRuntime, checkOfficialSdkConfiguration: customCheckOfficialSdkConfiguration }) {
   const environment = await getOnboardingEnvironment(db, releaseEnvironment);
   const stored = await complianceSecretStore.load();
   const credentials = stored.production_credential;
@@ -313,10 +317,27 @@ export async function checkReadiness({ profile, db, complianceSecretStore, relea
     required: true
   });
   
+  // Real SDK readiness check using original mechanism (with optional overrides for testing)
+  const getOfficialSdkRuntimeFn = customGetOfficialSdkRuntime || getOfficialSdkRuntime;
+  const checkOfficialSdkConfigurationFn = customCheckOfficialSdkConfiguration || checkOfficialSdkConfiguration;
+  
+  let sdkReady = false;
+  let sdkMessage = 'غير جاهز';
+  try {
+    await getOfficialSdkRuntimeFn();
+    if (process.env.ZATCA_SDK_COMMAND_CONFIG) {
+      await checkOfficialSdkConfigurationFn();
+    }
+    sdkReady = true;
+    sdkMessage = 'جاهز للعمل';
+  } catch (error) {
+    sdkMessage = 'غير جاهز: ' + error.message;
+  }
+  
   checksList.push({
     name: 'إعداد SDK الرسمي',
-    passed: stored.certificate_pem && stored.private_key_pem,
-    message: stored.certificate_pem && stored.private_key_pem ? 'مفتاح وشهادة موجودان' : 'مفتاح/شهادة مفقودان',
+    passed: sdkReady,
+    message: sdkMessage,
     required: true
   });
   

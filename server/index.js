@@ -56,6 +56,7 @@ import {
   checkReadiness,
   getOnboardingEnvironment
 } from './zatca/onboarding.js';
+import { getOfficialSdkRuntime, checkOfficialSdkConfiguration } from './zatca/runtime-sdk.js';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const appVersion = JSON.parse(fs.readFileSync(path.join(here,'..','package.json'),'utf8').replace(/^\uFEFF/, '')).version;
@@ -1485,7 +1486,9 @@ route('POST','/api/compliance/certificate/migrate',async()=>{
       validateIdentity,
       issuerProfile,
       complianceValue,
-      complianceAcceptance
+      complianceAcceptance,
+      getOfficialSdkRuntime,
+      checkOfficialSdkConfiguration
     });
     
     return {ok:true,...result};
@@ -1504,7 +1507,9 @@ route('POST','/api/compliance/certificate/migrate',async()=>{
       validateIdentity,
       issuerProfile,
       complianceValue,
-      complianceAcceptance
+      complianceAcceptance,
+      getOfficialSdkRuntime,
+      checkOfficialSdkConfiguration
     });
     
     if(!readiness.productionReady)throw new HttpError(409,'النظام غير جاهز للإنتاج. راجع فحص الجاهزية أولاً.');

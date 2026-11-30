@@ -568,6 +568,8 @@ export async function renderCompliance({api,shell,esc,loadSignal}){
           result.textContent = outcome.message;
           result.className = 'hint success';
         }
+        // Start automated onboarding flow after successful OTP
+        await runAutomatedOnboardingFlow({api, shell, esc, renderCompliance});
       } catch (error) {
         result = document.querySelector('#flow-otp-result');
         if (result) {
@@ -577,6 +579,57 @@ export async function renderCompliance({api,shell,esc,loadSignal}){
         flowOtpVerify.disabled = false;
       }
     };
+  }
+
+  // Automated onboarding flow: runs after OTP verification
+  async function runAutomatedOnboardingFlow({api, shell, esc, renderCompliance}) {
+    const updateStep = (stepId, message, isError = false) => {
+      const el = document.querySelector(`#flow-step-${stepId}-status`);
+      if (el) {
+        el.textContent = message;
+        el.className = isError ? 'hint error' : 'hint success';
+      }
+    };
+    
+    try {
+      // Step 7: Request compliance certificate
+      updateStep(7, 'جاري طلب شهادة الامتثال...');
+      let outcome = await api('compliance/certificate/request', {method:'POST', body:{}});
+      await renderCompliance({api,shell,esc});
+      updateStep(7, 'تم الحصول على CSID الامتثال: ' + outcome.csid.csid);
+      
+      // Step 8: Run 6 compliance checks
+      updateStep(8, 'جاري تشغيل فحوصات الامتثال الستة...');
+      outcome = await api('compliance/checks/run', {method:'POST', body:{}});
+      await renderCompliance({api,shell,esc});
+      if (outcome.allPassed) {
+        updateStep(8, 'اجتازت جميع فحوصات الامتثال الستة ✓');
+      } else {
+        const failed = outcome.results.filter(r => !r.passed).map(r => r.document).join('، ');
+        updateStep(8, 'فشلت فحوصات: ' + failed, true);
+        throw new Error('فحوصات الامتثال غير مكتملة: ' + failed);
+      }
+      
+      // Step 9: Request production certificate
+      updateStep(9, 'جاري طلب CSID الإنتاج...');
+      outcome = await api('compliance/production/request', {method:'POST', body:{}});
+      await renderCompliance({api,shell,esc});
+      updateStep(9, 'تم الحصول على CSID الإنتاج: ' + outcome.csid.csid);
+      
+      // Step 10: Check readiness
+      updateStep(10, 'جاري فحص الجاهزية النهائية...');
+      outcome = await api('compliance/readiness/check', {method:'POST', body:{}});
+      await renderCompliance({api,shell,esc});
+      if (outcome.ready) {
+        updateStep(10, 'النظام جاهز للتفعيل. اضغط "تفعيل الإنتاج" للمتابعة.');
+      } else {
+        const failed = outcome.checks.filter(c => c.required && !c.passed).map(c => c.name).join('، ');
+        updateStep(10, 'متطلبات ناقصة: ' + failed, true);
+      }
+    } catch (error) {
+      console.error('Automated onboarding flow error:', error);
+      // Error already shown in step status
+    }
   }
   
   // Flow certificate request
@@ -901,6 +954,7 @@ export async function renderCompliance({api,shell,esc,loadSignal}){
                 <p class="hint">طلب شهادة الامتثال قيد المعالجة...</p>
                 <button class="p" id="flow-cert-check">التحقق من حالة الطلب</button>
                 <p id="flow-cert-result" role="status"></p>
+                <p id="flow-step-7-status" class="hint"></p>
               </div>`;
           } else if (certRequest.status === 'approved') {
             actionHtml = `
@@ -908,6 +962,7 @@ export async function renderCompliance({api,shell,esc,loadSignal}){
                 <p class="compliance-ok">تمت الموافقة على شهادة الامتثال. احصل على CSID الامتثال.</p>
                 <button class="p" id="flow-cert-get-csid">الحصول على CSID الامتثال</button>
                 <p id="flow-cert-result" role="status"></p>
+                <p id="flow-step-7-status" class="hint"></p>
               </div>`;
           } else {
             actionHtml = `
@@ -915,10 +970,11 @@ export async function renderCompliance({api,shell,esc,loadSignal}){
                 <button class="p" id="flow-cert-request">طلب شهادة الامتثال (CSID الامتثال)</button>
                 <p id="flow-cert-result" role="status"></p>
                 <p class="hint">يتطلب OTP محقق مسبقاً.</p>
+                <p id="flow-step-7-status" class="hint"></p>
               </div>`;
           }
         } else {
-          actionHtml = `<p class="compliance-ok">CSID الامتثال نشط: <code>${esc(complianceCsid.csid)}</code> (انتهاء: ${esc(dateLabel(complianceCsid.expires_at))})</p>`;
+          actionHtml = `<p class="compliance-ok">CSID الامتثال نشط: <code>${esc(complianceCsid.csid)}</code> (انتهاء: ${esc(dateLabel(complianceCsid.expires_at))})</p><p id="flow-step-7-status" class="hint success">مكتمل</p>`;
         }
       } else if (step.id === 8) {
         actionHtml = `
@@ -926,6 +982,7 @@ export async function renderCompliance({api,shell,esc,loadSignal}){
             <strong class="compliance-score">${acceptance.passed} / ${acceptance.total}</strong>
             <div class="table-scroll"><table><thead><tr><th>#</th><th>معيار القبول</th><th>النطاق</th><th>الحالة</th><th>الدليل</th></tr></thead><tbody>${acceptanceRows}</tbody></table></div>
             <p class="hint">الحالة الحالية ${acceptance.pending} بنداً قيد التنفيذ. لا يوجد زر لتسجيل نجاح يدوي؛ يجب ربط النتيجة باختبار فعلي وسجل دليل موثوق.</p>
+            <p id="flow-step-8-status" class="hint"></p>
           </div>`;
       } else if (step.id === 9) {
         const productionCsid = csid.production;
@@ -935,9 +992,10 @@ export async function renderCompliance({api,shell,esc,loadSignal}){
               <button class="p" id="flow-prod-request" ${csid.compliance && csid.compliance.status==='active' && acceptance.pending===0?'':'disabled'} title="طلب CSID الإنتاج">طلب CSID الإنتاج</button>
               <p id="flow-prod-result" role="status"></p>
               <p class="hint">يتطلب CSID امتثال نشط واجتياز جميع اختبارات القبول.</p>
+              <p id="flow-step-9-status" class="hint"></p>
             </div>`;
         } else {
-          actionHtml = `<p class="compliance-ok">CSID الإنتاج نشط: <code>${esc(productionCsid.csid)}</code> (انتهاء: ${esc(dateLabel(productionCsid.expires_at))})</p>`;
+          actionHtml = `<p class="compliance-ok">CSID الإنتاج نشط: <code>${esc(productionCsid.csid)}</code> (انتهاء: ${esc(dateLabel(productionCsid.expires_at))})</p><p id="flow-step-9-status" class="hint success">مكتمل</p>`;
         }
       } else if (step.id === 10) {
         const checks = flowState.details?.readiness?.checks || [];
