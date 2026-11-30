@@ -996,6 +996,7 @@ export async function renderCompliance({api,shell,esc,loadSignal}){
           actionHtml = `
             <div class="flow-action">
               <p class="compliance-ok">CSR مولد. بصمة المفتاح: <code>${esc(state.csr_fingerprint)}</code></p>
+              ${issuer?.registration_status === 'not_registered' && issuerKey?.state === 'generated' && issuer.company_vat_matches && !csid.csid_compliance ? `<button class="p" id="flow-csr-generate">إعادة إنشاء CSR</button><p id="flow-csr-result" role="status"></p>` : ''}
               <button class="p" id="flow-csr-verify">التحقق من CSR</button>
               <button id="flow-csr-download">تنزيل CSR</button>
               <p id="flow-csr-verify-result" role="status"></p>
