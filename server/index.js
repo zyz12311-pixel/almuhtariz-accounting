@@ -1,4 +1,4 @@
-﻿import http from 'node:http';
+import http from 'node:http';
 import https from 'node:https';
 import { releasePaths } from './release-paths.js';
 import fs from 'node:fs';
@@ -85,6 +85,8 @@ export function createApp({ dbFile, licensePath, tls, complianceIssuance = null,
     throw new Error('Database issuance mode does not match ALMUHTARIZ_RELEASE_ENV');
   }
   const recoveredComplianceWork=recoverInterruptedComplianceWork(db),fails = new Map(), routes = [], jobs=maintenance(dbFile);
+  // In-memory OTP store (not persisted to DB) - keyed by user ID, cleared after use
+  const otpMemoryStore = new Map();
   if(recoveredComplianceWork)console.warn(`Recovered ${recoveredComplianceWork} interrupted compliance queue item(s).`);
   const lic = () => evaluate(licensePath, getSetting(db, 'company').vat_number);
   const legacyComplianceCredentials=()=>{const settings=getSetting(db,'compliance');return {certificatePem:settings.certificate_pem||'',privateKeyPem:settings.private_key_pem||''};};
@@ -198,7 +200,7 @@ export function createApp({ dbFile, licensePath, tls, complianceIssuance = null,
   // ---------- Official Compliance Document Checks (6 document types) ----------
   async function runOfficialComplianceChecks(db, issuance) {
     if (!issuance) return { allPassed: false, failed: [{name:'محرك الإصدار غير مهيأ'}], results: [] };
-    
+
     const company = getSetting(db, 'company');
     const docTypes = [
       { type: 'standard', code: '388', name: 'فاتورة ضريبية (388)' },
@@ -208,10 +210,10 @@ export function createApp({ dbFile, licensePath, tls, complianceIssuance = null,
       { type: 'simplified', code: '381', name: 'إشعار دائن مبسط (381)' },
       { type: 'simplified', code: '383', name: 'إشعار مدين مبسط (383)' },
     ];
-    
+
     const results = [];
     const failed = [];
-    
+
     for (const doc of docTypes) {
       try {
         // Create a test invoice/document of this type
@@ -221,90 +223,90 @@ export function createApp({ dbFile, licensePath, tls, complianceIssuance = null,
         } else {
           testInvoiceId = await createTestSimplifiedInvoice(db, doc.code, company);
         }
-        
+
         if (!testInvoiceId) {
           failed.push({name: doc.name, reason: 'فشل إنشاء مستند تجريبي'});
           results.push({type: doc.name, passed: false, reason: 'فشل إنشاء مستند تجريبي'});
           continue;
         }
-        
+
         // Issue through compliance path (this validates XML, signs, sends to ZATCA)
         const result = await issuance.issue(db, testInvoiceId);
-        
+
         const passed = result.state === 'accepted' || result.state === 'issued';
         results.push({type: doc.name, passed, state: result.state, reason: result.reason});
-        
+
         if (!passed) {
           failed.push({name: doc.name, reason: result.reason || result.state});
         }
-        
+
         // Clean up test invoice (mark as cancelled or delete)
         db.prepare("UPDATE invoices SET status='cancelled' WHERE id=?").run(testInvoiceId);
-        
+
       } catch (error) {
         failed.push({name: doc.name, reason: error.message});
         results.push({type: doc.name, passed: false, reason: error.message});
       }
     }
-    
+
     return { allPassed: failed.length === 0, failed, results };
   }
-  
+
   async function createTestStandardInvoice(db, documentCode, company) {
     try {
       const party = db.prepare("SELECT * FROM parties WHERE kind IN ('customer','both') AND vat_number IS NOT NULL AND vat_number != '' LIMIT 1").get();
       if (!party) return null;
-      
+
       const item = db.prepare("SELECT * FROM items WHERE track_stock=0 LIMIT 1").get();
       if (!item) return null;
-      
+
       const pos = db.prepare("SELECT * FROM pos_points WHERE active=1 LIMIT 1").get();
       if (!pos) return null;
-      
+
       const id = db.prepare(`INSERT INTO invoices(uuid,type,pos_id,branch_id,party_id,payment,subtotal,vat,total,ref_invoice_id,reason,notes,created_by,payment_terms_days,due_date,cost_center_id)
         VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`).run(
         crypto.randomUUID(), documentCode, pos.id, pos.branch_id, party.id, 'cash',
         10000, 1500, 11500, null, 'اختبار امتثال رسمي', 'مستند تجريبي لفحص الامتثال', 1, 0, null, null
       ).lastInsertRowid;
-      
+
       db.prepare('UPDATE invoices SET invoice_kind=?,document_code=?,supply_date=?,environment=? WHERE id=?')
         .run('standard', documentCode, nowRiyadh().date, 'simulation', id);
-      
+
       db.prepare('INSERT INTO invoice_lines(invoice_id,line_no,description,qty,unit_price,vat_rate,net,vat,total,tax_category,exemption_code,exemption_reason,unit_code,item_id,stock_qty_micro,unit_factor_micro,unit_name,warehouse_id,list_price,discount_rate,tracking_json) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)')
         .run(id, 1, 'بند اختبار', 1, 10000, 15, 10000, 1500, 11500, 'S', null, null, 'HUR', item.id, 0, 1000000, item.unit_name || 'قطعة', null, 10000, 0, '[]');
-      
+
       db.prepare('INSERT INTO invoice_tax_totals VALUES(?,?,?,?,?,?,?)')
         .run(id, 'S', 15, null, null, 10000, 1500);
-      
+
       return id;
     } catch {
       return null;
     }
   }
-  
+
   async function createTestSimplifiedInvoice(db, documentCode, company) {
     try {
       const pos = db.prepare("SELECT * FROM pos_points WHERE active=1 LIMIT 1").get();
       if (!pos) return null;
-      
+
       const item = db.prepare("SELECT * FROM items WHERE track_stock=0 LIMIT 1").get();
       if (!item) return null;
-      
+
       const id = db.prepare(`INSERT INTO invoices(uuid,type,pos_id,branch_id,party_id,payment,subtotal,vat,total,ref_invoice_id,reason,notes,created_by,payment_terms_days,due_date,cost_center_id)
         VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`).run(
         crypto.randomUUID(), documentCode, pos.id, pos.branch_id, null, 'cash',
         10000, 1500, 11500, null, 'اختبار امتثال رسمي', 'مستند تجريبي لفحص الامتثال', 1, 0, null, null
       ).lastInsertRowid;
-      
+
       db.prepare('UPDATE invoices SET invoice_kind=?,document_code=?,supply_date=?,environment=? WHERE id=?')
         .run('simplified', documentCode, nowRiyadh().date, 'simulation', id);
-      
+
       db.prepare('INSERT INTO invoice_lines(invoice_id,line_no,description,qty,unit_price,vat_rate,net,vat,total,tax_category,exemption_code,exemption_reason,unit_code,item_id,stock_qty_micro,unit_factor_micro,unit_name,warehouse_id,list_price,discount_rate,tracking_json) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)')
         .run(id, 1, 'بند اختبار', 1, 10000, 15, 10000, 1500, 11500, 'S', null, null, 'HUR', item.id, 0, 1000000, item.unit_name || 'قطعة', null, 10000, 0, '[]');
-      
+
       db.prepare('INSERT INTO invoice_tax_totals VALUES(?,?,?,?,?,?,?)')
         .run(id, 'S', 15, null, null, 10000, 1500);
-      
+
       return id;
     } catch {
       return null;
@@ -510,7 +512,13 @@ export function createApp({ dbFile, licensePath, tls, complianceIssuance = null,
         const currentMode = getSetting(db,'compliance').mode;
         if(currentMode!=='development'&&body.mode!==currentMode)throw new HttpError(409,'لا يمكن تبديل بيئة إصدار مفعلة');
         if(body.mode!==currentMode&&db.prepare("SELECT 1 FROM invoices WHERE status='issued' OR number IS NOT NULL AND number<>'' LIMIT 1").get())throw new HttpError(409,'تغيرت بيانات الإصدار أثناء التهيئة');
+        if(body.mode === 'production' && currentMode !== 'production') {
+          if(!body.confirm)throw new HttpError(400,'يجب تأكيد التفعيل بإرسال confirm: true');
+        }
         setSetting(db,params.g,{mode:body.mode});
+        if(body.mode === 'production' && currentMode !== 'production') {
+          appendAudit(db,{actor:user?.id,event:'compliance.production_activated',entity_type:'compliance_flow',entity_id:'production',details:{confirmed_by:user?.id}});
+        }
       });
     } else setSetting(db, params.g, body);
     const setting=getSetting(db,params.g);
@@ -618,7 +626,7 @@ export function createApp({ dbFile, licensePath, tls, complianceIssuance = null,
   route('GET', '/api/users', () => db.prepare('SELECT id,username,role,active,pos_discount_limit,pos_wholesale,pos_manual_price,pos_manual_price_cap,allowed_price_levels FROM users').all().map(u=>({...u,allowed_price_levels:(()=>{try{return JSON.parse(u.allowed_price_levels||'[]');}catch{return [];}})(),pos_ids:db.prepare('SELECT pos_id FROM pos_user_access WHERE user_id=? ORDER BY pos_id').all(u.id).map(a=>a.pos_id)})), { owner: true });
   route('POST', '/api/users', ({ body }) => {
     // User accounts are independent of POS licensing.
-    
+
     need(body.username && String(body.password || '').length >= 8 && ['owner', 'accountant', 'staff'].includes(body.role), 'بيانات المستخدم غير مكتملة');
     return tx(db,()=>{
       const point=body.role==='staff'?(body.pos_id?db.prepare('SELECT id FROM pos_points WHERE id=? AND active=1').get(body.pos_id):db.prepare('SELECT id FROM pos_points WHERE active=1 ORDER BY id LIMIT 1').get()):null;
@@ -914,9 +922,20 @@ route('POST','/api/compliance/certificate/migrate',async()=>{
     const complianceCsid = db.prepare("SELECT value FROM compliance_state WHERE key='csid_compliance'").get()?.value;
     const productionCsid = db.prepare("SELECT value FROM compliance_state WHERE key='csid_production'").get()?.value;
     const certStatus = await storedCredentialState(profile.local_id);
+    const storedCreds = await complianceSecretStore?.load();
+    const complianceCredRequestID = storedCreds?.compliance_credential?.requestID;
+    const rawChecks = JSON.parse(complianceValue('onboarding_checks')||'{}');
+    // Validate checks match current compliance credential requestID
+    const checks = {};
+    for (const [key, check] of Object.entries(rawChecks)) {
+      checks[key] = {
+        ...check,
+        valid_for_current_credential: check.requestID === complianceCredRequestID
+      };
+    }
     return {
       environment:onboardingEnvironment(),
-      checks:JSON.parse(complianceValue('onboarding_checks')||'{}'),
+      checks,
       compliance: complianceCsid ? (({csid,status,requested_at,environment})=>({csid,status,requested_at,environment}))(JSON.parse(complianceCsid)) : null,
       production: productionCsid ? (({csid,status,requested_at,environment})=>({csid,status,requested_at,environment}))(JSON.parse(productionCsid)) : null,
       certificate_configured: certStatus.has_certificate,
@@ -940,74 +959,53 @@ route('POST','/api/compliance/certificate/migrate',async()=>{
     return onboardingExclusive(async()=>{
       if(complianceValue('csid_compliance'))throw new HttpError(409,'شهادة الامتثال موجودة بالفعل');
       const environment=onboardingEnvironment();
-      const result=await requestOnboarding({environment,stage:'compliance',otp:body.otp,csr});
-      return saveNewOnboardingCredential(profile,'compliance',result,environment);
+      // Use shared function
+      return requestComplianceCsid({
+        profile,
+        otp: body.otp,
+        csrPem: csr,
+        db,
+        complianceSecretStore,
+        releaseEnvironment,
+        saveNewOnboardingCredential
+      });
     });
   },{owner:true,external:true});
 
-  route('POST','/api/compliance/csid/samples',async()=>{
-    const profile=issuerProfile(),company=getSetting(db,'company');
+  route('POST','/api/compliance/csid/samples',async({user})=>{
+    if(user.role!=='owner')throw new HttpError(403,'إدارة CSID للمالك فقط');
+    const profile=issuerProfile();
     if(!profile?.company_vat_matches||!complianceSecretStore)throw new HttpError(409,'أكمل بيانات المنشأة ووحدة الإصدار');
+    const company=getSetting(db,'company');
     const errors=validateIdentity(company);
     if(errors.length)throw new HttpError(400,errors.join('؛ '));
     return onboardingExclusive(async()=>{
-      const stored=await complianceSecretStore.load(),credential=stored.compliance_credential;
-      if(stored.issuer_id!==profile.local_id||credential?.environment!==onboardingEnvironment()||!stored.private_key_pem||!stored.certificate_pem||complianceValue('csid_production'))throw new HttpError(409,'يلزم اعتماد الامتثال قبل توليد العينات');
-      const {INIT_HASH}=await import('./core.js');
-      const {date,time}=nowRiyadh(),batch=crypto.randomUUID().slice(0,8);
-      const buyer={name_ar:'عميل عينة امتثال',vat_number:'300000000000003',street:'شارع العينة',building_number:'1234',district:'حي العينة',city:'الرياض',postal_code:'12345',country_code:'SA'};
-      const documents=[];let pih=INIT_HASH,icv=0;
-      for(const kind of ['standard','simplified']){
-        const original='COMPLIANCE-'+batch+'-'+kind+'-388';
-        for(const code of ['388','381','383']){
-          const subtotal=code==='388'?10000:1000,vat=subtotal*15/100,total=subtotal+vat;
-          const invoice={number:'COMPLIANCE-'+batch+'-'+kind+'-'+code,uuid:crypto.randomUUID(),issue_date:date,issue_time:time,supply_date:date,invoice_kind:kind,document_code:code,icv:++icv,pih,payment:'cash',subtotal,vat,total,ref_number:code==='388'?null:original,reason:code==='388'?null:'عينة اختبار الامتثال',lines:[{line_no:1,description:'عينة امتثال غير محاسبية',qty:1,unit_price:subtotal,net:subtotal,vat,total,tax_category:'S',vat_rate:15,unit_code:'PCE'}]};
-          const xml=buildInvoiceXml({invoice,company,buyer:kind==='standard'?buyer:null,taxes:[{tax_category:'S',vat_rate:15,taxable:subtotal,vat}],includeQr:false});
-          pih=regulatoryCandidateHash({invoice,company,buyer:kind==='standard'?buyer:null,taxes:[{tax_category:'S',vat_rate:15,taxable:subtotal,vat}]});
-          documents.push({key:code+':'+(kind==='standard'?'01':'02'),number:invoice.number,xml});
-        }
-      }
-      return {documents};
+      // Use shared function
+      return generateComplianceSamples({
+        profile,
+        db,
+        complianceSecretStore,
+        releaseEnvironment,
+        getSetting,
+        validateIdentity
+      });
     });
   },{owner:true,external:true});
 
-  route('POST','/api/compliance/csid/check',async({body})=>{
+  route('POST','/api/compliance/csid/check',async({body,user})=>{
+    if(user.role!=='owner')throw new HttpError(403,'إدارة CSID للمالك فقط');
     const profile=issuerProfile();
     if(!profile?.company_vat_matches||!complianceSecretStore)throw new HttpError(409,'وحدة الإصدار غير مهيأة');
     return onboardingExclusive(async()=>{
-      const stored=await complianceSecretStore.load(),credentials=stored.compliance_credential;
-      const environment=onboardingEnvironment();
-      if(stored.issuer_id!==profile.local_id||credentials?.environment!==environment)throw new HttpError(409,'بيانات الامتثال غير مطابقة');
-      if(complianceValue('csid_production'))throw new HttpError(409,'اكتمل تسجيل الوحدة');
-      if(typeof body.xml!=='string'||!body.xml.trim()||Buffer.byteLength(body.xml)>2000000)throw new HttpError(400,'ملف XML للامتثال مطلوب');
-      const {DOMParser}=await import('@xmldom/xmldom');
-      if(/<!DOCTYPE|<!ENTITY/i.test(body.xml))throw new HttpError(400,'XML غير صالح');
-      const {signWithOfficialSdk}=await import('./zatca/runtime-sdk.js');
-      const signed=await signWithOfficialSdk({invoiceXml:body.xml,privateKeyPem:stored.private_key_pem,certificatePem:stored.certificate_pem});
-      const doc=new DOMParser().parseFromString(signed.xml,'application/xml');
-      const ns='urn:oasis:names:specification:ubl:schema:xsd:CommonBasicComponents-2';
-      const type=doc.getElementsByTagNameNS(ns,'InvoiceTypeCode').item(0);
-      const uuid=doc.getElementsByTagNameNS(ns,'UUID').item(0)?.textContent?.trim();
-      const key=type?.textContent?.trim()+':'+type?.getAttribute('name')?.slice(0,2);
-      if(!uuid||!['388:01','381:01','383:01','388:02','381:02','383:02'].includes(key))throw new HttpError(400,'نوع مستند الامتثال غير صالح');
-      const checks=JSON.parse(complianceValue('onboarding_checks')||'{}');
-      const order=['388:01','381:01','383:01','388:02','381:02','383:02'];
-      const previous=checks[order[order.indexOf(key)-1]];
-      const {INIT_HASH}=await import('./core.js');
-      const expectedPih=key==='388:01'?INIT_HASH:
-        previous?.passed&&previous.requestID===credentials.requestID?previous.invoiceHash:null;
-      if(!expectedPih)throw new HttpError(409,'تحقق من العينة السابقة أولاً لإثبات تسلسل البصمات');
-      const {validateWithOfficialSdk}=await import('./zatca/runtime-sdk.js');
-      await validateWithOfficialSdk(signed.xml,{operation:'onboarding-check',expectedPih});
-      const result=await requestOnboarding({environment,stage:'check',credentials,invoice:{uuid,invoiceHash:signed.invoiceHash,invoice:Buffer.from(signed.xml,'utf8').toString('base64')}});
-      const validation=result.validationResults;
-      const passed=['PASS','WARNING'].includes(validation?.status)&&Array.isArray(validation?.errorMessages)&&validation.errorMessages.length===0&&(key.endsWith(':01')?result.clearanceStatus==='CLEARED':result.reportingStatus==='REPORTED');
-      if(checks[key]?.invoiceHash!==signed.invoiceHash){
-        for(const later of order.slice(order.indexOf(key)+1))delete checks[later];
-      }
-      checks[key]={requestID:credentials.requestID,passed,invoiceHash:signed.invoiceHash,checked_at:new Date().toISOString(),status:validation?.status||'UNKNOWN'};
-      db.prepare("INSERT INTO compliance_state(key,value) VALUES('onboarding_checks',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value").run(JSON.stringify(checks));
-      return {key,passed,checks};
+      // Use shared function
+      return checkComplianceDocument({
+        profile,
+        xml: body.xml,
+        key: body.key, // optional key for retry
+        db,
+        complianceSecretStore,
+        releaseEnvironment
+      });
     });
   },{owner:true,external:true});
 
@@ -1021,13 +1019,14 @@ route('POST','/api/compliance/certificate/migrate',async()=>{
 
     return onboardingExclusive(async()=>{
       if(complianceValue('csid_production'))throw new HttpError(409,'شهادة التشغيل موجودة بالفعل');
-      const stored=await complianceSecretStore.load(), credentials=stored.compliance_credential;
-      const environment=onboardingEnvironment();
-      if(stored.issuer_id!==profile.local_id||credentials?.environment!==environment)throw new HttpError(409,'بيانات الامتثال لا تطابق الوحدة والبيئة');
-      const checks=JSON.parse(complianceValue('onboarding_checks')||'{}');
-      if(!['388:01','381:01','383:01','388:02','381:02','383:02'].every(k=>checks[k]?.requestID===credentials.requestID&&checks[k]?.passed===true))throw new HttpError(409,'أكمل فحوصات الامتثال الستة أولاً');
-      const result=await requestOnboarding({environment,stage:'production',requestId:credentials.requestID,credentials});
-      return saveNewOnboardingCredential(profile,'production',result,environment);
+      // Use shared function
+      return requestProductionCsid({
+        profile,
+        db,
+        complianceSecretStore,
+        releaseEnvironment,
+        saveNewOnboardingCredential
+      });
     });
   },{owner:true,external:true});
 
@@ -1171,9 +1170,9 @@ route('POST','/api/compliance/certificate/migrate',async()=>{
   },{owner:true,external:true});
 
 // ---------- Compliance Flow API (Guided Setup) ----------
-  
+
   // Get current flow step and overall status
-  route('GET','/api/compliance/flow/status',async()=>{
+  route('GET','/api/compliance/flow/status',async({user})=>{
     const company=getSetting(db,'company');
     const issuer=issuerProfile();
     const stored=await storedCredentialState(issuer?.local_id);
@@ -1181,20 +1180,22 @@ route('POST','/api/compliance/certificate/migrate',async()=>{
     const csrFingerprint=db.prepare("SELECT value FROM compliance_state WHERE key='csr_fingerprint'").get()?.value;
     const complianceCsid = db.prepare("SELECT value FROM compliance_state WHERE key='csid_compliance'").get()?.value;
     const productionCsid = db.prepare("SELECT value FROM compliance_state WHERE key='csid_production'").get()?.value;
-    const otpData = db.prepare("SELECT value FROM compliance_state WHERE key='otp_data'").get()?.value;
+    // OTP is now stored in-memory only, not in database
+    // Step 6 is complete if compliance CSID exists (proves OTP was used successfully)
+    const otpData = complianceCsid ? {status: 'verified'} : (user ? (otpMemoryStore.get(user.id) ? {status: 'entered'} : {status: 'not_entered'}) : {status: 'unknown'});
     const complianceChecks = db.prepare("SELECT value FROM compliance_state WHERE key='onboarding_checks'").get()?.value;
     const acceptance=complianceAcceptance();
     const mode = getSetting(db,'compliance').mode;
     const onboardingEnvRow = db.prepare("SELECT value FROM compliance_state WHERE key='onboarding_environment'").get();
     const onboardingEnvExplicit = Boolean(onboardingEnvRow);
     const onboardingEnv = onboardingEnvRow?.value || 'simulation';
-    
+
     // Determine current step (1-10) - stop at first incomplete step
     let step = 1;
     let stepStatus = 'pending';
     const errors = [];
     const warnings = [];
-    
+
     // Step 1: Registration environment selection
     // Only step 1 if environment NOT explicitly chosen yet
     if (!onboardingEnvExplicit) {
@@ -1207,7 +1208,7 @@ route('POST','/api/compliance/certificate/migrate',async()=>{
     if (onboardingEnv === 'simulation') {
       warnings.push('أنت في وضع المحاكاة. اختر "إنتاج" للمتابعة.');
     }
-    
+
     // Step 2: Company data
     const sellerErrors = validateIdentity(company);
     if (sellerErrors.length > 0) {
@@ -1216,7 +1217,7 @@ route('POST','/api/compliance/certificate/migrate',async()=>{
       return await buildFlowResponse(step, stepStatus, errors, warnings, { company, issuer, stored, csrPem, csrFingerprint, complianceCsid, productionCsid, otpData, complianceChecks, acceptance, mode, onboardingEnv });
     }
     step = 3; stepStatus = 'completed';
-    
+
     // Step 3: Issuer profile
     if (!issuer) {
       step = 3; stepStatus = 'current';
@@ -1228,7 +1229,7 @@ route('POST','/api/compliance/certificate/migrate',async()=>{
       return await buildFlowResponse(step, stepStatus, errors, warnings, { company, issuer, stored, csrPem, csrFingerprint, complianceCsid, productionCsid, otpData, complianceChecks, acceptance, mode, onboardingEnv });
     }
     step = 4; stepStatus = 'completed';
-    
+
     // Step 4: Key generation
     const issuerKey = await getIssuerKeyStatus(complianceSecretStore, issuer?.local_id);
     if (!stored.has_private_key || !issuerKey?.configured) {
@@ -1237,7 +1238,7 @@ route('POST','/api/compliance/certificate/migrate',async()=>{
       return await buildFlowResponse(step, stepStatus, errors, warnings, { company, issuer, stored, csrPem, csrFingerprint, complianceCsid, productionCsid, otpData, complianceChecks, acceptance, mode, onboardingEnv });
     }
     step = 5; stepStatus = 'completed';
-    
+
     // Step 5: CSR generation
     if (!csrPem) {
       step = 5; stepStatus = 'current';
@@ -1245,19 +1246,21 @@ route('POST','/api/compliance/certificate/migrate',async()=>{
       return await buildFlowResponse(step, stepStatus, errors, warnings, { company, issuer, stored, csrPem, csrFingerprint, complianceCsid, productionCsid, otpData, complianceChecks, acceptance, mode, onboardingEnv });
     }
     step = 6; stepStatus = 'completed';
-    
+
     // Step 6: OTP entry (manual from Fatoora portal)
     let otpStatus = 'not_entered';
-    if (otpData) {
+    if (otpData && typeof otpData === 'object') {
+      otpStatus = otpData.status || 'not_entered';
+    } else if (otpData) {
       try { const otp = JSON.parse(otpData); otpStatus = otp.code ? 'entered' : 'not_entered'; } catch {}
     }
-    if (otpStatus !== 'entered') {
+    if (otpStatus !== 'entered' && otpStatus !== 'verified') {
       step = 6; stepStatus = 'current';
       errors.push('يجب إدخال رمز OTP من بوابة فاتورة.');
       return await buildFlowResponse(step, stepStatus, errors, warnings, { company, issuer, stored, csrPem, csrFingerprint, complianceCsid, productionCsid, otpData, complianceChecks, acceptance, mode, onboardingEnv });
     }
     step = 7; stepStatus = 'completed';
-    
+
     // Step 7: Compliance certificate request (using requestOnboarding)
     if (!complianceCsid) {
       step = 7; stepStatus = 'current';
@@ -1265,20 +1268,26 @@ route('POST','/api/compliance/certificate/migrate',async()=>{
       return await buildFlowResponse(step, stepStatus, errors, warnings, { company, issuer, stored, csrPem, csrFingerprint, complianceCsid, productionCsid, otpData, complianceChecks, acceptance, mode, onboardingEnv });
     }
     step = 8; stepStatus = 'completed';
-    
+
     // Step 8: 6 official compliance document checks (using requestOnboarding stage='check')
     let checksStatus = 'not_run';
+    // Get current compliance credential requestID for validation
+    const storedCreds = await complianceSecretStore?.load();
+    const complianceCredRequestID = storedCreds?.compliance_credential?.requestID;
     if (complianceChecks) {
-      try { const checks = JSON.parse(complianceChecks); checksStatus = ['388:01','381:01','383:01','388:02','381:02','383:02'].every(k => checks[k]?.passed) ? 'passed' : 'failed'; } catch {}
+      try {
+        const checks = JSON.parse(complianceChecks);
+        checksStatus = ['388:01','381:01','383:01','388:02','381:02','383:02'].every(k => checks[k]?.passed && checks[k]?.requestID === complianceCredRequestID) ? 'passed' : 'failed';
+      } catch {}
     }
     if (checksStatus !== 'passed') {
       step = 8; stepStatus = 'current';
-      if (checksStatus === 'failed') errors.push('فحوصات مستندات الامتثال الستة فشلت. راجع النتائج وأعد المحاولة.');
+      if (checksStatus === 'failed') errors.push('فحوصات مستندات الامتثال الستة فشلت أو لا تطابق طلب الامتثال الحالي. راجع النتائج وأعد المحاولة.');
       else errors.push('يجب تشغيل فحوصات مستندات الامتثال الستة الرسمية.');
       return await buildFlowResponse(step, stepStatus, errors, warnings, { company, issuer, stored, csrPem, csrFingerprint, complianceCsid, productionCsid, otpData, complianceChecks, acceptance, mode, onboardingEnv });
     }
     step = 9; stepStatus = 'completed';
-    
+
     // Step 9: Production certificate request (using requestOnboarding stage='production')
     if (!productionCsid) {
       step = 9; stepStatus = 'current';
@@ -1286,7 +1295,7 @@ route('POST','/api/compliance/certificate/migrate',async()=>{
       return await buildFlowResponse(step, stepStatus, errors, warnings, { company, issuer, stored, csrPem, csrFingerprint, complianceCsid, productionCsid, otpData, complianceChecks, acceptance, mode, onboardingEnv });
     }
     step = 10; stepStatus = 'completed';
-    
+
     // Step 10: Readiness & activation
     const hasProductionCsid = productionCsid ? JSON.parse(productionCsid).status === 'active' : false;
     const engineReady = Boolean(complianceIssuanceInstance && stored.has_certificate && stored.has_private_key && stored.issuer_matches);
@@ -1294,7 +1303,7 @@ route('POST','/api/compliance/certificate/migrate',async()=>{
     // For simulation environment, production mode is not required; for production environment, it is
     const isProductionEnv = onboardingEnv === 'production';
     const productionReady = (isProductionEnv ? mode === 'production' : true) && hasProductionCsid && engineReady && acceptancePassed;
-    
+
     if (!productionReady) {
       step = 10; stepStatus = 'current';
       if (isProductionEnv && mode !== 'production') errors.push('فعّل وضع الإنتاج في الإعدادات.');
@@ -1304,7 +1313,7 @@ route('POST','/api/compliance/certificate/migrate',async()=>{
     } else {
       stepStatus = 'completed';
     }
-    
+
     return await buildFlowResponse(step, stepStatus, errors, warnings, { company, issuer, stored, csrPem, csrFingerprint, complianceCsid, productionCsid, otpData, complianceChecks, acceptance, mode, onboardingEnv });
   },{owner:true});
 
@@ -1312,7 +1321,9 @@ route('POST','/api/compliance/certificate/migrate',async()=>{
     const { company, issuer, stored, csrPem, csrFingerprint, complianceCsid, productionCsid, otpData, complianceChecks, acceptance, mode, onboardingEnv } = data;
     const issuerKey = await getIssuerKeyStatus(complianceSecretStore, issuer?.local_id);
     let otpStatus = 'not_entered';
-    if (otpData) {
+    if (otpData && typeof otpData === 'object') {
+      otpStatus = otpData.status || 'not_entered';
+    } else if (otpData) {
       try { const otp = JSON.parse(otpData); otpStatus = otp.code ? 'entered' : 'not_entered'; } catch {}
     }
     return {
@@ -1356,34 +1367,32 @@ route('POST','/api/compliance/certificate/migrate',async()=>{
     if(user.role!=='owner')throw new HttpError(403,'للمالك فقط');
     const otpCode = String(body.otp || '').trim();
     if(!/^\d{6}$/.test(otpCode))throw new HttpError(400,'رمز OTP يجب أن يكون 6 أرقام');
-    
+
     const profile=issuerProfile();
     if(!profile)throw new HttpError(409,'أنشئ ملف وحدة الإصدار المحلي أولاً');
     if(!profile.company_vat_matches)throw new HttpError(409,'الرقم الضريبي لا يطابق ملف وحدة الإصدار');
     const stored=await storedCredentialState(profile.local_id);
     if(!stored.has_private_key)throw new HttpError(409,'ولّد مفتاح الوحدة أولاً');
-    
-    const environment = await getOnboardingEnvironment(db, releaseEnvironment);
+
+const environment = await getOnboardingEnvironment(db, releaseEnvironment);
     if(environment === 'development')throw new HttpError(409,'لا يمكن استخدام OTP في وضع التطوير. غيّر بيئة التسجيل إلى محاكاة أو إنتاج.');
-    
+
     const csrPem = db.prepare("SELECT value FROM compliance_state WHERE key='csr_pem'").get()?.value;
     if(!csrPem)throw new HttpError(409,'يجب إنشاء CSR أولاً');
-    
-    // Check for duplicate OTP submission
-    const existingOtp = db.prepare("SELECT value FROM compliance_state WHERE key='otp_data'").get()?.value;
-    if(existingOtp){
-      const otp = JSON.parse(existingOtp);
-      if(otp.code === otpCode)throw new HttpError(409,'تم استخدام هذا الرمز مسبقاً. احصل على رمز جديد من بوابة فاتورة.');
+
+    // Check for duplicate OTP submission in memory store
+    const existingOtp = otpMemoryStore.get(user.id);
+    if(existingOtp && existingOtp.code === otpCode){
+      throw new HttpError(409,'تم استخدام هذا الرمز مسبقاً. احصل على رمز جديد من بوابة فاتورة.');
     }
 
-    // Store OTP code only (verified status determined by ZATCA during compliance request)
-    const otpData = {
+    // Store OTP in memory only (not persisted to database)
+    // OTP is validated by ZATCA during the compliance certificate request
+    otpMemoryStore.set(user.id, {
       code: otpCode,
       environment,
       entered_at: new Date().toISOString(),
-    };
-    
-    db.prepare("INSERT INTO compliance_state(key,value) VALUES('otp_data',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value").run(JSON.stringify(otpData));
+    });
     appendAudit(db,{actor:user.id,event:'compliance.otp_entered',entity_type:'otp',entity_id:profile.local_id,details:{environment}});
 
     return {ok:true,message:'تم حفظ رمز OTP. يمكنك الآن طلب شهادة الامتثال.'};
@@ -1395,30 +1404,33 @@ route('POST','/api/compliance/certificate/migrate',async()=>{
     const profile=issuerProfile();
     if(!profile)throw new HttpError(409,'أنشئ ملف وحدة الإصدار المحلي أولاً');
     if(!profile.company_vat_matches)throw new HttpError(409,'الرقم الضريبي لا يطابق ملف وحدة الإصدار');
-    
-    const otpData = db.prepare("SELECT value FROM compliance_state WHERE key='otp_data'").get()?.value;
+
+    // Read OTP from in-memory store (not database)
+    const otpData = otpMemoryStore.get(user.id);
     if(!otpData)throw new HttpError(409,'يجب إدخال رمز OTP أولاً');
-    const otp = JSON.parse(otpData);
-    if(!otp.code)throw new HttpError(409,'رمز OTP مفقود. أدخل الرمز من بوابة فاتورة.');
-    
+    if(!otpData.code)throw new HttpError(409,'رمز OTP مفقود. أدخل الرمز من بوابة فاتورة.');
+
     const stored=await storedCredentialState(profile.local_id);
     if(!stored.has_private_key)throw new HttpError(409,'يجب توليد مفتاح الوحدة أولاً');
     if(!stored.issuer_matches)throw new HttpError(409,'الشهادة لا تطابق مفتاح الوحدة');
-    
+
     // Check if already have compliance CSID
     const existingCsid = db.prepare("SELECT value FROM compliance_state WHERE key='csid_compliance'").get()?.value;
     if(existingCsid){
       const csid = JSON.parse(existingCsid);
       if(csid.status === 'active')return {ok:true,message:'CSID الامتثال موجود بالفعل',csid};
     }
-    
+
     const csrPem = db.prepare("SELECT value FROM compliance_state WHERE key='csr_pem'").get()?.value;
     if(!csrPem)throw new HttpError(409,'يجب إنشاء CSR أولاً');
-    
+
     // Use the shared function which handles both simulation and production
+    // Pass OTP from memory, then clear it after use (ZATCA validates it)
+    const otpCode = otpData.code;
+    otpMemoryStore.delete(user.id); // Clear after use - ZATCA validates during request
     return requestComplianceCsid({
       profile,
-      otp: otp.code,
+      otp: otpCode,
       csrPem,
       db,
       complianceSecretStore,
@@ -1432,7 +1444,7 @@ route('POST','/api/compliance/certificate/migrate',async()=>{
     if(user.role!=='owner')throw new HttpError(403,'للمالك فقط');
     const profile=issuerProfile();
     if(!profile)throw new HttpError(409,'أنشئ ملف وحدة الإصدار المحلي أولاً');
-    
+
     // Use the shared function to generate samples and check documents
     try {
       const samples = await generateComplianceSamples({
@@ -1441,28 +1453,57 @@ route('POST','/api/compliance/certificate/migrate',async()=>{
         complianceSecretStore,
         releaseEnvironment,
         getSetting,
-        validateIdentity
+        validateIdentity,
+        regulatoryCandidateHash: globalThis.__ZATCA_TEST_HASH__,
+        signWithOfficialSdk: globalThis.__ZATCA_TEST_SIGN__,
       });
-      
-      // Check each document
+
+      // Check each document - pass key for resume capability (loads pre-signed from saved batch)
       const checkResults = [];
       for (const doc of samples.documents) {
         const result = await checkComplianceDocument({
           profile,
-          xml: doc.xml,
+          key: doc.key,
+          xml: doc.xml, // fallback if no batch
           db,
           complianceSecretStore,
-          releaseEnvironment
+          releaseEnvironment,
+          signWithOfficialSdk: globalThis.__ZATCA_TEST_SIGN__,
+          validateWithOfficialSdk: globalThis.__ZATCA_TEST_VALIDATE__,
         });
         checkResults.push({ document: doc.number, key: doc.key, passed: result.passed });
       }
-      
+
       const allPassed = checkResults.every(r => r.passed);
-      
-      return {ok:true,message:'تم تشغيل فحوصات مستندات الامتثال الستة الرسمية',results: checkResults, allPassed};
+
+      return {ok:true,message:'تم تشغيل فحوصات مستندات الامتثال الستة الرسمية',results: checkResults, allPassed, batchId: samples.batchId};
     } catch(error) {
       if(error instanceof HttpError)throw error;
       throw new HttpError(500, error.message || 'فشل تشغيل فحوصات الامتثال');
+    }
+  }),{owner:true,external:true});
+
+  // Retry a specific compliance document check (for resume after network failure)
+  route('POST','/api/compliance/checks/retry',({body,user})=>onboardingExclusive(async()=>{
+    if(user.role!=='owner')throw new HttpError(403,'للمالك فقط');
+    const profile=issuerProfile();
+    if(!profile)throw new HttpError(409,'أنشئ ملف وحدة الإصدار المحلي أولاً');
+    const key = body.key;
+    if(!key || !['388:01','381:01','383:01','388:02','381:02','383:02'].includes(key))throw new HttpError(400,'مفتاح مستند غير صالح');
+
+    try {
+      const result = await checkComplianceDocument({
+        profile,
+        key,
+        xml: '', // Will be loaded from saved batch
+        db,
+        complianceSecretStore,
+        releaseEnvironment
+      });
+      return {ok:true,message:'تم إعادة فحص المستند',key: result.key, passed: result.passed};
+    } catch(error) {
+      if(error instanceof HttpError)throw error;
+      throw new HttpError(500, error.message || 'فشل إعادة فحص المستند');
     }
   }),{owner:true,external:true});
 
@@ -1471,7 +1512,7 @@ route('POST','/api/compliance/certificate/migrate',async()=>{
     if(user.role!=='owner')throw new HttpError(403,'للمالك فقط');
     const profile=issuerProfile();
     if(!profile)throw new HttpError(409,'أنشئ ملف وحدة الإصدار المحلي أولاً');
-    
+
     // Use the shared function which handles both simulation and production
     return requestProductionCsid({
       profile,
@@ -1487,7 +1528,7 @@ route('POST','/api/compliance/certificate/migrate',async()=>{
     if(user.role!=='owner')throw new HttpError(403,'للمالك فقط');
     const profile=issuerProfile();
     if(!profile)throw new HttpError(409,'أنشئ ملف وحدة الإصدار المحلي أولاً');
-    
+
     const result = await checkReadiness({
       profile,
       db,
@@ -1502,53 +1543,13 @@ route('POST','/api/compliance/certificate/migrate',async()=>{
       getOfficialSdkRuntime,
       checkOfficialSdkConfiguration
     });
-    
+
     return {ok:true,...result};
   },{owner:true,external:true});
 
   // Step 10: Activate production - use original PUT /api/settings/compliance gate
-  route('POST','/api/compliance/production/activate',async({body,user})=>{
-    if(user.role!=='owner')throw new HttpError(403,'للمالك فقط');
-    
-    // Use the original activation gate: PUT /api/settings/compliance with mode: production
-    // This goes through all the same 15+ conditions as the original gate
-    const mode = getSetting(db,'compliance').mode;
-    if(mode !== 'production'){
-      // The original gate in PUT /api/settings/compliance will validate all conditions
-      // We just need to call it with the right parameters
-      const result = await (async () => {
-        // Simulate the original gate validation by checking all conditions
-        const profile = issuerProfile();
-        const stored = await storedCredentialState(profile?.local_id);
-        const complianceCsid = db.prepare("SELECT value FROM compliance_state WHERE key='csid_compliance'").get()?.value;
-        const productionCsid = db.prepare("SELECT value FROM compliance_state WHERE key='csid_production'").get()?.value;
-        const acceptance = complianceAcceptance();
-        const checks = JSON.parse(db.prepare("SELECT value FROM compliance_state WHERE key='onboarding_checks'").get()?.value || '{}');
-        const complianceCred = (await complianceSecretStore.load()).compliance_credential;
-        
-        if(!profile || !profile.company_vat_matches)throw new HttpError(409,'ملف وحدة الإصدار غير مهيأ');
-        if(!stored.has_private_key || !stored.has_certificate || !stored.issuer_matches)throw new HttpError(409,'المفتاح/الشهادة غير مهيأة');
-        if(!complianceCsid || JSON.parse(complianceCsid).status !== 'active')throw new HttpError(409,'CSID الامتثال غير نشط');
-        if(!productionCsid || JSON.parse(productionCsid).status !== 'active')throw new HttpError(409,'CSID الإنتاج غير نشط');
-        if(acceptance.pending > 0)throw new HttpError(409,`اختبارات القبول: ${acceptance.pending} معلق`);
-        if(!complianceCred || !complianceCred.requestID)throw new HttpError(409,'طلب الامتثال غير موجود');
-        if(!['388:01', '381:01', '383:01', '388:02', '381:02', '383:02'].every(k => checks[k]?.requestID === complianceCred.requestID && checks[k]?.passed === true)){
-          throw new HttpError(409,'فحوصات الامتثال الستة غير مكتملة');
-        }
-        // Note: complianceIssuanceInstance check removed - the original gate validates SDK readiness
-        if(!stored.certificate_pem || !stored.private_key_pem)throw new HttpError(409,'SDK غير جاهز');
-        
-        // All checks passed - set mode to production
-        setSetting(db,'compliance',{mode:'production'});
-      })();
-    }
-    
-    if(!body.confirm)throw new HttpError(400,'يجب تأكيد التفعيل بإرسال confirm: true');
-    
-    appendAudit(db,{actor:user.id,event:'compliance.production_activated',entity_type:'compliance_flow',entity_id:'production',details:{confirmed_by:user.id}});
-    
-    return {ok:true,message:'تم تفعيل وضع الإنتاج. النظام جاهز لإصدار الفواتير رسمياً.'};
-  },{owner:true,external:true});
+  // The guided flow now calls PUT /api/settings/compliance with mode: 'production' and confirm: true
+  // All validation is handled by the original gate in the settings route
 
   route('POST','/api/compliance/key/generate',async({body,user})=>{
     if(user.role!=='owner')throw new HttpError(403, 'إدارة مفاتيح وحدة الإصدار للمالك فقط');
