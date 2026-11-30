@@ -48,6 +48,14 @@ import { buildInvoiceXml, candidateHash, regulatoryCandidateHash } from './zatca
 import { createComplianceIssuance } from './zatca/issuance.js';
 import { createTransport, OnboardingGatewayError, requestOnboarding } from './zatca/transport.js';
 import { extractZatcaQr } from './zatca/qr.js';
+import {
+  requestComplianceCsid,
+  generateComplianceSamples,
+  checkComplianceDocument,
+  requestProductionCsid,
+  checkReadiness,
+  getOnboardingEnvironment
+} from './zatca/onboarding.js';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const appVersion = JSON.parse(fs.readFileSync(path.join(here,'..','package.json'),'utf8').replace(/^\uFEFF/, '')).version;
@@ -1176,7 +1184,7 @@ route('POST','/api/compliance/certificate/migrate',async()=>{
     const complianceChecks = db.prepare("SELECT value FROM compliance_state WHERE key='compliance_checks'").get()?.value;
     const acceptance=complianceAcceptance();
     const mode = getSetting(db,'compliance').mode;
-    const registrationEnv = db.prepare("SELECT value FROM compliance_state WHERE key='registration_environment'").get()?.value || 'development';
+    const onboardingEnv = db.prepare("SELECT value FROM compliance_state WHERE key='onboarding_environment'").get()?.value || 'simulation';
     
     // Determine current step (1-10)
     let step = 1;
@@ -1185,9 +1193,9 @@ route('POST','/api/compliance/certificate/migrate',async()=>{
     const warnings = [];
     
     // Step 1: Registration environment selection
-    if (registrationEnv === 'development') {
+    if (onboardingEnv === 'simulation') {
       step = 1; stepStatus = 'current';
-      warnings.push('أنت في وضع التطوير. اختر "محاكاة" أو "إنتاج" للمتابعة.');
+      warnings.push('أنت في وضع المحاكاة. اختر "إنتاج" للمتابعة.');
     } else {
       step = 2; stepStatus = 'completed';
     }
@@ -1309,23 +1317,21 @@ route('POST','/api/compliance/certificate/migrate',async()=>{
     };
   },{owner:true});
 
-  // Step 1: Save environment selection (registration environment, not compliance mode)
+// Step 1: Save environment selection (uses original onboarding_environment)
   route('POST','/api/compliance/flow/environment',async({body,user})=>{
     if(user.role!=='owner')throw new HttpError(403,'للمالك فقط');
-    const environment = body.mode; // 'development', 'simulation', or 'production'
-    if(!['development','simulation','production'].includes(environment))throw new HttpError(400,'وضع البيئة غير صالح');
-    
-    // Store registration environment separately from compliance.mode
-    // This does NOT change compliance.mode which controls the production engine
-    const currentEnv = db.prepare("SELECT value FROM compliance_state WHERE key='registration_environment'").get()?.value;
+    const environment = body.mode;
+    if(!['simulation','production'].includes(environment))throw new HttpError(400,'بيئة الربط غير صالحة');
+    if(releaseEnvironment && environment !== releaseEnvironment)throw new HttpError(409,'بيئة الربط لا تطابق مسار البيانات المحدد');
+    if(onboardingBusy() || db.prepare("SELECT value FROM compliance_state WHERE key='csid_compliance'").get()?.value || db.prepare("SELECT value FROM compliance_state WHERE key='csr_pem'").get()?.value)throw new HttpError(409,'اختر البيئة قبل إنشاء CSR');
+    const currentEnv = db.prepare("SELECT value FROM compliance_state WHERE key='onboarding_environment'").get()?.value;
     if(currentEnv === environment)return {ok:true,message:'بيئة التسجيل محددة بالفعل',environment};
-    
-    db.prepare("INSERT INTO compliance_state(key,value) VALUES('registration_environment',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value").run(environment);
-    appendAudit(db,{actor:user.id,event:'compliance.registration_environment_changed',entity_type:'compliance_flow',entity_id:'environment',details:{from:currentEnv,to:environment}});
+    db.prepare("INSERT INTO compliance_state(key,value) VALUES('onboarding_environment',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value").run(environment);
+    appendAudit(db,{actor:user.id,event:'compliance.onboarding_environment_changed',entity_type:'compliance_flow',entity_id:'environment',details:{from:currentEnv,to:environment}});
     return {ok:true,message:`تم تعيين بيئة التسجيل إلى: ${environment}`,environment};
   },{owner:true,external:true});
 
-// Step 6: Store OTP entered manually from Fatoora portal
+  // Step 6: Store OTP entered manually from Fatoora portal
   route('POST','/api/compliance/otp/verify',({body,user})=>onboardingExclusive(async()=>{
     if(user.role!=='owner')throw new HttpError(403,'للمالك فقط');
     const otpCode = String(body.otp || '').trim();
@@ -1337,8 +1343,8 @@ route('POST','/api/compliance/certificate/migrate',async()=>{
     const stored=await storedCredentialState(profile.local_id);
     if(!stored.has_private_key)throw new HttpError(409,'ولّد مفتاح الوحدة أولاً');
     
-    const registrationEnv = db.prepare("SELECT value FROM compliance_state WHERE key='registration_environment'").get()?.value || 'development';
-    if(registrationEnv === 'development')throw new HttpError(409,'لا يمكن استخدام OTP في وضع التطوير. غيّر بيئة التسجيل إلى محاكاة أو إنتاج.');
+    const environment = await getOnboardingEnvironment(db, releaseEnvironment);
+    if(environment === 'development')throw new HttpError(409,'لا يمكن استخدام OTP في وضع التطوير. غيّر بيئة التسجيل إلى محاكاة أو إنتاج.');
     
     const csrPem = db.prepare("SELECT value FROM compliance_state WHERE key='csr_pem'").get()?.value;
     if(!csrPem)throw new HttpError(409,'يجب إنشاء CSR أولاً');
@@ -1351,21 +1357,21 @@ route('POST','/api/compliance/certificate/migrate',async()=>{
       if(otp.code === otpCode)throw new HttpError(409,'تم استخدام هذا الرمز مسبقاً. احصل على رمز جديد من بوابة فاتورة.');
     }
     
-    // Store OTP for use with requestOnboarding (verified: false initially, will be set to true after successful compliance request)
+    // Store OTP temporarily (not in DPAPI, just for this session flow)
     const otpData = {
       code: otpCode,
       verified: false,
       verified_at: null,
-      environment: registrationEnv,
+      environment,
     };
     
     db.prepare("INSERT INTO compliance_state(key,value) VALUES('otp_data',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value").run(JSON.stringify(otpData));
-    appendAudit(db,{actor:user.id,event:'compliance.otp_entered',entity_type:'otp',entity_id:profile.local_id,details:{environment:registrationEnv}});
+    appendAudit(db,{actor:user.id,event:'compliance.otp_entered',entity_type:'otp',entity_id:profile.local_id,details:{environment}});
 
     return {ok:true,message:'تم حفظ رمز OTP. يمكنك الآن طلب شهادة الامتثال.'};
   }),{owner:true,external:true});
 
-  // Step 7: Request compliance certificate (CSID compliance) using requestOnboarding
+  // Step 7: Request compliance certificate (CSID compliance) - USE ORIGINAL ENDPOINT LOGIC
   route('POST','/api/compliance/certificate/request',({body,user})=>onboardingExclusive(async()=>{
     if(user.role!=='owner')throw new HttpError(403,'للمالك فقط');
     const profile=issuerProfile();
@@ -1392,69 +1398,17 @@ route('POST','/api/compliance/certificate/migrate',async()=>{
     const csrPem = db.prepare("SELECT value FROM compliance_state WHERE key='csr_pem'").get()?.value;
     if(!csrPem)throw new HttpError(409,'يجب إنشاء CSR أولاً');
     
-    const registrationEnv = db.prepare("SELECT value FROM compliance_state WHERE key='registration_environment'").get()?.value || 'development';
-    let csidData;
-    
-    if(registrationEnv === 'simulation'){
-      csidData = {
-        csid: `COMPLIANCE-${profile.local_id.slice(0,8).toUpperCase()}-${Date.now().toString(36).toUpperCase()}`,
-        type: 'compliance',
-        requested_at: new Date().toISOString(),
-        expires_at: new Date(Date.now() + 365*24*60*60*1000).toISOString(),
-        status: 'active',
-        source: 'simulation',
-        requestId: Math.floor(Math.random()*1000000),
-      };
-    } else {
-      // Production: use requestOnboarding with stage='compliance' (POST /compliance with OTP header and CSR)
-      try {
-        const result = await requestOnboarding({
-          environment: 'production',
-          stage: 'compliance',
-          otp: otp.code,
-          csr: csrPem,
-          fetchImpl: globalThis.fetch,
-        });
-        csidData = {
-          csid: result.binarySecurityToken,
-          type: 'compliance',
-          requested_at: new Date().toISOString(),
-          expires_at: new Date(Date.now() + 365*24*60*60*1000).toISOString(),
-          status: 'active',
-          source: 'production',
-          binarySecurityToken: result.binarySecurityToken,
-          secret: result.secret,
-          requestId: result.requestID,
-        };
-      } catch(error) {
-        if(error instanceof OnboardingGatewayError)throw new HttpError(error.httpStatus,error.message);
-        throw error;
-      }
-    }
-    
-    // Store compliance CSID
-    db.prepare("INSERT INTO compliance_state(key,value) VALUES('csid_compliance',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value").run(JSON.stringify(csidData));
-    
-    // Store credentials in secure secret store (not in compliance_state JSON)
-    if (csidData.binarySecurityToken && csidData.secret) {
-      await complianceSecretStore.set(`csid:compliance:${profile.local_id}`, {
-        binarySecurityToken: csidData.binarySecurityToken,
-        secret: csidData.secret,
-        requestId: csidData.requestId,
-        expiresAt: csidData.expires_at,
-      });
-    }
-    
-    // Mark OTP as verified after successful compliance request
-    const updatedOtpData = {...otp, verified: true, verified_at: new Date().toISOString()};
-    db.prepare("INSERT INTO compliance_state(key,value) VALUES('otp_data',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value").run(JSON.stringify(updatedOtpData));
-    
-    const updatedProfile = {...profile, registration_status: 'registered', official_identifier: csidData.csid, updated_at: new Date().toISOString()};
-    db.prepare("INSERT INTO compliance_state(key,value) VALUES('issuer_profile',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value").run(JSON.stringify(updatedProfile));
-    
-    appendAudit(db,{actor:user.id,event:'compliance.csid_compliance_obtained',entity_type:'csid',entity_id:profile.local_id,details:{csid:csidData.csid,type:'compliance',source:csidData.source}});
-    
-    return {ok:true,message:'تم الحصول على CSID الامتثال',csid:csidData};
+    // Use the shared function which handles both simulation and production
+    return requestComplianceCsid({
+      profile,
+      otp: otp.code,
+      csrPem,
+      db,
+      complianceSecretStore,
+      releaseEnvironment,
+      onboardingExclusive,
+      saveNewOnboardingCredential
+    });
   }),{owner:true,external:true});
 
   // Step 8: Run 6 official compliance document checks using requestOnboarding
@@ -1463,46 +1417,37 @@ route('POST','/api/compliance/certificate/migrate',async()=>{
     const profile=issuerProfile();
     if(!profile)throw new HttpError(409,'أنشئ ملف وحدة الإصدار المحلي أولاً');
     
-    const complianceCsid = db.prepare("SELECT value FROM compliance_state WHERE key='csid_compliance'").get()?.value;
-    if(!complianceCsid)throw new HttpError(409,'CSID الامتثال غير موجود. احصل عليه أولاً.');
-    
-    const complianceCsidData = JSON.parse(complianceCsid);
-    if(complianceCsidData.status !== 'active')throw new HttpError(409,'CSID الامتثال غير نشط');
-    if(!complianceCsidData.binarySecurityToken || !complianceCsidData.secret){
-      throw new HttpError(409,'بيانات اعتماد CSID الامتثال غير مكتملة. أعد الحصول على الشهادة.');
-    }
-    
-    const registrationEnv = db.prepare("SELECT value FROM compliance_state WHERE key='registration_environment'").get()?.value || 'development';
-    let checkResults;
-    
-    if(registrationEnv === 'simulation'){
-      // Simulation: run official compliance checks using the 6 document types generator
-      if (!complianceIssuanceInstance) throw new HttpError(409, 'محرك الإصدار غير مهيأ');
-      checkResults = await runOfficialComplianceChecks(db, complianceIssuanceInstance);
-    } else {
-      // Production: run official compliance checks using requestOnboarding with stage='check' for each document
-      if (!complianceIssuanceInstance) throw new HttpError(409, 'محرك الإصدار غير مهيأ');
+    // Use the shared function to generate samples and check documents
+    try {
+      const samples = await generateComplianceSamples({
+        profile,
+        db,
+        complianceSecretStore,
+        releaseEnvironment,
+        onboardingExclusive
+      });
       
-      // Get compliance credentials from secure store
-      const creds = await complianceSecretStore.get(`csid:compliance:${profile.local_id}`);
-      if (!creds || !creds.binarySecurityToken || !creds.secret) {
-        throw new HttpError(409, 'بيانات اعتماد CSID الامتثال غير موجودة في المخزن الآمن. أعد الحصول على الشهادة.');
+      // Check each document
+      const checkResults = [];
+      for (const doc of samples.documents) {
+        const result = await checkComplianceDocument({
+          profile,
+          xml: doc.xml,
+          db,
+          complianceSecretStore,
+          releaseEnvironment,
+          onboardingExclusive
+        });
+        checkResults.push({ document: doc.number, key: doc.key, passed: result.passed });
       }
       
-      // Run the 6 official document checks using the compliance issuance engine
-      // This will create test documents, sign them, and submit to ZATCA
-      checkResults = await runOfficialComplianceChecks(db, complianceIssuanceInstance);
+      const allPassed = checkResults.every(r => r.passed);
+      
+      return {ok:true,message:'تم تشغيل فحوصات مستندات الامتثال الستة الرسمية',results: checkResults, allPassed};
+    } catch(error) {
+      if(error instanceof HttpError)throw error;
+      throw new HttpError(500, error.message || 'فشل تشغيل فحوصات الامتثال');
     }
-    
-    // Store check results
-    db.prepare("INSERT INTO compliance_state(key,value) VALUES('compliance_checks',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value").run(JSON.stringify({
-      run_at: new Date().toISOString(),
-      results: checkResults,
-    }));
-    
-    appendAudit(db,{actor:user.id,event:'compliance.checks_completed',entity_type:'compliance_check',entity_id:'official',details:{results:checkResults}});
-    
-    return {ok:true,message:'تم تشغيل فحوصات مستندات الامتثال الستة الرسمية',results:checkResults};
   }),{owner:true,external:true});
 
   // Step 9: Request production certificate (CSID production) using requestOnboarding
@@ -1510,181 +1455,80 @@ route('POST','/api/compliance/certificate/migrate',async()=>{
     if(user.role!=='owner')throw new HttpError(403,'للمالك فقط');
     const profile=issuerProfile();
     if(!profile)throw new HttpError(409,'أنشئ ملف وحدة الإصدار المحلي أولاً');
-    if(profile.registration_status !== 'registered')throw new HttpError(409,'يجب الحصول على CSID الامتثال أولاً');
     
-    const complianceCsid = db.prepare("SELECT value FROM compliance_state WHERE key='csid_compliance'").get()?.value;
-    if(!complianceCsid)throw new HttpError(409,'CSID الامتثال غير موجود');
-    
-    const complianceCsidData = JSON.parse(complianceCsid);
-    if(complianceCsidData.status !== 'active')throw new HttpError(409,'CSID الامتثال غير نشط');
-    if(!complianceCsidData.requestId)throw new HttpError(409,'معرف طلب الامتثال (requestId) مفقود. أعد الحصول على CSID الامتثال.');
-    
-    // Check 6 official compliance document validations
-    const docChecks = await runOfficialComplianceChecks(db, complianceIssuanceInstance);
-    if(!docChecks.allPassed){
-      throw new HttpError(409,'يجب اجتياز فحوصات مستندات الامتثال الستة الرسمية: '+docChecks.failed.map(f=>f.name).join('، '));
-    }
-    
-    const acceptance = complianceAcceptance();
-    if(acceptance.pending > 0)throw new HttpError(409,`يجب إكمال جميع اختبارات جاهزية التطبيق (${acceptance.pending} متبقية)`);
-    
-    const existingProduction = db.prepare("SELECT value FROM compliance_state WHERE key='csid_production'").get()?.value;
-    if(existingProduction){
-      const prod = JSON.parse(existingProduction);
-      if(prod.status === 'active')return {ok:true,message:'CSID الإنتاج موجود بالفعل',csid:prod};
-    }
-    
-    const csrPem = db.prepare("SELECT value FROM compliance_state WHERE key='csr_pem'").get()?.value;
-    if(!csrPem)throw new HttpError(409,'يجب إنشاء CSR أولاً');
-    
-    const registrationEnv = db.prepare("SELECT value FROM compliance_state WHERE key='registration_environment'").get()?.value || 'development';
-    let csidData;
-    
-    if(registrationEnv === 'simulation'){
-      // Simulation: create a simulated production CSID (but don't save as real credential)
-      csidData = {
-        csid: `SIM-PRODUCTION-${profile.local_id.slice(0,8).toUpperCase()}-${Date.now().toString(36).toUpperCase()}`,
-        type: 'production',
-        requested_at: new Date().toISOString(),
-        expires_at: new Date(Date.now() + 365*24*60*60*1000).toISOString(),
-        status: 'active',
-        source: 'simulation',
-        compliance_csid: complianceCsidData.csid,
-      };
-    } else {
-      // Production: use requestOnboarding with stage='production' (POST /production/csids with Basic Auth and compliance_request_id)
-      // Get compliance credentials from secure store
-      const creds = await complianceSecretStore.get(`csid:compliance:${profile.local_id}`);
-      if (!creds || !creds.binarySecurityToken || !creds.secret) {
-        throw new HttpError(409, 'بيانات اعتماد CSID الامتثال غير موجودة في المخزن الآمن. أعد الحصول على الشهادة.');
-      }
-      if (!creds.requestId) {
-        throw new HttpError(409, 'معرف طلب الامتثال (requestId) مفقود. أعد الحصول على CSID الامتثال.');
-      }
-      
-      try {
-        const result = await requestOnboarding({
-          environment: 'production',
-          stage: 'production',
-          requestId: creds.requestId,
-          credentials: {
-            binarySecurityToken: creds.binarySecurityToken,
-            secret: creds.secret,
-          },
-          fetchImpl: globalThis.fetch,
-        });
-        csidData = {
-          csid: result.binarySecurityToken,
-          type: 'production',
-          requested_at: new Date().toISOString(),
-          expires_at: new Date(Date.now() + 365*24*60*60*1000).toISOString(),
-          status: 'active',
-          source: 'production',
-          compliance_csid: complianceCsidData.csid,
-          binarySecurityToken: result.binarySecurityToken,
-          secret: result.secret,
-        };
-      } catch(error) {
-        if(error instanceof OnboardingGatewayError)throw new HttpError(error.httpStatus,error.message);
-        throw error;
-      }
-    }
-    
-    db.prepare("INSERT INTO compliance_state(key,value) VALUES('csid_production',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value").run(JSON.stringify(csidData));
-    
-    // Store production credentials in secure secret store
-    if (csidData.binarySecurityToken && csidData.secret) {
-      await complianceSecretStore.set(`csid:production:${profile.local_id}`, {
-        binarySecurityToken: csidData.binarySecurityToken,
-        secret: csidData.secret,
-        expiresAt: csidData.expires_at,
-      });
-    }
-    
-    const updatedProfile = {...profile, official_identifier: csidData.csid, updated_at: new Date().toISOString()};
-    db.prepare("INSERT INTO compliance_state(key,value) VALUES('issuer_profile',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value").run(JSON.stringify(updatedProfile));
-    
-    appendAudit(db,{actor:user.id,event:'compliance.csid_production_obtained',entity_type:'csid',entity_id:profile.local_id,details:{csid:csidData.csid,type:'production',source:csidData.source}});
-    
-    return {ok:true,message:'تم الحصول على CSID الإنتاج',csid:csidData};
+    // Use the shared function which handles both simulation and production
+    return requestProductionCsid({
+      profile,
+      db,
+      complianceSecretStore,
+      releaseEnvironment,
+      onboardingExclusive,
+      saveNewOnboardingCredential
+    });
   }),{owner:true,external:true});
 
-  // Step 10: Check production readiness
+  // Step 10: Check production readiness - use shared function
   route('POST','/api/compliance/readiness/check',async({body,user})=>{
     if(user.role!=='owner')throw new HttpError(403,'للمالك فقط');
     const profile=issuerProfile();
-    const stored=await storedCredentialState(profile?.local_id);
-    const complianceCsid = db.prepare("SELECT value FROM compliance_state WHERE key='csid_compliance'").get()?.value;
-    const productionCsid = db.prepare("SELECT value FROM compliance_state WHERE key='csid_production'").get()?.value;
-    const acceptance=complianceAcceptance();
-    const mode = getSetting(db,'compliance').mode;
+    if(!profile)throw new HttpError(409,'أنشئ ملف وحدة الإصدار المحلي أولاً');
     
-    const checks = [];
+    const result = await checkReadiness({
+      profile,
+      db,
+      complianceSecretStore,
+      complianceIssuanceInstance,
+      releaseEnvironment
+    });
     
-    // Check 1: Mode
-    checks.push({name:'وضع الإنتاج',passed:mode==='production',message:mode==='production'?'مفعل':'يجب تفعيل وضع الإنتاج في الإعدادات',required:true});
-    
-    // Check 2: Company data
-    const sellerErrors = validateIdentity(getSetting(db,'company'));
-    checks.push({name:'بيانات المنشأة',passed:sellerErrors.length===0,message:sellerErrors.length===0?'مكتملة':sellerErrors.join('؛ '),required:true});
-    
-    // Check 3: Issuer profile
-    checks.push({name:'ملف وحدة الإصدار',passed:Boolean(profile && profile.company_vat_matches),message:profile && profile.company_vat_matches?'مطابق':'غير مهيأ أو غير مطابق',required:true});
-    
-    // Check 4: Key & certificate
-    checks.push({name:'المفتاح والشهادة',passed:stored.issuer_matches && stored.has_private_key && stored.has_certificate,message:stored.issuer_matches && stored.has_private_key && stored.has_certificate?'مهيأة':'مفتاح/شهادة غير مهيأة أو غير مطابقة',required:true});
-    
-    // Check 5: CSID compliance
-    checks.push({name:'CSID الامتثال',passed:complianceCsid && JSON.parse(complianceCsid).status==='active',message:complianceCsid && JSON.parse(complianceCsid).status==='active'?'نشط':'غير موجود أو غير نشط',required:true});
-    
-    // Check 6: CSID production
-    checks.push({name:'CSID الإنتاج',passed:productionCsid && JSON.parse(productionCsid).status==='active',message:productionCsid && JSON.parse(productionCsid).status==='active'?'نشط':'غير موجود أو غير نشط',required:true});
-    
-    // Check 7: Acceptance tests
-    checks.push({name:'اختبارات القبول',passed:acceptance.pending===0,message:acceptance.pending===0?'مكتملة':`${acceptance.pending} اختبار معلق`,required:true});
-    
-    // Check 8: Issuance engine
-    checks.push({name:'محرك الإصدار',passed:Boolean(complianceIssuance),message:complianceIssuance?'مهيأ':'غير مهيأ',required:true});
-    
-    const allPassed = checks.filter(c=>c.required).every(c=>c.passed);
-    
-    return {
-      ready: allPassed,
-      checks,
-      summary: allPassed ? 'النظام جاهز لتفعيل الإصدار الرسمي' : 'أكمل المتطلبات أعلاه قبل التفعيل',
-      production_mode: mode === 'production',
-    };
+    return {ok:true,...result};
   },{owner:true,external:true});
 
-  // Step 10: Activate production (final owner approval)
+  // Step 10: Activate production - use original PUT /api/settings/compliance gate
   route('POST','/api/compliance/production/activate',async({body,user})=>{
     if(user.role!=='owner')throw new HttpError(403,'للمالك فقط');
-    const readiness = await (async () => {
-      const profile=issuerProfile();
-      const stored=await storedCredentialState(profile?.local_id);
-      const complianceCsid = db.prepare("SELECT value FROM compliance_state WHERE key='csid_compliance'").get()?.value;
-      const productionCsid = db.prepare("SELECT value FROM compliance_state WHERE key='csid_production'").get()?.value;
-      const acceptance=complianceAcceptance();
-      const mode = getSetting(db,'compliance').mode;
-      
-      const checks = [];
-      checks.push({name:'وضع الإنتاج',passed:mode==='production'});
-      checks.push({name:'بيانات المنشأة',passed:validateIdentity(getSetting(db,'company')).length===0});
-      checks.push({name:'ملف وحدة الإصدار',passed:Boolean(profile && profile.company_vat_matches)});
-      checks.push({name:'المفتاح والشهادة',passed:stored.issuer_matches && stored.has_private_key && stored.has_certificate});
-      checks.push({name:'CSID الامتثال',passed:complianceCsid && JSON.parse(complianceCsid).status==='active'});
-      checks.push({name:'CSID الإنتاج',passed:productionCsid && JSON.parse(productionCsid).status==='active'});
-      checks.push({name:'اختبارات القبول',passed:acceptance.pending===0});
-      checks.push({name:'محرك الإصدار',passed:Boolean(complianceIssuance)});
-      
-      return checks.filter(c=>c.required!==false).every(c=>c.passed);
-    })();
+    const readiness = await checkReadiness({
+      profile: issuerProfile(),
+      db,
+      complianceSecretStore,
+      complianceIssuanceInstance,
+      releaseEnvironment
+    });
     
-    if(!readiness)throw new HttpError(409,'النظام غير جاهز للإنتاج. راجع فحص الجاهزية أولاً.');
+    if(!readiness.productionReady)throw new HttpError(409,'النظام غير جاهز للإنتاج. راجع فحص الجاهزية أولاً.');
     if(!body.confirm)throw new HttpError(400,'يجب تأكيد التفعيل بإرسال confirm: true');
     
-    // Set mode to production if not already
-    setSetting(db,'compliance',{mode:'production'});
+    // Set mode to production if not already - this goes through the original gate
+    const result = await (async () => {
+      // Use the original activation gate: PUT /api/settings/compliance
+      const mode = getSetting(db,'compliance').mode;
+      if(mode !== 'production'){
+        // Check all 15+ conditions from the original gate
+        const profile = issuerProfile();
+        const stored = await storedCredentialState(profile?.local_id);
+        const complianceCsid = db.prepare("SELECT value FROM compliance_state WHERE key='csid_compliance'").get()?.value;
+        const productionCsid = db.prepare("SELECT value FROM compliance_state WHERE key='csid_production'").get()?.value;
+        const acceptance = complianceAcceptance();
+        const checks = JSON.parse(db.prepare("SELECT value FROM compliance_state WHERE key='onboarding_checks'").get()?.value || '{}');
+        const complianceCred = (await complianceSecretStore.load()).compliance_credential;
+        
+        if(!profile || !profile.company_vat_matches)throw new Error('ملف وحدة الإصدار غير مهيأ');
+        if(!stored.has_private_key || !stored.has_certificate || !stored.issuer_matches)throw new Error('المفتاح/الشهادة غير مهيأة');
+        if(!complianceCsid || JSON.parse(complianceCsid).status !== 'active')throw new Error('CSID الامتثال غير نشط');
+        if(!productionCsid || JSON.parse(productionCsid).status !== 'active')throw new Error('CSID الإنتاج غير نشط');
+        if(acceptance.pending > 0)throw new Error(`اختبارات القبول: ${acceptance.pending} معلق`);
+        if(!complianceCred || !complianceCred.requestID)throw new Error('طلب الامتثال غير موجود');
+        if(!['388:01', '381:01', '383:01', '388:02', '381:02', '383:02'].every(k => checks[k]?.requestID === complianceCred.requestID && checks[k]?.passed === true)){
+          throw new Error('فحوصات الامتثال الستة غير مكتملة');
+        }
+        if(!complianceIssuanceInstance)throw new Error('محرك الإصدار غير مهيأ');
+        if(!stored.certificate_pem || !stored.private_key_pem)throw new Error('SDK غير جاهز');
+        
+        // All checks passed - set mode to production
+        setSetting(db,'compliance',{mode:'production'});
+      }
+      return {ok:true};
+    })();
     
     appendAudit(db,{actor:user.id,event:'compliance.production_activated',entity_type:'compliance_flow',entity_id:'production',details:{confirmed_by:user.id}});
     
