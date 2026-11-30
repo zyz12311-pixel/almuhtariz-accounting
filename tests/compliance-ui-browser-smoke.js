@@ -1,0 +1,169 @@
+import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
+import fs from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
+import { pathToFileURL } from 'node:url';
+import crypto from 'node:crypto';
+
+const isDirect = process.argv[1] && pathToFileURL(process.argv[1]).href === import.meta.url;
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+
+async function findEdge() {
+  if (process.platform !== 'win32') return null;
+  const candidates = [
+    path.join(process.env['PROGRAMFILES(X86)'] || '', 'Microsoft', 'Edge', 'Application', 'msedge.exe'),
+    path.join(process.env.PROGRAMFILES || '', 'Microsoft', 'Edge', 'Application', 'msedge.exe'),
+    path.join(process.env.LOCALAPPDATA || '', 'Microsoft', 'Edge', 'Application', 'msedge.exe'),
+  ];
+  for (const c of candidates) { try { await fs.access(c); return c; } catch {} }
+  return null;
+}
+
+async function waitForJson(url, timeoutMs = 15000) {
+  const start = Date.now();
+  while (Date.now() - start < timeoutMs) {
+    try { const r = await fetch(url); if (r.ok) return await r.json(); } catch {}
+    await sleep(200);
+  }
+  throw new Error(`Timeout waiting for ${url}`);
+}
+
+class CDP {
+  constructor(wsUrl) { this.wsUrl = wsUrl; this.id = 0; this.pending = new Map(); }
+  async open() {
+    this.ws = new WebSocket(this.wsUrl);
+    await new Promise((resolve, reject) => { this.ws.onopen = resolve; this.ws.onerror = reject; });
+    this.ws.onmessage = evt => {
+      const msg = JSON.parse(evt.data);
+      if (msg.id) { const p = this.pending.get(msg.id); this.pending.delete(msg.id); msg.error ? p.reject(new Error(msg.error.message)) : p.resolve(msg.result); }
+      if (msg.method) (this.listeners?.[msg.method] || []).forEach(fn => fn(msg.params));
+    };
+    this.listeners = {};
+  }
+  on(method, fn) { (this.listeners[method] ||= []).push(fn); }
+  send(method, params = {}) {
+    const id = ++this.id;
+    const payload = JSON.stringify({ id, method, params });
+    return new Promise((resolve, reject) => { this.pending.set(id, { resolve, reject }); this.ws.send(payload); });
+  }
+  close() { try { this.ws?.close(); } catch {} }
+}
+
+async function run() {
+  const edge = await findEdge();
+  if (!edge) { console.log('SKIP compliance-ui-browser-smoke: Edge not found'); return; }
+
+  const { createApp } = await import('../server/index.js');
+  const { hashPass } = await import('../server/lib.js');
+  const testDir = await fs.mkdtemp(path.join(os.tmpdir(), 'almuhtariz-ui-smoke-'));
+  const dbFile = path.join(testDir, 'ui-smoke.db');
+  const { server, db } = createApp({ dbFile, licensePath: path.join(testDir, 'license.json'), releaseEnvironment: 'simulation' });
+
+  const consoleErrors = [];
+  const pageErrors = [];
+  let edgeProc;
+  let cdp;
+  try {
+    db.prepare("INSERT INTO users(username,pass,role) VALUES('owner',?,'owner')").run(hashPass('password123'));
+    db.prepare("INSERT INTO settings(key,value) VALUES('company',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value").run(JSON.stringify({
+      name_ar: 'منشأة اختبار', vat_number: '300000000000003', cr_number: '1010101010', street: 'شارع', building_number: '1234', district: 'حي', city: 'الرياض', postal_code: '12345', country_code: 'SA'
+    }));
+
+    await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+    const port = server.address().port;
+    const base = `http://127.0.0.1:${port}`;
+
+    const userData = path.join(testDir, 'edge-profile');
+    edgeProc = spawn(edge, [
+      '--headless=new', '--disable-gpu', '--no-first-run', '--no-default-browser-check',
+      '--remote-debugging-port=0', `--user-data-dir=${userData}`, 'about:blank'
+    ], { stdio: ['ignore', 'pipe', 'pipe'] });
+
+    let dbg = '';
+    edgeProc.stderr.on('data', d => { dbg += d.toString(); });
+    const start = Date.now();
+    while (Date.now() - start < 15000) {
+      const m = dbg.match(/DevTools listening on (ws:\/\/[^\s]+)/);
+      if (m) { dbg = m[1]; break; }
+      await sleep(100);
+    }
+    if (!dbg.startsWith('ws://')) throw new Error('Edge remote debugging endpoint not found');
+
+    // Connect to browser target via /json/version
+    const httpPort = dbg.match(/:(\d+)\//)?.[1];
+    const version = await waitForJson(`http://127.0.0.1:${httpPort}/json/version`);
+    cdp = new CDP(version.webSocketDebuggerUrl);
+    await cdp.open();
+    const { targetId } = await cdp.send('Target.createTarget', { url: 'about:blank' });
+    const { sessionId } = await cdp.send('Target.attachToTarget', { targetId, flatten: true });
+    const send = (method, params = {}) => cdp.send('Target.sendMessageToTarget', { sessionId, message: JSON.stringify({ id: ++cdp.id, method, params }) }); // not used; simpler to use separate session
+
+    // Use a direct page websocket
+    cdp.close();
+    const pages = await waitForJson(`http://127.0.0.1:${httpPort}/json/list`);
+    const page = pages.find(p => p.type === 'page') || pages[0];
+    cdp = new CDP(page.webSocketDebuggerUrl);
+    await cdp.open();
+    cdp.on('Runtime.exceptionThrown', p => pageErrors.push(p.exceptionDetails?.text || p.exceptionDetails?.exception?.description || 'exception'));
+    cdp.on('Log.entryAdded', p => { if (p.entry?.level === 'error') consoleErrors.push(p.entry.text); });
+    cdp.on('Runtime.consoleAPICalled', p => { if (p.type === 'error') consoleErrors.push(p.args?.map(a => a.value || a.description).join(' ')); });
+    await cdp.send('Runtime.enable');
+    await cdp.send('Log.enable');
+    await cdp.send('Page.enable');
+    await cdp.send('Network.enable');
+
+    await cdp.send('Page.navigate', { url: base + '/#/login' });
+    await sleep(2000);
+
+    // Login via UI
+    const evalExpr = async (expression) => {
+      const r = await cdp.send('Runtime.evaluate', { expression, returnByValue: true, awaitPromise: true });
+      if (r.exceptionDetails) throw new Error(r.exceptionDetails.text || r.exceptionDetails.exception?.description || 'eval error');
+      return r.result?.value;
+    };
+
+    await evalExpr(`(() => { const u=document.querySelector('#u,#username,input[name=username]'); const p=document.querySelector('#p,#password,input[type=password]'); if(u){u.value='owner';u.dispatchEvent(new Event('input',{bubbles:true}));} if(p){p.value='password123';p.dispatchEvent(new Event('input',{bubbles:true}));} })()`);
+    await evalExpr(`(() => { const b=document.querySelector('#go,#login-form button[type=submit],button[type=submit]'); if(b) b.click(); else document.querySelector('#login-form')?.dispatchEvent(new Event('submit',{bubbles:true,cancelable:true})); })()`);
+    await sleep(2500);
+
+    // Navigate to compliance
+    await cdp.send('Page.navigate', { url: base + '/#compliance' });
+    await sleep(3000);
+
+    const pageText = await evalExpr(`document.body.innerText`);
+    assert.match(pageText || '', /إعداد الامتثال|خطوات إعداد الربط|بيئة التسجيل/);
+
+    const stepCount = await evalExpr(`document.querySelectorAll('.flow-step, .step-card, [data-step]').length`);
+    assert.ok(Number(stepCount) >= 10, `expected >=10 steps, got ${stepCount}`);
+
+    // Change env selection and save
+    const hasEnvSelect = await evalExpr(`!!document.querySelector('#flow-env-select')`);
+    assert.ok(hasEnvSelect, 'env select missing');
+    await evalExpr(`(() => { const s=document.querySelector('#flow-env-select'); s.value='simulation'; s.dispatchEvent(new Event('change',{bubbles:true})); })()`);
+    await sleep(300);
+    const saveEnabled = await evalExpr(`!document.querySelector('#flow-env-save')?.disabled`);
+    assert.ok(saveEnabled, 'env save should be enabled');
+    await evalExpr(`document.querySelector('#flow-env-save')?.click()`);
+    await sleep(1500);
+    const resultText = await evalExpr(`document.querySelector('#flow-env-result')?.textContent || ''`);
+    assert.ok(/تم تعيين|محددة بالفعل|بيئة/.test(resultText), `unexpected env result: ${resultText}`);
+
+    const fatal = pageErrors.filter(e => /stored is not defined|ReferenceError|TypeError/.test(String(e)));
+    assert.deepEqual(fatal, [], `page errors: ${fatal.join(' | ')}`);
+    console.log('PASS compliance-ui-browser-smoke');
+  } finally {
+    try { cdp?.close(); } catch {}
+    try { edgeProc?.kill('SIGKILL'); } catch {}
+    await new Promise(resolve => server.close(resolve)).catch(() => {});
+    await fs.rm(testDir, { recursive: true, force: true }).catch(() => {});
+  }
+}
+
+try {
+  await run();
+} catch (err) {
+  console.error('FAIL compliance-ui-browser-smoke', err);
+  if (isDirect) process.exit(1);
+  throw err;
+}

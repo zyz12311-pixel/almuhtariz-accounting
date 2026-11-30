@@ -20,6 +20,9 @@ jobs:
           java-version: '11'
       - run: npm ci
       - run: npm test
+      - name: Compliance UI browser smoke
+        shell: pwsh
+        run: node --no-warnings tests/compliance-ui-browser-smoke.js
       - shell: pwsh
         run: |
           $env:PORT = '19310'
