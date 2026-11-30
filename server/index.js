@@ -1432,9 +1432,13 @@ const environment = await getOnboardingEnvironment(db, releaseEnvironment);
       throw new HttpError(409,'رمز OTP لا يطابق وحدة الإصدار الحالية. أدخل رمزاً جديداً.');
     }
     const currentCsrFingerprint = db.prepare("SELECT value FROM compliance_state WHERE key='csr_fingerprint'").get()?.value || '';
-    if(otpData.csrFingerprint && currentCsrFingerprint && otpData.csrFingerprint !== currentCsrFingerprint){
+    if (!currentCsrFingerprint || otpData.csrFingerprint !== currentCsrFingerprint) {
       otpMemoryStore.delete(user.id);
-      throw new HttpError(409,'تم تغيير CSR بعد إدخال OTP. أدخل رمز OTP جديداً.');
+      throw new HttpError(409, 'تم تغيير CSR بعد إدخال OTP أو بصمته غير متاحة. أدخل رمز OTP جديداً.');
+    }
+    if (otpData.vat && otpData.vat !== profile.company_vat_number) {
+      otpMemoryStore.delete(user.id);
+      throw new HttpError(409, 'رمز OTP لا يطابق هوية المنشأة الحالية. أدخل رمزاً جديداً.');
     }
 
     const stored=await storedCredentialState(profile.local_id);
@@ -1474,7 +1478,7 @@ const environment = await getOnboardingEnvironment(db, releaseEnvironment);
 
     // Use the shared function to generate samples and check documents
     try {
-      const testHooks = process.env.ALLOW_ZATCA_TEST_HOOKS === '1' ? {
+      const testHooks = (process.env.ALLOW_ZATCA_TEST_HOOKS === '1' && process.env.NODE_ENV === 'test') ? {
         regulatoryCandidateHash: globalThis.__ZATCA_TEST_HASH__,
         signWithOfficialSdk: globalThis.__ZATCA_TEST_SIGN__,
       } : {};
@@ -1496,11 +1500,17 @@ const environment = await getOnboardingEnvironment(db, releaseEnvironment);
       const checkResults = [];
       for (const doc of samples.documents) {
         const existing = currentChecks[doc.key];
-        if (existing?.passed && complianceRequestID && existing.requestID === complianceRequestID) {
+        const sameIdentity = existing?.passed
+          && complianceRequestID
+          && existing.requestID === complianceRequestID
+          && existing.invoiceHash
+          && existing.invoiceHash === doc.invoiceHash
+          && (!existing.uuid || !doc.uuid || existing.uuid === doc.uuid);
+        if (sameIdentity) {
           checkResults.push({ key: doc.key, passed: true, status: existing.status, message: 'ناجح (مسبقاً)', skipped: true });
           continue;
         }
-        const testHooks = process.env.ALLOW_ZATCA_TEST_HOOKS === '1' ? {
+        const testHooks = (process.env.ALLOW_ZATCA_TEST_HOOKS === '1' && process.env.NODE_ENV === 'test') ? {
           signWithOfficialSdk: globalThis.__ZATCA_TEST_SIGN__,
           validateWithOfficialSdk: globalThis.__ZATCA_TEST_VALIDATE__,
         } : {};

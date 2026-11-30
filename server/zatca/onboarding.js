@@ -56,12 +56,28 @@ export async function generateComplianceSamples({ profile, db, complianceSecretS
 
   // Reuse existing batch for the same compliance request to preserve PIH chain on resume
   const batchKey = `compliance_batch_${credential.requestID}_${environment}`;
+  const requiredKeys = ['388:01', '381:01', '383:01', '388:02', '381:02', '383:02'];
   const existingBatchRow = db.prepare("SELECT value FROM compliance_state WHERE key=?").get(batchKey);
   if (existingBatchRow) {
     try {
       const existingBatch = JSON.parse(existingBatchRow.value);
-      if (existingBatch?.complianceRequestID === credential.requestID && Array.isArray(existingBatch.documents) && existingBatch.documents.length === 6) {
-        return { documents: existingBatch.documents, batchId: existingBatch.batchId, batchKey, resumed: true };
+      const docs = Array.isArray(existingBatch?.documents) ? existingBatch.documents : [];
+      const keys = docs.map(d => d?.key);
+      const hasAllKeys = requiredKeys.every(k => keys.includes(k));
+      const uniqueKeys = new Set(keys.filter(Boolean)).size === keys.length;
+      const docsValid = docs.length === 6 && hasAllKeys && uniqueKeys && docs.every(d =>
+        requiredKeys.includes(d.key)
+        && typeof d.xml === 'string' && d.xml.trim()
+        && typeof d.invoiceHash === 'string' && d.invoiceHash.trim()
+        && typeof d.uuid === 'string' && d.uuid.trim()
+        && typeof d.number === 'string' && d.number.trim()
+      );
+      if (
+        existingBatch?.complianceRequestID === credential.requestID
+        && existingBatch?.environment === environment
+        && docsValid
+      ) {
+        return { documents: docs, batchId: existingBatch.batchId || crypto.randomUUID(), batchKey, resumed: true };
       }
     } catch {}
   }
@@ -274,13 +290,14 @@ export async function checkComplianceDocument({ profile, xml, key, db, complianc
     requestID: credentials.requestID,
     passed,
     invoiceHash,
+    uuid,
     checked_at: new Date().toISOString(),
     status: validation?.status || 'UNKNOWN'
   };
 
   db.prepare("INSERT INTO compliance_state(key,value) VALUES('onboarding_checks',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value").run(JSON.stringify(checks));
 
-  return { key: docKey, passed, checks };
+  return { key: docKey, passed, uuid, invoiceHash, checks };
 }
 
 export async function requestProductionCsid({ profile, db, complianceSecretStore, releaseEnvironment, saveNewOnboardingCredential }) {

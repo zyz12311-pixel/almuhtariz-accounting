@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { pathToFileURL } from 'node:url';
 import crypto from 'node:crypto';
 import fs from 'node:fs/promises';
 import os from 'node:os';
@@ -290,7 +291,10 @@ function createCheckDocumentResponse(passed = true, key = '388:01') {
 }
 
 // Mock SDK functions for testing (no real Java SDK available)
+let prevNodeEnv;
 function setupMockSdk() {
+  prevNodeEnv = process.env.NODE_ENV;
+  process.env.NODE_ENV = 'test';
   process.env.ALLOW_ZATCA_TEST_HOOKS = '1';
   globalThis.__ZATCA_TEST_SIGN__ = async ({ invoiceXml }) => {
     const hash = crypto.createHash('sha256').update(invoiceXml).digest('base64');
@@ -309,6 +313,7 @@ function setupMockSdk() {
 
 function teardownMockSdk() {
   delete process.env.ALLOW_ZATCA_TEST_HOOKS;
+  if (prevNodeEnv === undefined) delete process.env.NODE_ENV; else process.env.NODE_ENV = prevNodeEnv;
   delete globalThis.__ZATCA_TEST_SIGN__;
   delete globalThis.__ZATCA_TEST_VALIDATE__;
   delete globalThis.__ZATCA_TEST_HASH__;
@@ -470,7 +475,11 @@ async function runIntegrationTest() {
   }
 }
 
-runIntegrationTest().catch(err => {
+const isDirect = process.argv[1] && pathToFileURL(process.argv[1]).href === import.meta.url;
+try {
+  await runIntegrationTest();
+} catch (err) {
   console.error('Test failed:', err);
-  process.exit(1);
-});
+  if (isDirect) process.exit(1);
+  throw err;
+}
