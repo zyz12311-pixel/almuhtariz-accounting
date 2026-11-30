@@ -278,4 +278,131 @@ try {
   console.log('✓ Incomplete invoice: throws validation error');
 }
 
-console.log('\n=== All tests passed! ===');
+console.log('\n=== Test 13: Compliance stage - response validation rejects missing fields ===');
+try {
+  await requestOnboarding({
+    environment: 'production',
+    stage: 'compliance',
+    otp: '123456',
+    csr: csrPem,
+    fetchImpl: async () => new Response(JSON.stringify({ binarySecurityToken: 'token' }), { status: 200 }),
+  });
+  assert.fail('Should have thrown');
+} catch (e) {
+  assert.ok(e instanceof OnboardingGatewayError);
+  assert.equal(e.status, 502);
+  assert.match(e.message, /بيانات الربط المطلوبة/);
+  console.log('✓ Missing response fields: throws OnboardingGatewayError');
+}
+
+console.log('\n=== Test 14: Check stage - accepts any valid JSON response ===');
+calls = [];
+await requestOnboarding({
+  environment: 'production',
+  stage: 'check',
+  credentials: {
+    binarySecurityToken: 'token',
+    secret: 'secret',
+  },
+  invoice: {
+    uuid: 'test-uuid',
+    invoiceHash,
+    invoice: Buffer.from(xml, 'utf8').toString('base64'),
+  },
+  fetchImpl: makeFetch(
+    'https://gw-fatoora.zatca.gov.sa/e-invoicing/core/compliance/invoices',
+    'POST',
+    {
+      'Content-Type': 'application/json',
+      'Accept': 'application/json',
+      'Accept-Version': 'V2',
+      'Accept-Language': 'en',
+      'Authorization': 'Basic ' + Buffer.from('token:secret').toString('base64'),
+    },
+    {
+      uuid: 'test-uuid',
+      invoiceHash,
+      invoice: Buffer.from(xml, 'utf8').toString('base64'),
+    },
+    new Response(JSON.stringify({ 
+      validationResults: { 
+        errorMessages: [], 
+        warningMessages: [] 
+      } 
+    }), { status: 200 })
+  ),
+});
+assert.equal(calls.length, 1);
+console.log('✓ Check stage: accepts validation response without binarySecurityToken');
+
+console.log('\n=== Test 15: Simulation environment works for compliance stage ===');
+calls = [];
+await requestOnboarding({
+  environment: 'simulation',
+  stage: 'compliance',
+  otp: '123456',
+  csr: csrPem,
+  fetchImpl: makeFetch(
+    'https://gw-fatoora.zatca.gov.sa/e-invoicing/simulation/compliance',
+    'POST',
+    {
+      'Content-Type': 'application/json',
+      'Accept': 'application/json',
+      'Accept-Version': 'V2',
+      'Accept-Language': 'en',
+      'OTP': '123456',
+    },
+    { csr: Buffer.from(csrPem, 'utf8').toString('base64') },
+    new Response(JSON.stringify({
+      binarySecurityToken: 'sim-compliance-token',
+      secret: 'sim-secret',
+      requestID: 11111,
+    }), { status: 200 })
+  ),
+});
+assert.equal(calls.length, 1);
+assert.equal(calls[0].url, 'https://gw-fatoora.zatca.gov.sa/e-invoicing/simulation/compliance');
+console.log('✓ Simulation environment: correct base URL for compliance stage');
+
+console.log('\n=== Test 16: Request validation - development environment rejected ===');
+try {
+  await requestOnboarding({
+    environment: 'development',
+    stage: 'compliance',
+    otp: '123456',
+    csr: csrPem,
+  });
+  assert.fail('Should have thrown');
+} catch (e) {
+  assert.match(e.message, /اختر بيئة الربط/);
+  console.log('✓ Development environment: rejected for onboarding');
+}
+
+console.log('\n=== Test 17: Request validation - OTP format validation ===');
+try {
+  await requestOnboarding({
+    environment: 'production',
+    stage: 'compliance',
+    otp: '12345',  // only 5 digits
+    csr: csrPem,
+  });
+  assert.fail('Should have thrown');
+} catch (e) {
+  assert.match(e.message, /OTP وCSR مطلوبان/);
+  console.log('✓ OTP format: must be 6 digits');
+}
+
+console.log('\n=== Test 18: Request validation - CSR required for compliance ===');
+try {
+  await requestOnboarding({
+    environment: 'production',
+    stage: 'compliance',
+    otp: '123456',
+  });
+  assert.fail('Should have thrown');
+} catch (e) {
+  assert.match(e.message, /OTP وCSR مطلوبان/);
+  console.log('✓ CSR required: throws validation error');
+}
+
+console.log('\n=== All 18 integration tests passed! ===');

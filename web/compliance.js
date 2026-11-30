@@ -547,50 +547,12 @@ export async function renderCompliance({api,shell,esc,loadSignal}){
     }catch(error){result.textContent=error.message;}finally{if(checkSubmit.isConnected)checkSubmit.disabled=false;}
   };
   
-  // Flow OTP request
-  const flowOtpRequest = document.queryquerSelector('#flow-otp-request');
-  if (flowOtpRequest) {
-    flowOtpRequest.onclick = async () => {
-      const result = document.querySelector('#flow-otp-result');
-      flowOtpRequest.disabled = true; result.textContent = 'جاري طلب OTP من الهيئة...';
-      try {
-        const outcome = await api('compliance/otp/request', {method:'POST', body:{}});
-        await renderCompliance({api,shell,esc});
-        result.textContent = outcome.message + (outcome.otp ? ' — رمز المحاكاة: ' + outcome.otp : '');
-        result.className = 'hint success';
-      } catch (error) {
-        result.textContent = error.message;
-        result.className = 'hint error';
-        flowOtpRequest.disabled = false;
-      }
-    };
-  }
-  
-  // Flow OTP resend
-  const flowOtpResend = document.querySelector('#flow-otp-resend');
-  if (flowOtpResend) {
-    flowOtpResend.onclick = async () => {
-      const result = document.querySelector('#flow-otp-result');
-      flowOtpResend.disabled = true; result.textContent = 'جاري إعادة إرسال OTP...';
-      try {
-        const outcome = await api('compliance/otp/request', {method:'POST', body:{}});
-        await renderCompliance({api,shell,esc});
-        result.textContent = outcome.message + (outcome.otp ? ' — رمز المحاكاة الجديد: ' + outcome.otp : '');
-        result.className = 'hint success';
-      } catch (error) {
-        result.textContent = error.message;
-        result.className = 'hint error';
-        flowOtpResend.disabled = false;
-      }
-    };
-  }
-  
   // Flow OTP verify
   const flowOtpVerify = document.querySelector('#flow-otp-verify');
   if (flowOtpVerify) {
     flowOtpVerify.onclick = async () => {
       const codeInput = document.querySelector('#flow-otp-code');
-      const result = document.querySelector('#flow-otp-result');
+      let result = document.querySelector('#flow-otp-result');
       const code = codeInput?.value?.trim() || '';
       if (!/^\d{6}$/.test(code)) {
         result.textContent = 'أدخل رمز OTP صحيح (6 أرقام).';
@@ -601,15 +563,21 @@ export async function renderCompliance({api,shell,esc,loadSignal}){
       try {
         const outcome = await api('compliance/otp/verify', {method:'POST', body:{otp: code}});
         await renderCompliance({api,shell,esc});
-        result.textContent = outcome.message;
-        result.className = 'hint success';
+        result = document.querySelector('#flow-otp-result');
+        if (result) {
+          result.textContent = outcome.message;
+          result.className = 'hint success';
+        }
         setTimeout(() => {
           const certBtn = document.querySelector('#flow-cert-request');
           if (certBtn) certBtn.click();
         }, 1500);
       } catch (error) {
-        result.textContent = error.message;
-        result.className = 'hint error';
+        result = document.querySelector('#flow-otp-result');
+        if (result) {
+          result.textContent = error.message;
+          result.className = 'hint error';
+        }
         flowOtpVerify.disabled = false;
       }
     };
@@ -619,16 +587,22 @@ export async function renderCompliance({api,shell,esc,loadSignal}){
   const flowCertRequest = document.querySelector('#flow-cert-request');
   if (flowCertRequest) {
     flowCertRequest.onclick = async () => {
-      const result = document.querySelector('#flow-cert-result');
+      let result = document.querySelector('#flow-cert-result');
       flowCertRequest.disabled = true; result.textContent = 'جاري طلب شهادة الامتثال...';
       try {
         const outcome = await api('compliance/certificate/request', {method:'POST', body:{}});
         await renderCompliance({api,shell,esc});
-        result.textContent = outcome.message;
-        result.className = 'hint success';
+        result = document.querySelector('#flow-cert-result');
+        if (result) {
+          result.textContent = outcome.message;
+          result.className = 'hint success';
+        }
       } catch (error) {
-        result.textContent = error.message;
-        result.className = 'hint error';
+        result = document.querySelector('#flow-cert-result');
+        if (result) {
+          result.textContent = error.message;
+          result.className = 'hint error';
+        }
         flowCertRequest.disabled = false;
       }
     };
@@ -638,15 +612,21 @@ export async function renderCompliance({api,shell,esc,loadSignal}){
   const flowCertCheck = document.querySelector('#flow-cert-check');
   if (flowCertCheck) {
     flowCertCheck.onclick = async () => {
-      const result = document.querySelector('#flow-cert-result');
+      let result = document.querySelector('#flow-cert-result');
       flowCertCheck.disabled = true; result.textContent = 'جاري التحقق من حالة الطلب...';
       try {
         await renderCompliance({api,shell,esc});
-        result.textContent = 'تم تحديث الحالة.';
-        result.className = 'hint success';
+        result = document.querySelector('#flow-cert-result');
+        if (result) {
+          result.textContent = 'تم تحديث الحالة.';
+          result.className = 'hint success';
+        }
       } catch (error) {
-        result.textContent = error.message;
-        result.className = 'hint error';
+        result = document.querySelector('#flow-cert-result');
+        if (result) {
+          result.textContent = error.message;
+          result.className = 'hint error';
+        }
       } finally {
         flowCertCheck.disabled = false;
       }
@@ -657,16 +637,22 @@ export async function renderCompliance({api,shell,esc,loadSignal}){
   const flowCertGetCsid = document.querySelector('#flow-cert-get-csid');
   if (flowCertGetCsid) {
     flowCertGetCsid.onclick = async () => {
-      const result = document.querySelector('#flow-cert-result');
+      let result = document.querySelector('#flow-cert-result');
       flowCertGetCsid.disabled = true; result.textContent = 'جاري الحصول على CSID...';
       try {
         const outcome = await api('compliance/csid/compliance', {method:'POST', body:{}});
         await renderCompliance({api,shell,esc});
-        result.textContent = 'تم الحصول على CSID الامتثال: ' + outcome.csid.csid;
-        result.className = 'hint success';
+        result = document.querySelector('#flow-cert-result');
+        if (result) {
+          result.textContent = 'تم الحصول على CSID الامتثال: ' + outcome.csid.csid;
+          result.className = 'hint success';
+        }
       } catch (error) {
-        result.textContent = error.message;
-        result.className = 'hint error';
+        result = document.querySelector('#flow-cert-result');
+        if (result) {
+          result.textContent = error.message;
+          result.className = 'hint error';
+        }
         flowCertGetCsid.disabled = false;
       }
     };
@@ -676,16 +662,22 @@ export async function renderCompliance({api,shell,esc,loadSignal}){
   const flowProdRequest = document.querySelector('#flow-prod-request');
   if (flowProdRequest) {
     flowProdRequest.onclick = async () => {
-      const result = document.querySelector('#flow-prod-result');
+      let result = document.querySelector('#flow-prod-result');
       flowProdRequest.disabled = true; result.textContent = 'جاري طلب CSID الإنتاج...';
       try {
         const outcome = await api('compliance/production/request', {method:'POST', body:{}});
         await renderCompliance({api,shell,esc});
-        result.textContent = outcome.message;
-        result.className = 'hint success';
+        result = document.querySelector('#flow-prod-result');
+        if (result) {
+          result.textContent = outcome.message;
+          result.className = 'hint success';
+        }
       } catch (error) {
-        result.textContent = error.message;
-        result.className = 'hint error';
+        result = document.querySelector('#flow-prod-result');
+        if (result) {
+          result.textContent = error.message;
+          result.className = 'hint error';
+        }
         flowProdRequest.disabled = false;
       }
     };
@@ -695,16 +687,22 @@ export async function renderCompliance({api,shell,esc,loadSignal}){
   const flowReadinessCheck = document.querySelector('#flow-readiness-check');
   if (flowReadinessCheck) {
     flowReadinessCheck.onclick = async () => {
-      const result = document.querySelector('#flow-readiness-result');
+      let result = document.querySelector('#flow-readiness-result');
       flowReadinessCheck.disabled = true; result.textContent = 'جاري فحص الجاهزية...';
       try {
         const outcome = await api('compliance/readiness/check', {method:'POST', body:{}});
         await renderCompliance({api,shell,esc});
-        result.textContent = outcome.summary;
-        result.className = outcome.ready ? 'hint success' : 'hint error';
+        result = document.querySelector('#flow-readiness-result');
+        if (result) {
+          result.textContent = outcome.summary;
+          result.className = outcome.ready ? 'hint success' : 'hint error';
+        }
       } catch (error) {
-        result.textContent = error.message;
-        result.className = 'hint error';
+        result = document.querySelector('#flow-readiness-result');
+        if (result) {
+          result.textContent = error.message;
+          result.className = 'hint error';
+        }
       } finally {
         flowReadinessCheck.disabled = false;
       }
@@ -715,17 +713,23 @@ export async function renderCompliance({api,shell,esc,loadSignal}){
   const flowProdActivate = document.querySelector('#flow-prod-activate');
   if (flowProdActivate) {
     flowProdActivate.onclick = async () => {
-      const result = document.querySelector('#flow-readiness-result');
+      let result = document.querySelector('#flow-readiness-result');
       if (!confirm('تأكيد تفعيل وضع الإنتاج؟ هذا الإجراء نهائي ويجعل النظام يصدر فواتير رسمية للهيئة.')) return;
       flowProdActivate.disabled = true; result.textContent = 'جاري تفعيل الإنتاج...';
       try {
         const outcome = await api('compliance/production/activate', {method:'POST', body:{confirm: true}});
         await renderCompliance({api,shell,esc});
-        result.textContent = outcome.message;
-        result.className = 'hint success';
+        result = document.querySelector('#flow-readiness-result');
+        if (result) {
+          result.textContent = outcome.message;
+          result.className = 'hint success';
+        }
       } catch (error) {
-        result.textContent = error.message;
-        result.className = 'hint error';
+        result = document.querySelector('#flow-readiness-result');
+        if (result) {
+          result.textContent = error.message;
+          result.className = 'hint error';
+        }
         flowProdActivate.disabled = false;
       }
     };
@@ -879,25 +883,15 @@ export async function renderCompliance({api,shell,esc,loadSignal}){
             </div>`;
         }
       } else if (step.id === 6) {
-        const otpData = flowState.details?.otp || {status:'not_requested'};
+        const otpData = flowState.details?.otp || {status:'not_entered'};
         if (otpData.status !== 'verified') {
-          if (otpData.status === 'requested') {
-            actionHtml = `
-              <div class="flow-action">
-                <p class="hint">تم طلب OTP. رمز التحقق صالح لـ 10 دقائق.</p>
-                <label>أدخل رمز OTP (6 أرقام)<input id="flow-otp-code" maxlength="6" pattern="\d{6}" placeholder="123456"></label>
-                <button class="p" id="flow-otp-verify">التحقق من OTP</button>
-                <button id="flow-otp-resend">إعادة إرسال OTP</button>
-                <p id="flow-otp-result" role="status"></p>
-              </div>`;
-          } else {
-            actionHtml = `
-              <div class="flow-action">
-                <button class="p" id="flow-otp-request">طلب رمز OTP من الهيئة</button>
-                <p id="flow-otp-result" role="status"></p>
-                <p class="hint">سيتم إرسال الرمز إلى رقم الجوال المسجل لدى الهيئة.</p>
-              </div>`;
-          }
+          actionHtml = `
+            <div class="flow-action">
+              <label>أدخل رمز OTP من بوابة فاتورة (6 أرقام)<input id="flow-otp-code" maxlength="6" pattern="\d{6}" placeholder="123456"></label>
+              <button class="p" id="flow-otp-verify">التحقق من OTP</button>
+              <p id="flow-otp-result" role="status"></p>
+              <p class="hint">احصل على رمز OTP من بوابة فاتورة للبيئة المختارة.</p>
+            </div>`;
         } else {
           actionHtml = `<p class="compliance-ok">تم التحقق من OTP بنجاح في ${esc(dateLabel(otpData.verified_at))}.</p>`;
         }
