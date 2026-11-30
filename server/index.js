@@ -1424,7 +1424,9 @@ route('POST','/api/compliance/certificate/migrate',async()=>{
         db,
         complianceSecretStore,
         releaseEnvironment,
-        onboardingExclusive
+        onboardingExclusive,
+        getSetting,
+        validateIdentity
       });
       
       // Check each document
@@ -1477,8 +1479,13 @@ route('POST','/api/compliance/certificate/migrate',async()=>{
       profile,
       db,
       complianceSecretStore,
-      complianceIssuanceInstance,
-      releaseEnvironment
+      releaseEnvironment,
+      storedCredentialState,
+      getSetting,
+      validateIdentity,
+      issuerProfile,
+      complianceValue,
+      complianceAcceptance
     });
     
     return {ok:true,...result};
@@ -1491,8 +1498,13 @@ route('POST','/api/compliance/certificate/migrate',async()=>{
       profile: issuerProfile(),
       db,
       complianceSecretStore,
-      complianceIssuanceInstance,
-      releaseEnvironment
+      releaseEnvironment,
+      storedCredentialState,
+      getSetting,
+      validateIdentity,
+      issuerProfile,
+      complianceValue,
+      complianceAcceptance
     });
     
     if(!readiness.productionReady)throw new HttpError(409,'النظام غير جاهز للإنتاج. راجع فحص الجاهزية أولاً.');

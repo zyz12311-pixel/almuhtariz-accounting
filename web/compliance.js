@@ -568,10 +568,6 @@ export async function renderCompliance({api,shell,esc,loadSignal}){
           result.textContent = outcome.message;
           result.className = 'hint success';
         }
-        setTimeout(() => {
-          const certBtn = document.querySelector('#flow-cert-request');
-          if (certBtn) certBtn.click();
-        }, 1500);
       } catch (error) {
         result = document.querySelector('#flow-otp-result');
         if (result) {

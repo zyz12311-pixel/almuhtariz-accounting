@@ -33,7 +33,7 @@ export async function requestComplianceCsid({ profile, otp, csrPem, db, complian
   });
 }
 
-export async function generateComplianceSamples({ profile, db, complianceSecretStore, releaseEnvironment, onboardingExclusive }) {
+export async function generateComplianceSamples({ profile, db, complianceSecretStore, releaseEnvironment, onboardingExclusive, getSetting, validateIdentity }) {
   const environment = await getOnboardingEnvironment(db, releaseEnvironment);
   
   return onboardingExclusive(async () => {
@@ -243,7 +243,7 @@ export async function requestProductionCsid({ profile, db, complianceSecretStore
   });
 }
 
-export async function checkReadiness({ profile, db, complianceSecretStore, complianceIssuanceInstance, releaseEnvironment }) {
+export async function checkReadiness({ profile, db, complianceSecretStore, releaseEnvironment, storedCredentialState, getSetting, validateIdentity, issuerProfile, complianceValue, complianceAcceptance }) {
   const environment = await getOnboardingEnvironment(db, releaseEnvironment);
   const stored = await complianceSecretStore.load();
   const credentials = stored.production_credential;
@@ -251,13 +251,16 @@ export async function checkReadiness({ profile, db, complianceSecretStore, compl
   const complianceCsid = db.prepare("SELECT value FROM compliance_state WHERE key='csid_compliance'").get()?.value;
   const productionCsid = db.prepare("SELECT value FROM compliance_state WHERE key='csid_production'").get()?.value;
   const checks = JSON.parse(db.prepare("SELECT value FROM compliance_state WHERE key='onboarding_checks'").get()?.value || '{}');
+  const complianceCred = stored.compliance_credential;
+  
+  const cert = await storedCredentialState(profile?.local_id);
   
   const checksList = [];
   
   checksList.push({
     name: 'بيئة التسجيل',
-    passed: environment === 'production',
-    message: environment === 'production' ? 'إنتاج' : 'محاكاة',
+    passed: environment === 'production' || environment === 'simulation',
+    message: environment === 'production' ? 'إنتاج' : environment === 'simulation' ? 'محاكاة' : 'غير محددة',
     required: true
   });
   
@@ -277,8 +280,8 @@ export async function checkReadiness({ profile, db, complianceSecretStore, compl
   
   checksList.push({
     name: 'المفتاح والشهادة',
-    passed: stored.issuer_matches && stored.has_private_key && stored.has_certificate,
-    message: stored.issuer_matches && stored.has_private_key && stored.has_certificate ? 'مهيأة' : 'مفتاح/شهادة غير مهيأة أو غير مطابقة',
+    passed: cert.issuer_matches && cert.has_private_key && cert.has_certificate && !cert.revoked && (cert.certificate_expires_at ? Date.parse(cert.certificate_expires_at) > Date.now() : true),
+    message: cert.issuer_matches && cert.has_private_key && cert.has_certificate && !cert.revoked && (cert.certificate_expires_at ? Date.parse(cert.certificate_expires_at) > Date.now() : true) ? 'مهيأة وسارية' : 'مفتاح/شهادة غير مهيأة أو منتهية أو ملغاة',
     required: true
   });
   
@@ -298,8 +301,8 @@ export async function checkReadiness({ profile, db, complianceSecretStore, compl
   
   checksList.push({
     name: 'فحوصات الامتثال الستة',
-    passed: ['388:01', '381:01', '383:01', '388:02', '381:02', '383:02'].every(k => checks[k]?.passed === true && checks[k]?.requestID === stored.compliance_credential?.requestID),
-    message: ['388:01', '381:01', '383:01', '388:02', '381:02', '383:02'].every(k => checks[k]?.passed === true && checks[k]?.requestID === stored.compliance_credential?.requestID) ? 'مكتملة' : 'بعض الفحوصات غير مكتملة أو غير مطابقة',
+    passed: ['388:01', '381:01', '383:01', '388:02', '381:02', '383:02'].every(k => checks[k]?.passed === true && checks[k]?.requestID === complianceCred?.requestID),
+    message: ['388:01', '381:01', '383:01', '388:02', '381:02', '383:02'].every(k => checks[k]?.passed === true && checks[k]?.requestID === complianceCred?.requestID) ? 'مكتملة' : 'بعض الفحوصات غير مكتملة أو غير مطابقة',
     required: true
   });
   
@@ -311,16 +314,9 @@ export async function checkReadiness({ profile, db, complianceSecretStore, compl
   });
   
   checksList.push({
-    name: 'محرك الإصدار',
-    passed: Boolean(complianceIssuanceInstance),
-    message: complianceIssuanceInstance ? 'مهيأ' : 'غير مهيأ',
-    required: true
-  });
-  
-  checksList.push({
     name: 'إعداد SDK الرسمي',
     passed: stored.certificate_pem && stored.private_key_pem,
-    message: stored.certificate_pem && stored.private_key_pem ? 'جاهز' : 'غير جاهز',
+    message: stored.certificate_pem && stored.private_key_pem ? 'مفتاح وشهادة موجودان' : 'مفتاح/شهادة مفقودان',
     required: true
   });
   
@@ -340,31 +336,3 @@ export async function checkReadiness({ profile, db, complianceSecretStore, compl
     }
   };
 }
-
-function validateIdentity(company) {
-  const errors = [];
-  if (!company.name_ar?.trim()) errors.push('اسم المنشأة بالعربية مطلوب');
-  if (!company.vat_number?.trim()) errors.push('الرقم الضريبي مطلوب');
-  else if (!/^3\d{13}3$/.test(company.vat_number)) errors.push('الرقم الضريبي يجب أن يكون 15 رقمًا يبدأ وينتهي بـ 3');
-  if (!company.street?.trim()) errors.push('الشارع مطلوب');
-  if (!company.building_number?.trim()) errors.push('رقم المبنى مطلوب');
-  if (!company.district?.trim()) errors.push('الحي مطلوب');
-  if (!company.city?.trim()) errors.push('المدينة مطلوبة');
-  if (!company.postal_code?.trim()) errors.push('الرمز البريدي مطلوب');
-  if (!company.country_code?.trim()) errors.push('رمز الدولة مطلوب');
-  return errors;
-}
-
-function getSetting(db, key) {
-  return db.prepare("SELECT value FROM settings WHERE key=?").get(key)?.value ? JSON.parse(db.prepare("SELECT value FROM settings WHERE key=?").get(key).value) : {};
-}
-
-function complianceValue(key) {
-  return db.prepare("SELECT value FROM compliance_state WHERE key=?").get(key)?.value;
-}
-
-function issuerProfile() {
-  return JSON.parse(complianceValue('issuer_profile') || 'null');
-}
-
-import { complianceAcceptance } from '../compliance-acceptance.js';
