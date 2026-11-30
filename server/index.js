@@ -1150,6 +1150,22 @@ route('POST','/api/compliance/certificate/migrate',async()=>{
     return { csrPem: result.csrPem, fingerprint: result.fingerprint, subject: result.subject };
   },{owner:true,external:true});
 
+  route('POST','/api/compliance/csr/delete',({user})=>onboardingExclusive(async()=>{
+    if(user.role!=='owner')throw new HttpError(403,'إدارة CSR للمالك فقط');
+    const profile=issuerProfile();
+    if(!profile)throw new HttpError(409,'ملف وحدة الإصدار غير موجود');
+    if(profile.registration_status!=='not_registered')throw new HttpError(409,'لا يمكن حذف CSR بعد تسجيل الوحدة');
+    if(complianceValue('csid_compliance')||complianceValue('csid_production'))throw new HttpError(409,'لا يمكن حذف CSR بعد إصدار شهادة للوحدة');
+    const csrPem=complianceValue('csr_pem');
+    if(!csrPem)throw new HttpError(409,'لا يوجد CSR لحذفه');
+    tx(db,()=>{
+      db.prepare("DELETE FROM compliance_state WHERE key IN ('csr_pem','csr_fingerprint','onboarding_checks')").run();
+    });
+    otpMemoryStore.clear();
+    appendAudit(db,{actor:user.id,event:'compliance.csr_deleted',entity_type:'csr',entity_id:profile.local_id,details:{}});
+    return {ok:true,message:'تم حذف CSR وإبطال OTP المرتبط به. يمكنك إنشاء طلب جديد.'};
+  }),{owner:true,external:true});
+
   route('POST','/api/compliance/csr/verify',async({body,user})=>{
     if(user.role!=='owner')throw new HttpError(403, 'للمالك فقط');
     if(!body.csrPem)throw new HttpError(400, 'بيانات CSR مطلوبة');

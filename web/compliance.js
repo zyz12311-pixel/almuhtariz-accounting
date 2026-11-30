@@ -103,7 +103,9 @@ export async function renderCompliance({api,shell,esc,loadSignal}){
   ${state.certificate_migration_required?'<div class="compliance-alert" role="status"><strong>بيانات قديمة غير محمية في قاعدة البيانات</strong><span>انقلها إلى مخزن DPAPI قبل أي إعداد آخر. لن تظهر قيم الشهادة أو المفتاح.</span><button type="button" id="compliance-migrate-legacy">نقل إلى مخزن DPAPI</button></div>':''}
       <p id="compliance-migration-result" role="status"></p>
       <div class="compliance-actions">
-        <button type="button" id="compliance-generate-csr" ${issuer&&issuerKey?.state==='generated'&&issuer.company_vat_matches?'':'disabled'} title="توليد طلب توقيع شهادة (CSR)">إنشاء CSR</button>
+        ${!state.csr_generated
+          ? `<button type="button" id="compliance-generate-csr" ${issuer&&issuerKey?.state==='generated'&&issuer.company_vat_matches?'':'disabled'} title="توليد طلب توقيع شهادة (CSR)">إنشاء CSR</button>`
+          : `<button type="button" id="compliance-delete-csr" class="danger" ${csid.compliance||csid.production?'disabled':''} title="حذف CSR الحالي">حذف CSR</button>`}
         <button type="button" id="compliance-revoke-local" ${!csid.certificate_configured||csid.certificate_revoked?'disabled':''}>إيقاف الشهادة محلياً</button>
       </div>
       <p id="compliance-csr-result" role="status"></p>
@@ -407,6 +409,41 @@ export async function renderCompliance({api,shell,esc,loadSignal}){
       }
     };
   }
+
+  // CSR delete
+  const deleteCsrButton = document.querySelector('#compliance-delete-csr');
+  if (deleteCsrButton) deleteCsrButton.onclick = async () => {
+    if (!window.confirm('سيتم حذف CSR الحالي وبصمته وإبطال OTP السابق وحالة التحقق المرتبطة به. لن يتم حذف المفتاح أو ملف وحدة الإصدار أو بيانات المنشأة أو بيئة الربط. هل تريد المتابعة؟')) return;
+    const result = document.querySelector('#compliance-csr-result');
+    deleteCsrButton.disabled = true; result.textContent = 'جاري حذف CSR...'; result.className = 'hint';
+    try {
+      const outcome = await api('compliance/csr/delete', { method: 'POST', body: {} });
+      result.textContent = outcome.message || 'تم حذف CSR.';
+      result.className = 'hint success';
+      await renderCompliance({ api, shell, esc });
+    } catch (error) {
+      result.textContent = error.message;
+      result.className = 'hint error';
+      deleteCsrButton.disabled = false;
+    }
+  };
+
+  const flowCsrDelete = document.querySelector('#flow-csr-delete');
+  if (flowCsrDelete) flowCsrDelete.onclick = async () => {
+    if (!window.confirm('سيتم حذف CSR الحالي وبصمته وإبطال OTP السابق وحالة التحقق المرتبطة به. لن يتم حذف المفتاح أو ملف وحدة الإصدار أو بيانات المنشأة أو بيئة الربط. هل تريد المتابعة؟')) return;
+    const result = document.querySelector('#flow-csr-delete-result') || document.querySelector('#flow-csr-result');
+    flowCsrDelete.disabled = true; result.textContent = 'جاري حذف CSR...'; result.className = 'hint';
+    try {
+      const outcome = await api('compliance/csr/delete', { method: 'POST', body: {} });
+      result.textContent = outcome.message || 'تم حذف CSR.';
+      result.className = 'hint success';
+      await renderCompliance({ api, shell, esc });
+    } catch (error) {
+      result.textContent = error.message;
+      result.className = 'hint error';
+      flowCsrDelete.disabled = false;
+    }
+  };
 
   // Revoke local
   const revokeLocal=document.querySelector('#compliance-revoke-local');
@@ -993,12 +1030,15 @@ export async function renderCompliance({api,shell,esc,loadSignal}){
               <p id="flow-csr-result" role="status"></p>
             </div>`;
         } else {
+          const canDeleteCsr = !csid.compliance && !csid.production;
           actionHtml = `
             <div class="flow-action">
               <p class="compliance-ok">CSR مولد. بصمة المفتاح: <code>${esc(state.csr_fingerprint)}</code></p>
               <button class="p" id="flow-csr-verify">التحقق من CSR</button>
               <button id="flow-csr-download">تنزيل CSR</button>
+              <button id="flow-csr-delete" class="danger" ${canDeleteCsr?'':'disabled'} title="حذف CSR الحالي وإعادة إنشائه">حذف CSR</button>
               <p id="flow-csr-verify-result" role="status"></p>
+              <p id="flow-csr-delete-result" role="status"></p>
             </div>`;
         }
       } else if (step.id === 6) {
