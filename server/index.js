@@ -1503,9 +1503,11 @@ const environment = await getOnboardingEnvironment(db, releaseEnvironment);
         const sameIdentity = existing?.passed
           && complianceRequestID
           && existing.requestID === complianceRequestID
-          && existing.invoiceHash
+          && typeof existing.invoiceHash === 'string' && existing.invoiceHash
           && existing.invoiceHash === doc.invoiceHash
-          && (!existing.uuid || !doc.uuid || existing.uuid === doc.uuid);
+          && typeof existing.uuid === 'string' && existing.uuid
+          && typeof doc.uuid === 'string' && doc.uuid
+          && existing.uuid === doc.uuid;
         if (sameIdentity) {
           checkResults.push({ key: doc.key, passed: true, status: existing.status, message: 'ناجح (مسبقاً)', skipped: true });
           continue;

@@ -4,16 +4,22 @@ import crypto from 'node:crypto';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import { createApp } from '../server/index.js';
-import { createWindowsDpapiStore } from '../server/zatca/windows-dpapi.js';
-import { generateAndStoreIssuerKey } from '../server/zatca/keys.js';
-import { hashPass } from '../server/lib.js';
-import { loadEcdsaPrivateKey, loadEcdsaCertificate } from '../server/zatca/node-crypto.js';
 
-let testDir;
-let server;
-let baseUrl;
-let cookies;
+const isDirect = process.argv[1] && pathToFileURL(process.argv[1]).href === import.meta.url;
+
+if (process.platform !== 'win32') {
+  console.log('SKIP zatca-onboarding-http-integration: Windows DPAPI required');
+} else {
+  const { createApp } = await import('../server/index.js');
+  const { createWindowsDpapiStore } = await import('../server/zatca/windows-dpapi.js');
+  const { generateAndStoreIssuerKey } = await import('../server/zatca/keys.js');
+  const { hashPass } = await import('../server/lib.js');
+  const { loadEcdsaPrivateKey, loadEcdsaCertificate } = await import('../server/zatca/node-crypto.js');
+
+  let testDir;
+  let server;
+  let baseUrl;
+  let cookies;
 
 async function setup() {
   testDir = await fs.mkdtemp(path.join(os.tmpdir(), 'almuhtariz-onboarding-http-test-'));
@@ -475,11 +481,11 @@ async function runIntegrationTest() {
   }
 }
 
-const isDirect = process.argv[1] && pathToFileURL(process.argv[1]).href === import.meta.url;
-try {
-  await runIntegrationTest();
-} catch (err) {
-  console.error('Test failed:', err);
-  if (isDirect) process.exit(1);
-  throw err;
+  try {
+    await runIntegrationTest();
+  } catch (err) {
+    console.error('Test failed:', err);
+    if (isDirect) process.exit(1);
+    throw err;
+  }
 }

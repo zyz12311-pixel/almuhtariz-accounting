@@ -27,12 +27,17 @@ jobs:
           try {
             $ok = $false
             for ($i=0; $i -lt 30; $i++) {
-              try { $r = Invoke-WebRequest http://127.0.0.1:19311/ -TimeoutSec 3; if ($r.StatusCode -eq 200) { $ok = $true; break } } catch {}
+              try { $r = Invoke-WebRequest http://127.0.0.1:19310/ -TimeoutSec 3; if ($r.StatusCode -eq 200) { $ok = $true; break } } catch {}
               Start-Sleep -Seconds 1
             }
             if (!$ok) { throw 'UI smoke: server did not start' }
-            $html = (Invoke-WebRequest http://127.0.0.1:19311/ -TimeoutSec 5).Content
-            if ($html -notmatch 'المحتريز|Almuhtariz|compliance|الامتثال') { throw 'UI smoke: unexpected home response' }
+            $html = (Invoke-WebRequest http://127.0.0.1:19310/ -TimeoutSec 5).Content
+            if ($html -notmatch 'Almuhtariz|compliance|app\.js') { throw 'UI smoke: unexpected home response' }
+            $complianceJs = (Invoke-WebRequest http://127.0.0.1:19310/web/compliance.js -TimeoutSec 5).Content
+            if ($complianceJs -match 'stored\.has_private_key') { throw 'UI smoke: compliance.js contains undefined stored reference' }
+            if ($complianceJs -notmatch 'issuerKey\?\.configured') { throw 'UI smoke: compliance.js missing issuerKey check' }
+            $appJs = (Invoke-WebRequest http://127.0.0.1:19310/web/app.js -TimeoutSec 5).Content
+            if ($appJs -notmatch 'renderCompliance') { throw 'UI smoke: app.js missing compliance route/render' }
           } finally { Stop-Process -Id $server.Id -ErrorAction SilentlyContinue }
       - shell: pwsh
         run: |
