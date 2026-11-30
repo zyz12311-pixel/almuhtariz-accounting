@@ -291,6 +291,7 @@ function createCheckDocumentResponse(passed = true, key = '388:01') {
 
 // Mock SDK functions for testing (no real Java SDK available)
 function setupMockSdk() {
+  process.env.ALLOW_ZATCA_TEST_HOOKS = '1';
   globalThis.__ZATCA_TEST_SIGN__ = async ({ invoiceXml }) => {
     const hash = crypto.createHash('sha256').update(invoiceXml).digest('base64');
     const signedXml = invoiceXml.includes('<ext:UBLExtensions>')
@@ -307,6 +308,7 @@ function setupMockSdk() {
 }
 
 function teardownMockSdk() {
+  delete process.env.ALLOW_ZATCA_TEST_HOOKS;
   delete globalThis.__ZATCA_TEST_SIGN__;
   delete globalThis.__ZATCA_TEST_VALIDATE__;
   delete globalThis.__ZATCA_TEST_HASH__;

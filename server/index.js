@@ -485,6 +485,7 @@ export function createApp({ dbFile, licensePath, tls, complianceIssuance = null,
         if(releaseEnvironment && body.mode!==releaseEnvironment)throw new HttpError(409,'بيئة الإصدار لا تطابق مسار البيانات المحدد');
         if(current!=='development')throw new HttpError(409,'لا يمكن تبديل بيئة إصدار مفعلة');
         if(db.prepare("SELECT 1 FROM invoices WHERE status='issued' OR number IS NOT NULL AND number<>'' LIMIT 1").get())throw new HttpError(409,'يلزم قاعدة إصدار مستقلة خالية من المستندات المحجوزة أو الصادرة لتفعيل البيئة');
+        if(body.mode === 'production' && body.confirm !== true)throw new HttpError(400,'يجب تأكيد التفعيل بإرسال confirm: true');
         const profile=issuerProfile();
         const stored=await complianceSecretStore?.load();
         const credential=stored?.production_credential;
@@ -492,6 +493,8 @@ export function createApp({ dbFile, licensePath, tls, complianceIssuance = null,
         if(!profile?.company_vat_matches||stored?.issuer_id!==profile.local_id||credential?.environment!==body.mode||!credential?.binarySecurityToken||!credential?.secret||!['388:01','381:01','383:01','388:02','381:02','383:02'].every(k=>checks[k]?.passed&&checks[k]?.requestID===stored.compliance_credential?.requestID))throw new HttpError(409,'أكمل تسجيل الوحدة وفحوصات الامتثال وشهادة التشغيل المطابقة');
         const cert=await storedCredentialState(profile.local_id);
         if(cert.revoked||!cert.issuer_matches||!cert.has_certificate||!cert.has_private_key||!(Date.parse(cert.certificate_expires_at)>Date.now()))throw new HttpError(409,'الشهادة أو المفتاح أو إعداد SDK غير جاهز');
+        const acceptance = complianceAcceptance();
+        if(acceptance.pending > 0)throw new HttpError(409,`اختبارات القبول غير مكتملة: ${acceptance.pending} معلق`);
         const {checkOfficialSdkConfiguration,getOfficialSdkRuntime}=await import('./zatca/runtime-sdk.js');
         try{await getOfficialSdkRuntime();if(process.env.ZATCA_SDK_COMMAND_CONFIG)await checkOfficialSdkConfiguration();}catch(error){throw new HttpError(409,'إعداد SDK غير جاهز: '+error.message);}
       }
@@ -513,7 +516,7 @@ export function createApp({ dbFile, licensePath, tls, complianceIssuance = null,
         if(currentMode!=='development'&&body.mode!==currentMode)throw new HttpError(409,'لا يمكن تبديل بيئة إصدار مفعلة');
         if(body.mode!==currentMode&&db.prepare("SELECT 1 FROM invoices WHERE status='issued' OR number IS NOT NULL AND number<>'' LIMIT 1").get())throw new HttpError(409,'تغيرت بيانات الإصدار أثناء التهيئة');
         if(body.mode === 'production' && currentMode !== 'production') {
-          if(!body.confirm)throw new HttpError(400,'يجب تأكيد التفعيل بإرسال confirm: true');
+          if(body.confirm !== true)throw new HttpError(400,'يجب تأكيد التفعيل بإرسال confirm: true');
         }
         setSetting(db,params.g,{mode:body.mode});
         if(body.mode === 'production' && currentMode !== 'production') {
@@ -1331,6 +1334,7 @@ route('POST','/api/compliance/certificate/migrate',async()=>{
       stepStatus,
       totalSteps: 10,
       mode,
+      onboarding_environment: onboardingEnv,
       errors,
       warnings,
       details: {
@@ -1379,19 +1383,23 @@ const environment = await getOnboardingEnvironment(db, releaseEnvironment);
 
     const csrPem = db.prepare("SELECT value FROM compliance_state WHERE key='csr_pem'").get()?.value;
     if(!csrPem)throw new HttpError(409,'يجب إنشاء CSR أولاً');
+    const csrFingerprint = db.prepare("SELECT value FROM compliance_state WHERE key='csr_fingerprint'").get()?.value || '';
 
     // Check for duplicate OTP submission in memory store
     const existingOtp = otpMemoryStore.get(user.id);
-    if(existingOtp && existingOtp.code === otpCode){
+    if(existingOtp && existingOtp.code === otpCode && existingOtp.environment === environment && existingOtp.profileLocalId === profile.local_id){
       throw new HttpError(409,'تم استخدام هذا الرمز مسبقاً. احصل على رمز جديد من بوابة فاتورة.');
     }
 
-    // Store OTP in memory only (not persisted to database)
+    // Store OTP in memory only (not persisted to database), bound to onboarding context
     // OTP is validated by ZATCA during the compliance certificate request
     otpMemoryStore.set(user.id, {
       code: otpCode,
       environment,
       entered_at: new Date().toISOString(),
+      profileLocalId: profile.local_id,
+      vat: profile.company_vat_number,
+      csrFingerprint,
     });
     appendAudit(db,{actor:user.id,event:'compliance.otp_entered',entity_type:'otp',entity_id:profile.local_id,details:{environment}});
 
@@ -1409,6 +1417,25 @@ const environment = await getOnboardingEnvironment(db, releaseEnvironment);
     const otpData = otpMemoryStore.get(user.id);
     if(!otpData)throw new HttpError(409,'يجب إدخال رمز OTP أولاً');
     if(!otpData.code)throw new HttpError(409,'رمز OTP مفقود. أدخل الرمز من بوابة فاتورة.');
+    const otpAgeMs = Date.now() - Date.parse(otpData.entered_at || '');
+    if(!Number.isFinite(otpAgeMs) || otpAgeMs > 10 * 60 * 1000){
+      otpMemoryStore.delete(user.id);
+      throw new HttpError(409,'انتهت صلاحية رمز OTP. احصل على رمز جديد من بوابة فاتورة.');
+    }
+    const environment = await getOnboardingEnvironment(db, releaseEnvironment);
+    if(otpData.environment !== environment){
+      otpMemoryStore.delete(user.id);
+      throw new HttpError(409,'رمز OTP لا يطابق بيئة التسجيل الحالية. أدخل رمزاً جديداً من بوابة فاتورة.');
+    }
+    if(otpData.profileLocalId && otpData.profileLocalId !== profile.local_id){
+      otpMemoryStore.delete(user.id);
+      throw new HttpError(409,'رمز OTP لا يطابق وحدة الإصدار الحالية. أدخل رمزاً جديداً.');
+    }
+    const currentCsrFingerprint = db.prepare("SELECT value FROM compliance_state WHERE key='csr_fingerprint'").get()?.value || '';
+    if(otpData.csrFingerprint && currentCsrFingerprint && otpData.csrFingerprint !== currentCsrFingerprint){
+      otpMemoryStore.delete(user.id);
+      throw new HttpError(409,'تم تغيير CSR بعد إدخال OTP. أدخل رمز OTP جديداً.');
+    }
 
     const stored=await storedCredentialState(profile.local_id);
     if(!stored.has_private_key)throw new HttpError(409,'يجب توليد مفتاح الوحدة أولاً');
@@ -1447,6 +1474,10 @@ const environment = await getOnboardingEnvironment(db, releaseEnvironment);
 
     // Use the shared function to generate samples and check documents
     try {
+      const testHooks = process.env.ALLOW_ZATCA_TEST_HOOKS === '1' ? {
+        regulatoryCandidateHash: globalThis.__ZATCA_TEST_HASH__,
+        signWithOfficialSdk: globalThis.__ZATCA_TEST_SIGN__,
+      } : {};
       const samples = await generateComplianceSamples({
         profile,
         db,
@@ -1454,13 +1485,25 @@ const environment = await getOnboardingEnvironment(db, releaseEnvironment);
         releaseEnvironment,
         getSetting,
         validateIdentity,
-        regulatoryCandidateHash: globalThis.__ZATCA_TEST_HASH__,
-        signWithOfficialSdk: globalThis.__ZATCA_TEST_SIGN__,
+        ...testHooks,
       });
 
       // Check each document - pass key for resume capability (loads pre-signed from saved batch)
+      // Skip documents that already passed for the current compliance credential
+      const currentChecks = JSON.parse(complianceValue('onboarding_checks') || '{}');
+      const complianceCsidRow = db.prepare("SELECT value FROM compliance_state WHERE key='csid_compliance'").get()?.value;
+      const complianceRequestID = complianceCsidRow ? JSON.parse(complianceCsidRow).requestID : null;
       const checkResults = [];
       for (const doc of samples.documents) {
+        const existing = currentChecks[doc.key];
+        if (existing?.passed && complianceRequestID && existing.requestID === complianceRequestID) {
+          checkResults.push({ key: doc.key, passed: true, status: existing.status, message: 'ناجح (مسبقاً)', skipped: true });
+          continue;
+        }
+        const testHooks = process.env.ALLOW_ZATCA_TEST_HOOKS === '1' ? {
+          signWithOfficialSdk: globalThis.__ZATCA_TEST_SIGN__,
+          validateWithOfficialSdk: globalThis.__ZATCA_TEST_VALIDATE__,
+        } : {};
         const result = await checkComplianceDocument({
           profile,
           key: doc.key,
@@ -1468,10 +1511,9 @@ const environment = await getOnboardingEnvironment(db, releaseEnvironment);
           db,
           complianceSecretStore,
           releaseEnvironment,
-          signWithOfficialSdk: globalThis.__ZATCA_TEST_SIGN__,
-          validateWithOfficialSdk: globalThis.__ZATCA_TEST_VALIDATE__,
+          ...testHooks,
         });
-        checkResults.push({ document: doc.number, key: doc.key, passed: result.passed });
+        checkResults.push({ key: doc.key, ...result });
       }
 
       const allPassed = checkResults.every(r => r.passed);

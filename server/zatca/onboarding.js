@@ -35,7 +35,7 @@ export async function requestComplianceCsid({ profile, otp, csrPem, db, complian
 export async function generateComplianceSamples({ profile, db, complianceSecretStore, releaseEnvironment, getSetting, validateIdentity, regulatoryCandidateHash: customRegulatoryCandidateHash, buildInvoiceXml: customBuildInvoiceXml, signWithOfficialSdk: customSignWithOfficialSdk }) {
   const environment = await getOnboardingEnvironment(db, releaseEnvironment);
 
-  const regulatoryCandidateHashFn = customRegulatoryCandidateHash || globalThis.__ZATCA_TEST_HASH__ || (await import('../zatca/xml.js')).regulatoryCandidateHash;
+  const regulatoryCandidateHashFn = customRegulatoryCandidateHash || (await import('../zatca/xml.js')).regulatoryCandidateHash;
   const buildInvoiceXmlFn = customBuildInvoiceXml || (await import('../zatca/xml.js')).buildInvoiceXml;
   const signFn = customSignWithOfficialSdk || signWithOfficialSdk;
 
@@ -53,6 +53,18 @@ export async function generateComplianceSamples({ profile, db, complianceSecretS
   const company = getSetting(db, 'company');
   const errors = validateIdentity(company);
   if (errors.length) throw new Error(errors.join('؛ '));
+
+  // Reuse existing batch for the same compliance request to preserve PIH chain on resume
+  const batchKey = `compliance_batch_${credential.requestID}_${environment}`;
+  const existingBatchRow = db.prepare("SELECT value FROM compliance_state WHERE key=?").get(batchKey);
+  if (existingBatchRow) {
+    try {
+      const existingBatch = JSON.parse(existingBatchRow.value);
+      if (existingBatch?.complianceRequestID === credential.requestID && Array.isArray(existingBatch.documents) && existingBatch.documents.length === 6) {
+        return { documents: existingBatch.documents, batchId: existingBatch.batchId, batchKey, resumed: true };
+      }
+    } catch {}
+  }
 
   const { date, time } = nowRiyadh();
   const batch = crypto.randomUUID().slice(0, 8);
@@ -141,21 +153,22 @@ export async function generateComplianceSamples({ profile, db, complianceSecretS
 
   // Save the signed batch for resume capability
   const batchId = crypto.randomUUID();
-  db.prepare("INSERT INTO compliance_state(key,value) VALUES('compliance_batch_'+?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value").run(batchId, JSON.stringify({
+  db.prepare("INSERT INTO compliance_state(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value").run(batchKey, JSON.stringify({
     batchId,
+    batchKey,
     complianceRequestID: credential.requestID,
     environment,
     createdAt: new Date().toISOString(),
     documents: signedDocuments,
   }));
 
-  return { documents: signedDocuments, batchId };
+  return { documents: signedDocuments, batchId, batchKey, resumed: false };
 }
 
 export async function checkComplianceDocument({ profile, xml, key, db, complianceSecretStore, releaseEnvironment, signWithOfficialSdk: customSignWithOfficialSdk, validateWithOfficialSdk: customValidateWithOfficialSdk }) {
   const environment = await getOnboardingEnvironment(db, releaseEnvironment);
-  const signFn = customSignWithOfficialSdk || globalThis.__ZATCA_TEST_SIGN__ || signWithOfficialSdk;
-  const validateFn = customValidateWithOfficialSdk || globalThis.__ZATCA_TEST_VALIDATE__ || validateWithOfficialSdk;
+  const signFn = customSignWithOfficialSdk || signWithOfficialSdk;
+  const validateFn = customValidateWithOfficialSdk || validateWithOfficialSdk;
 
   const stored = await complianceSecretStore.load();
   const credentials = stored.compliance_credential;
@@ -174,7 +187,8 @@ export async function checkComplianceDocument({ profile, xml, key, db, complianc
 
   // If key is provided, try to load from saved batch for resume capability
   if (key) {
-    const batchRow = db.prepare("SELECT value FROM compliance_state WHERE key LIKE 'compliance_batch_%' ORDER BY key DESC LIMIT 1").get();
+    const batchKey = `compliance_batch_${credentials.requestID}_${environment}`;
+    const batchRow = db.prepare("SELECT value FROM compliance_state WHERE key=?").get(batchKey);
     if (batchRow) {
       const batch = JSON.parse(batchRow.value);
       if (batch.complianceRequestID === credentials.requestID) {

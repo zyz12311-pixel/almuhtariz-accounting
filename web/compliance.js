@@ -170,6 +170,11 @@ export async function renderCompliance({api,shell,esc,loadSignal}){
   const envResult = document.querySelector('#flow-env-result');
   if (envSave) {
     envSave.onclick = async () => {
+      if (!['simulation', 'production'].includes(envSelect.value)) {
+        envResult.textContent = 'اختر بيئة محاكاة أو إنتاج.';
+        envResult.className = 'hint error';
+        return;
+      }
       envSave.disabled = true; envResult.textContent = 'جاري الحفظ...';
       try {
         const outcome = await api('compliance/flow/environment', {method:'POST', body:{mode: envSelect.value}});
@@ -184,7 +189,7 @@ export async function renderCompliance({api,shell,esc,loadSignal}){
     };
   }
   if (envSelect) {
-    envSelect.onchange = () => { envSave.disabled = envSelect.value === 'development'; };
+    envSelect.onchange = () => { if (envSave) envSave.disabled = false; };
   }
 
   // Onboarding environment save (from main)
@@ -918,17 +923,18 @@ export async function renderCompliance({api,shell,esc,loadSignal}){
       }
 
       if (step.id === 1) {
+        const onboardingEnv = flowState.onboarding_environment || 'simulation';
+        const envLocked = Boolean(state.csr_generated || csid.compliance);
         actionHtml = `
           <div class="flow-action">
-            <label>بيئة التشغيل
-              <select id="flow-env-select">
-                <option value="development" ${state.mode==='development'?'selected':''}>تطوير</option>
-                <option value="simulation" ${state.mode==='simulation'?'selected':''}>محاكاة</option>
-                <option value="production" ${state.mode==='production'?'selected':''}>إنتاج</option>
+            <label>بيئة التسجيل
+              <select id="flow-env-select" ${envLocked?'disabled':''}>
+                <option value="simulation" ${onboardingEnv==='simulation'?'selected':''}>محاكاة</option>
+                <option value="production" ${onboardingEnv==='production'?'selected':''}>إنتاج</option>
               </select>
             </label>
-            <button class="p" id="flow-env-save" ${state.mode!=='development'?'':'disabled'}>حفظ البيئة</button>
-            <p id="flow-env-result" role="status" class="hint"></p>
+            <button class="p" id="flow-env-save" ${envLocked?'disabled':''}>حفظ البيئة</button>
+            <p id="flow-env-result" role="status" class="hint">${envLocked?esc('تم قفل بيئة التسجيل بعد إنشاء CSR أو الحصول على اعتماد الامتثال.'):''}</p>
           </div>`;
       } else if (step.id === 2) {
         actionHtml = `
@@ -964,7 +970,7 @@ export async function renderCompliance({api,shell,esc,loadSignal}){
           actionHtml = `<p class="compliance-ok">ملف الوحدة: <strong>${esc(issuer.name)}</strong> (${esc(issuerScopeLabels[issuer.scope])})، رقم ضريبي: ${esc(issuer.company_vat_number)} — مطابق ✓</p>`;
         }
       } else if (step.id === 4) {
-        if (!stored.has_private_key || !issuerKey?.configured) {
+        if (!issuerKey?.configured) {
           actionHtml = `
             <div class="flow-action">
               <button class="p" id="flow-key-generate" ${issuer && issuer.company_vat_matches && !state.certificate_migration_required?'':'disabled'} title="توليد مفتاح ECDSA داخل مخزن DPAPI">توليد مفتاح ECDSA داخل مخزن DPAPI</button>
