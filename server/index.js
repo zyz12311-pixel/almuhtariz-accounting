@@ -1161,7 +1161,9 @@ route('POST','/api/compliance/certificate/migrate',async()=>{
     tx(db,()=>{
       db.prepare("DELETE FROM compliance_state WHERE key IN ('csr_pem','csr_fingerprint','onboarding_checks')").run();
     });
-    otpMemoryStore.clear();
+    for (const [uid, otp] of otpMemoryStore.entries()) {
+      if (uid === user.id || otp?.profileLocalId === profile.local_id) otpMemoryStore.delete(uid);
+    }
     appendAudit(db,{actor:user.id,event:'compliance.csr_deleted',entity_type:'csr',entity_id:profile.local_id,details:{}});
     return {ok:true,message:'تم حذف CSR وإبطال OTP المرتبط به. يمكنك إنشاء طلب جديد.'};
   }),{owner:true,external:true});
