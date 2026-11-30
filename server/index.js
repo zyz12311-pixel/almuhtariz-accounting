@@ -323,15 +323,15 @@ export function createApp({ dbFile, licensePath, tls, complianceIssuance = null,
     const company = getSetting(db, 'company');
     const config = {
       commonName: `${company.name_ar || 'Almuhtariz'} - ${profile.local_id.slice(0, 8)}`,
-      serialNumber: `1-${company.cr_number || ''}|2-${company.vat_number}|3-${profile.local_id}`,
+      serialNumber: `1-Almuhtariz|2-Accounting|3-${profile.local_id}`,
       organizationIdentifier: company.vat_number,
-      organizationUnitName: company.cr_number || '',
+      organizationUnitName: (String(company.vat_number || '')[10] === '1' ? '' : (company.branch_name || company.name_ar || '')),
       organizationName: company.name_ar || 'Almuhtariz',
       countryName: 'SA',
-      invoiceType: '0001',
+      invoiceType: '1100',
       location: [company.city, company.district, company.street, company.building_number].filter(Boolean).join(', '),
-      industry: '01',
-      template: 'PREZATCA-Code-Signing',
+      industry: String(company.activity || ''),
+      template: onboardingEnvironment()==='production'?'ZATCA-Code-Signing':'PREZATCA-Code-Signing',
     };
     const keyPem = (await complianceSecretStore.load()).private_key_pem;
     return { csrPem: null, fingerprint: '', config };
@@ -1131,14 +1131,14 @@ route('POST','/api/compliance/certificate/migrate',async()=>{
     const company=getSetting(db,'company');
     const config={
       commonName: body.commonName || `${company.name_ar || 'Almuhtariz'} - ${profile.local_id.slice(0, 8)}`,
-      serialNumber: body.serialNumber || `1-${company.cr_number || ''}|2-${company.vat_number}|3-${profile.local_id}`,
+      serialNumber: body.serialNumber || `1-Almuhtariz|2-Accounting|3-${profile.local_id}`,
       organizationIdentifier: body.organizationIdentifier || company.vat_number,
-      organizationUnitName: body.organizationUnitName || company.cr_number || '',
+      organizationUnitName: body.organizationUnitName || (String(company.vat_number || '')[10] === '1' ? '' : (company.branch_name || company.name_ar || '')),
       organizationName: body.organizationName || company.name_ar || 'Almuhtariz',
       countryName: body.countryName || 'SA',
       invoiceType: body.invoiceType || '1100',
       location: body.location || [company.city, company.district, company.street, company.building_number].filter(Boolean).join(', '),
-      industry: body.industry || '01',
+      industry: body.industry || String(company.activity || ''),
       template: body.template || (onboardingEnvironment()==='production'?'ZATCA-Code-Signing':'PREZATCA-Code-Signing'),
     };
     const keyPem = (await complianceSecretStore.load()).private_key_pem;
@@ -1158,17 +1158,17 @@ route('POST','/api/compliance/certificate/migrate',async()=>{
     const profile=issuerProfile();
     const expected = profile ? {
       commonName: body.commonName || `${company.name_ar || 'Almuhtariz'} - ${profile.local_id.slice(0, 8)}`,
-      serialNumber: body.serialNumber || `1-${company.cr_number || ''}|2-${company.vat_number}|3-${profile.local_id}`,
+      serialNumber: body.serialNumber || `1-Almuhtariz|2-Accounting|3-${profile.local_id}`,
       organizationIdentifier: body.organizationIdentifier || company.vat_number,
-      organizationUnitName: body.organizationUnitName || company.cr_number || '',
+      organizationUnitName: body.organizationUnitName || (String(company.vat_number || '')[10] === '1' ? '' : (company.branch_name || company.name_ar || '')),
       organizationName: body.organizationName || company.name_ar || 'Almuhtariz',
       countryName: body.countryName || 'SA',
       invoiceType: body.invoiceType || '1100',
       location: body.location || [company.city, company.district, company.street, company.building_number].filter(Boolean).join(', '),
-      industry: body.industry || '01',
+      industry: body.industry || String(company.activity || ''),
       template: body.template || (onboardingEnvironment()==='production'?'ZATCA-Code-Signing':'PREZATCA-Code-Signing'),
     } : null;
-    const result = verifyZatcaCsr(body.csrPem, expected || {});
+    const result = verifyZatcaCsr(body.csrPem, expected || undefined);
     return { valid: result.valid, subject: result.subject, san: result.san, template: result.template, publicKeyFingerprint: result.publicKeyFingerprint };
   },{owner:true,external:true});
 

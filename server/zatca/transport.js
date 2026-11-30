@@ -37,7 +37,8 @@ export class OnboardingGatewayError extends Error {
 }
 
 function onboardingRejection(stage, status, zatcaDetails = {}) {
-  const code = ` (HTTP ${status})`;
+  const safeCode = typeof zatcaDetails.errorCode === 'string' && /^[A-Za-z][A-Za-z0-9_.-]{0,79}$/.test(zatcaDetails.errorCode) ? zatcaDetails.errorCode : '';
+  const code = ` (HTTP ${status}${safeCode ? '; ZATCA: ' + safeCode : ''})`;
   const timestamp = new Date().toISOString();
   const baseDetails = {
     stage,
@@ -94,7 +95,7 @@ export async function requestOnboarding({environment, stage, otp, csr, requestId
     try {
       const errorBody = await response.json();
       zatcaDetails = {
-        errorCode: errorBody.errorCode || errorBody.error_code,
+        errorCode: errorBody.errorCode || errorBody.error_code || errorBody.code,
         errorMessage: errorBody.message || errorBody.errorMessage || errorBody.error,
         validationErrors: messages(errorBody.validationResults?.errorMessages),
         warningMessages: messages(errorBody.validationResults?.warningMessages),
