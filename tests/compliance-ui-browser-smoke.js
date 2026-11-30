@@ -137,11 +137,10 @@ async function run() {
     await waitFor(`document.querySelector('#login-form')`, 'login form');
     await evalExpr(`(() => { const u=document.querySelector('#u'); const p=document.querySelector('#p'); u.value='owner'; u.dispatchEvent(new Event('input',{bubbles:true})); p.value='password123'; p.dispatchEvent(new Event('input',{bubbles:true})); })()`);
     await evalExpr(`document.querySelector('#go').click()`);
-    await waitFor(`location.hash !== '#login' && !document.querySelector('#login-form')`, 'post-login navigation', 20000);
-    await sleep(1000);
+    await waitFor(`document.querySelector('nav a[href="#compliance"]')`, 'authenticated owner navigation', 20000);
 
     // Navigate to compliance
-    await cdp.send('Page.navigate', { url: base + '/#compliance' });
+    await evalExpr(`document.querySelector('nav a[href="#compliance"]').click()`);
     await waitFor(`document.body.innerText.includes('إعداد الامتثال') || document.querySelectorAll('.flow-step').length > 0`, 'compliance page', 20000);
     await sleep(1000);
 
@@ -156,10 +155,23 @@ async function run() {
     assert.ok(hasEnvSelect, 'env select missing');
     await evalExpr(`(() => { const s=document.querySelector('#flow-env-select'); s.value='simulation'; s.dispatchEvent(new Event('change',{bubbles:true})); })()`);
     await waitFor(`!document.querySelector('#flow-env-save')?.disabled`, 'env save enabled', 5000);
-    await evalExpr(`document.querySelector('#flow-env-save')?.click()`);
-    await waitFor(`/تم تعيين|محددة بالفعل/.test(document.querySelector('#flow-env-result')?.textContent || '')`, 'env save result', 15000);
+    const savedEnvironment = () => db.prepare("SELECT value FROM compliance_state WHERE key='onboarding_environment'").get()?.value;
+    assert.equal(savedEnvironment(), undefined, 'fixture must start without a saved environment');
+    await evalExpr(`document.querySelector('#flow-env-save').click()`);
+    await waitFor(`document.querySelector('#flow-env-result.success')`, 'env save result', 15000);
     const resultText = await evalExpr(`document.querySelector('#flow-env-result')?.textContent || ''`);
-    assert.match(resultText, /تم تعيين|محددة بالفعل/, `unexpected env result: ${resultText}`);
+    assert.match(resultText, /تم تعيين.*simulation/, `unexpected env result: ${resultText}`);
+    assert.equal(savedEnvironment(), 'simulation');
+    const serverEnvironment = await evalExpr(`(async () => {
+      const response = await fetch('/api/compliance/flow/status');
+      if (!response.ok) throw new Error('Flow status HTTP ' + response.status);
+      return (await response.json()).onboarding_environment;
+    })()`);
+    assert.equal(serverEnvironment, 'simulation');
+
+    await cdp.send('Page.reload');
+    await waitFor(`document.querySelector('#flow-env-select')?.value === 'simulation'
+      && !document.querySelector('#flow-env-result.success')`, 'saved environment after reload');
 
     const fatalPage = pageErrors.filter(e => /stored is not defined|ReferenceError|TypeError|SyntaxError/.test(String(e)));
     const fatalConsole = consoleErrors.filter(e => /stored is not defined|ReferenceError|TypeError|SyntaxError|Uncaught/.test(String(e)));

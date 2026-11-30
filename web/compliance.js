@@ -178,9 +178,13 @@ export async function renderCompliance({api,shell,esc,loadSignal}){
       envSave.disabled = true; envResult.textContent = 'جاري الحفظ...';
       try {
         const outcome = await api('compliance/flow/environment', {method:'POST', body:{mode: envSelect.value}});
-        envResult.textContent = outcome.message;
-        envResult.className = 'hint success';
-        await renderCompliance({api,shell,esc});
+        if (!envResult.isConnected) return;
+        await renderCompliance({api,shell,esc,loadSignal});
+        const result = document.querySelector('#flow-env-result');
+        if (result) {
+          result.textContent = outcome.message;
+          result.className = 'hint success';
+        }
       } catch (error) {
         envResult.textContent = error.message;
         envResult.className = 'hint error';
