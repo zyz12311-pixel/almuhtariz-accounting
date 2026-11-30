@@ -1,18 +1,25 @@
 import assert from 'node:assert/strict';
+import { pathToFileURL } from 'node:url';
 import crypto from 'node:crypto';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import { createApp } from '../server/index.js';
-import { createWindowsDpapiStore } from '../server/zatca/windows-dpapi.js';
-import { generateAndStoreIssuerKey } from '../server/zatca/keys.js';
-import { hashPass } from '../server/lib.js';
-import { loadEcdsaPrivateKey, loadEcdsaCertificate } from '../server/zatca/node-crypto.js';
 
-let testDir;
-let server;
-let baseUrl;
-let cookies;
+const isDirect = process.argv[1] && pathToFileURL(process.argv[1]).href === import.meta.url;
+
+if (process.platform !== 'win32') {
+  console.log('SKIP zatca-onboarding-http-integration: Windows DPAPI required');
+} else {
+  const { createApp } = await import('../server/index.js');
+  const { createWindowsDpapiStore } = await import('../server/zatca/windows-dpapi.js');
+  const { generateAndStoreIssuerKey } = await import('../server/zatca/keys.js');
+  const { hashPass } = await import('../server/lib.js');
+  const { loadEcdsaPrivateKey, loadEcdsaCertificate } = await import('../server/zatca/node-crypto.js');
+
+  let testDir;
+  let server;
+  let baseUrl;
+  let cookies;
 
 async function setup() {
   testDir = await fs.mkdtemp(path.join(os.tmpdir(), 'almuhtariz-onboarding-http-test-'));
@@ -290,7 +297,11 @@ function createCheckDocumentResponse(passed = true, key = '388:01') {
 }
 
 // Mock SDK functions for testing (no real Java SDK available)
+let prevNodeEnv;
 function setupMockSdk() {
+  prevNodeEnv = process.env.NODE_ENV;
+  process.env.NODE_ENV = 'test';
+  process.env.ALLOW_ZATCA_TEST_HOOKS = '1';
   globalThis.__ZATCA_TEST_SIGN__ = async ({ invoiceXml }) => {
     const hash = crypto.createHash('sha256').update(invoiceXml).digest('base64');
     const signedXml = invoiceXml.includes('<ext:UBLExtensions>')
@@ -307,6 +318,8 @@ function setupMockSdk() {
 }
 
 function teardownMockSdk() {
+  delete process.env.ALLOW_ZATCA_TEST_HOOKS;
+  if (prevNodeEnv === undefined) delete process.env.NODE_ENV; else process.env.NODE_ENV = prevNodeEnv;
   delete globalThis.__ZATCA_TEST_SIGN__;
   delete globalThis.__ZATCA_TEST_VALIDATE__;
   delete globalThis.__ZATCA_TEST_HASH__;
@@ -468,7 +481,11 @@ async function runIntegrationTest() {
   }
 }
 
-runIntegrationTest().catch(err => {
-  console.error('Test failed:', err);
-  process.exit(1);
-});
+  try {
+    await runIntegrationTest();
+  } catch (err) {
+    console.error('Test failed:', err);
+    if (isDirect) process.exit(1);
+    throw err;
+  }
+}
