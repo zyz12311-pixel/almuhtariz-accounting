@@ -569,7 +569,7 @@ export async function renderCompliance({api,shell,esc,loadSignal}){
           result.className = 'hint success';
         }
         // Start automated onboarding flow after successful OTP
-        await runAutomatedOnboardingFlow({api, shell, esc, renderCompliance});
+        await runAutomatedOnboardingFlow({api, shell, esc, renderCompliance, flowState});
       } catch (error) {
         result = document.querySelector('#flow-otp-result');
         if (result) {
@@ -582,7 +582,25 @@ export async function renderCompliance({api,shell,esc,loadSignal}){
   }
 
   // Automated onboarding flow: runs after OTP verification
-  async function runAutomatedOnboardingFlow({api, shell, esc, renderCompliance}) {
+  async function runAutomatedOnboardingFlow({api, shell, esc, renderCompliance, flowState}) {
+    // Prevent concurrent automated/manual flows
+    if (window.__onboardingFlowRunning) {
+      alert('يوجد عملية ربط جارية بالفعل. يرجى الانتظار.');
+      return;
+    }
+    window.__onboardingFlowRunning = true;
+    
+    // Determine starting step based on current state
+    const certRequest = flowState.details?.certRequest || {status:'not_requested'};
+    const complianceCsid = flowState.details?.csid?.compliance;
+    const checksRun = flowState.details?.checksRun;
+    const productionCsid = flowState.details?.csid?.production;
+    
+    let startStep = 7;
+    if (complianceCsid) startStep = 8;
+    if (checksRun?.allPassed) startStep = 9;
+    if (productionCsid) startStep = 10;
+    
     const updateStep = (stepId, message, isError = false) => {
       const el = document.querySelector(`#flow-step-${stepId}-status`);
       if (el) {
@@ -591,44 +609,84 @@ export async function renderCompliance({api,shell,esc,loadSignal}){
       }
     };
     
+    const setButtonState = (btnId, disabled, text) => {
+      const btn = document.querySelector(btnId);
+      if (btn) {
+        btn.disabled = disabled;
+        if (text) btn.textContent = text;
+      }
+    };
+    
+    // Disable manual buttons during automation
+    const manualButtons = ['#flow-cert-request', '#flow-cert-check', '#flow-cert-get-csid', '#flow-prod-request', '#flow-readiness-check'];
+    manualButtons.forEach(id => setButtonState(id, true));
+    
     try {
       // Step 7: Request compliance certificate
-      updateStep(7, 'جاري طلب شهادة الامتثال...');
-      let outcome = await api('compliance/certificate/request', {method:'POST', body:{}});
-      await renderCompliance({api,shell,esc});
-      updateStep(7, 'تم الحصول على CSID الامتثال: ' + outcome.csid.csid);
+      if (startStep <= 7) {
+        updateStep(7, 'جاري طلب شهادة الامتثال...');
+        setButtonState('#flow-cert-request', true, 'جاري الطلب...');
+        let outcome = await api('compliance/certificate/request', {method:'POST', body:{}});
+        await renderCompliance({api,shell,esc});
+        updateStep(7, 'تم الحصول على CSID الامتثال: ' + outcome.csid.csid);
+        startStep = 8;
+      }
       
       // Step 8: Run 6 compliance checks
-      updateStep(8, 'جاري تشغيل فحوصات الامتثال الستة...');
-      outcome = await api('compliance/checks/run', {method:'POST', body:{}});
-      await renderCompliance({api,shell,esc});
-      if (outcome.allPassed) {
-        updateStep(8, 'اجتازت جميع فحوصات الامتثال الستة ✓');
-      } else {
-        const failed = outcome.results.filter(r => !r.passed).map(r => r.document).join('، ');
-        updateStep(8, 'فشلت فحوصات: ' + failed, true);
-        throw new Error('فحوصات الامتثال غير مكتملة: ' + failed);
+      if (startStep <= 8) {
+        updateStep(8, 'جاري تشغيل فحوصات الامتثال الستة...');
+        let outcome = await api('compliance/checks/run', {method:'POST', body:{}});
+        await renderCompliance({api,shell,esc});
+        if (outcome.allPassed) {
+          updateStep(8, 'اجتازت جميع فحوصات الامتثال الستة ✓');
+          startStep = 9;
+        } else {
+          const failed = outcome.results.filter(r => !r.passed).map(r => r.document).join('، ');
+          updateStep(8, 'فشلت فحوصات: ' + failed, true);
+          setButtonState('#flow-cert-request', false, 'طلب شهادة الامتثال (CSID الامتثال)');
+          throw new Error('فحوصات الامتثال غير مكتملة: ' + failed);
+        }
       }
       
       // Step 9: Request production certificate
-      updateStep(9, 'جاري طلب CSID الإنتاج...');
-      outcome = await api('compliance/production/request', {method:'POST', body:{}});
-      await renderCompliance({api,shell,esc});
-      updateStep(9, 'تم الحصول على CSID الإنتاج: ' + outcome.csid.csid);
+      if (startStep <= 9) {
+        updateStep(9, 'جاري طلب CSID الإنتاج...');
+        setButtonState('#flow-prod-request', true, 'جاري الطلب...');
+        let outcome = await api('compliance/production/request', {method:'POST', body:{}});
+        await renderCompliance({api,shell,esc});
+        updateStep(9, 'تم الحصول على CSID الإنتاج: ' + outcome.csid.csid);
+        startStep = 10;
+      }
       
       // Step 10: Check readiness
-      updateStep(10, 'جاري فحص الجاهزية النهائية...');
-      outcome = await api('compliance/readiness/check', {method:'POST', body:{}});
-      await renderCompliance({api,shell,esc});
-      if (outcome.ready) {
-        updateStep(10, 'النظام جاهز للتفعيل. اضغط "تفعيل الإنتاج" للمتابعة.');
-      } else {
-        const failed = outcome.checks.filter(c => c.required && !c.passed).map(c => c.name).join('، ');
-        updateStep(10, 'متطلبات ناقصة: ' + failed, true);
+      if (startStep <= 10) {
+        updateStep(10, 'جاري فحص الجاهزية النهائية...');
+        let outcome = await api('compliance/readiness/check', {method:'POST', body:{}});
+        await renderCompliance({api,shell,esc});
+        if (outcome.ready) {
+          updateStep(10, 'النظام جاهز للتفعيل. اضغط "تفعيل الإنتاج" للمتابعة.');
+        } else {
+          const failed = outcome.checks.filter(c => c.required && !c.passed).map(c => c.name).join('، ');
+          updateStep(10, 'متطلبات ناقصة: ' + failed, true);
+        }
       }
     } catch (error) {
-      console.error('Automated onboarding flow error:', error);
-      // Error already shown in step status
+      // Update the current step with actual error
+      const currentStepEl = document.querySelector('[id^="flow-step-"][id$="-status"].hint:not(.success):not(.error)');
+      if (currentStepEl) {
+        currentStepEl.textContent = 'خطأ: ' + error.message;
+        currentStepEl.className = 'hint error';
+      }
+      // Re-enable manual buttons for retry
+      manualButtons.forEach(id => setButtonState(id, false));
+      // Show error in flow result area
+      const resultEl = document.querySelector('#flow-cert-result') || document.querySelector('#flow-prod-result') || document.querySelector('#flow-readiness-result');
+      if (resultEl) {
+        resultEl.textContent = error.message;
+        resultEl.className = 'hint error';
+      }
+    } finally {
+      window.__onboardingFlowRunning = false;
     }
   }
   
