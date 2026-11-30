@@ -113,44 +113,58 @@ async function run() {
     await cdp.send('Page.enable');
     await cdp.send('Network.enable');
 
-    await cdp.send('Page.navigate', { url: base + '/#/login' });
+    await cdp.send('Page.navigate', { url: base + '/#login' });
     await sleep(2000);
 
-    // Login via UI
+    // Login via UI - portal gate first
     const evalExpr = async (expression) => {
       const r = await cdp.send('Runtime.evaluate', { expression, returnByValue: true, awaitPromise: true });
       if (r.exceptionDetails) throw new Error(r.exceptionDetails.text || r.exceptionDetails.exception?.description || 'eval error');
       return r.result?.value;
     };
+    const waitFor = async (expr, label, timeoutMs = 15000) => {
+      const start = Date.now();
+      while (Date.now() - start < timeoutMs) {
+        const ok = await evalExpr(`Boolean(${expr})`).catch(() => false);
+        if (ok) return true;
+        await sleep(250);
+      }
+      throw new Error(`Timeout waiting for ${label}`);
+    };
 
-    await evalExpr(`(() => { const u=document.querySelector('#u,#username,input[name=username]'); const p=document.querySelector('#p,#password,input[type=password]'); if(u){u.value='owner';u.dispatchEvent(new Event('input',{bubbles:true}));} if(p){p.value='password123';p.dispatchEvent(new Event('input',{bubbles:true}));} })()`);
-    await evalExpr(`(() => { const b=document.querySelector('#go,#login-form button[type=submit],button[type=submit]'); if(b) b.click(); else document.querySelector('#login-form')?.dispatchEvent(new Event('submit',{bubbles:true,cancelable:true})); })()`);
-    await sleep(2500);
+    await waitFor(`document.querySelector('[data-portal="owner"]')`, 'owner portal button');
+    await evalExpr(`document.querySelector('[data-portal="owner"]').click()`);
+    await waitFor(`document.querySelector('#login-form')`, 'login form');
+    await evalExpr(`(() => { const u=document.querySelector('#u'); const p=document.querySelector('#p'); u.value='owner'; u.dispatchEvent(new Event('input',{bubbles:true})); p.value='password123'; p.dispatchEvent(new Event('input',{bubbles:true})); })()`);
+    await evalExpr(`document.querySelector('#go').click()`);
+    await waitFor(`location.hash !== '#login' && !document.querySelector('#login-form')`, 'post-login navigation', 20000);
+    await sleep(1000);
 
     // Navigate to compliance
     await cdp.send('Page.navigate', { url: base + '/#compliance' });
-    await sleep(3000);
+    await waitFor(`document.body.innerText.includes('إعداد الامتثال') || document.querySelectorAll('.flow-step').length > 0`, 'compliance page', 20000);
+    await sleep(1000);
 
     const pageText = await evalExpr(`document.body.innerText`);
     assert.match(pageText || '', /إعداد الامتثال|خطوات إعداد الربط|بيئة التسجيل/);
 
-    const stepCount = await evalExpr(`document.querySelectorAll('.flow-step, .step-card, [data-step]').length`);
+    const stepCount = await evalExpr(`document.querySelectorAll('.flow-step').length`);
     assert.ok(Number(stepCount) >= 10, `expected >=10 steps, got ${stepCount}`);
 
     // Change env selection and save
     const hasEnvSelect = await evalExpr(`!!document.querySelector('#flow-env-select')`);
     assert.ok(hasEnvSelect, 'env select missing');
     await evalExpr(`(() => { const s=document.querySelector('#flow-env-select'); s.value='simulation'; s.dispatchEvent(new Event('change',{bubbles:true})); })()`);
-    await sleep(300);
-    const saveEnabled = await evalExpr(`!document.querySelector('#flow-env-save')?.disabled`);
-    assert.ok(saveEnabled, 'env save should be enabled');
+    await waitFor(`!document.querySelector('#flow-env-save')?.disabled`, 'env save enabled', 5000);
     await evalExpr(`document.querySelector('#flow-env-save')?.click()`);
-    await sleep(1500);
+    await waitFor(`/تم تعيين|محددة بالفعل/.test(document.querySelector('#flow-env-result')?.textContent || '')`, 'env save result', 15000);
     const resultText = await evalExpr(`document.querySelector('#flow-env-result')?.textContent || ''`);
-    assert.ok(/تم تعيين|محددة بالفعل|بيئة/.test(resultText), `unexpected env result: ${resultText}`);
+    assert.match(resultText, /تم تعيين|محددة بالفعل/, `unexpected env result: ${resultText}`);
 
-    const fatal = pageErrors.filter(e => /stored is not defined|ReferenceError|TypeError/.test(String(e)));
-    assert.deepEqual(fatal, [], `page errors: ${fatal.join(' | ')}`);
+    const fatalPage = pageErrors.filter(e => /stored is not defined|ReferenceError|TypeError|SyntaxError/.test(String(e)));
+    const fatalConsole = consoleErrors.filter(e => /stored is not defined|ReferenceError|TypeError|SyntaxError|Uncaught/.test(String(e)));
+    assert.deepEqual(fatalPage, [], `page errors: ${fatalPage.join(' | ')}`);
+    assert.deepEqual(fatalConsole, [], `console errors: ${fatalConsole.join(' | ')}`);
     console.log('PASS compliance-ui-browser-smoke');
   } finally {
     try { cdp?.close(); } catch {}
