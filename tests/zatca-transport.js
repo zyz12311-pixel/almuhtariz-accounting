@@ -108,3 +108,23 @@ assert.match(altRejected.reason,/صيغة CSR غير صالحة/,'يجب أن ي
 assert.equal(altRejected.errorCode,'INVALID_CSR','يجب أن يقرأ error_code البديل');
 
 console.log('نجحت اختبارات السجل الآمن ومعالجة HTTP 409 وصيغ الأخطاء البديلة');
+
+
+// Regression: official onboarding API may return an "errors" array rather than a top-level errorCode.
+import { requestOnboarding, OnboardingGatewayError } from '../server/zatca/transport.js';
+const onboardingErrors=[{code:'Missing-ComplianceSteps',message:'Required compliance documents have not passed'}];
+await assert.rejects(
+  requestOnboarding({environment:'simulation',stage:'compliance',otp:'123456',csr:'-----BEGIN CERTIFICATE REQUEST-----\\nTEST\\n-----END CERTIFICATE REQUEST-----',fetchImpl:async()=>({ok:false,status:409,json:async()=>({errors:onboardingErrors})})}),
+  err => err instanceof OnboardingGatewayError && err.httpStatus===409 && err.status===422
+    && err.details.zatcaErrorCode==='Missing-ComplianceSteps'
+    && err.details.zatcaValidationErrors.includes('Required compliance documents have not passed')
+    && /Required compliance documents/.test(err.message),
+  'Onboarding 409 should preserve official errors array and show its cause',
+);
+// Both nested details arrays and the plain official errors format must be supported.
+await assert.rejects(
+  requestOnboarding({environment:'simulation',stage:'compliance',otp:'123456',csr:'TEST',fetchImpl:async()=>({ok:false,status:400,json:async()=>({details:{validationErrors:[{message:'Invalid CSR identity'}]}})})}),
+  err => err instanceof OnboardingGatewayError && err.httpStatus===400
+    && err.details.zatcaValidationErrors.includes('Invalid CSR identity'),
+);
+console.log('PASS: official onboarding API errors array and nested details are preserved on 400/409');
