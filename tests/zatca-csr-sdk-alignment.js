@@ -1,4 +1,6 @@
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import * as asn1js from 'asn1js';
 import { generateKeyPairSync } from 'node:crypto';
 import { createZatcaCsr, verifyZatcaCsr } from '../server/zatca/csr.js';
 
@@ -80,3 +82,55 @@ assert.throws(
 );
 
 console.log('PASS: CSR SDK alignment — structure, fields, ASN.1, OID, extensions, signature, VAT-group TIN, and missing-data validation verified');
+
+
+// 8. Independent comparison against CSR emitted by the official ZATCA SDK R3.4.8
+// Command: java -jar Apps/zatca-einvoicing-sdk-238-R3.4.8.jar
+//   -csr -csrConfig Data/Input/csr-config-example-EN.properties -pem -sim
+// Fixture contains ONLY a public PKCS#10 CSR; no generated private key is committed.
+const sdkFixture = readFileSync(new URL('./fixtures/zatca-sdk-r3.4.8-sim-example-en.csr', import.meta.url), 'utf8');
+const sdkConfig = {
+  commonName: 'TST-886431145-399999999900003',
+  serialNumber: '1-TST|2-TST|3-ed22f1d8-e6a2-1118-9b58-d9a8f11e445f',
+  organizationIdentifier: '399999999900003',
+  organizationUnitName: 'Riyadh Branch',
+  organizationName: 'Maximum Speed Tech Supply LTD',
+  countryName: 'SA',
+  invoiceType: '1100',
+  location: 'RRRD2929',
+  industry: 'Supply activities',
+  template: 'PREZATCA-Code-Signing',
+};
+const sdkParsed = verifyZatcaCsr(sdkFixture, sdkConfig);
+const almuhtarizWithSdkData = createZatcaCsr({ privateKeyPem: pair.privateKey, config: sdkConfig });
+const almuhtarizParsed = verifyZatcaCsr(almuhtarizWithSdkData.csrPem, sdkConfig);
+assert.deepEqual(almuhtarizParsed.config, sdkParsed.config, 'SDK and Almuhtariz fields must match');
+function parsePemAsn1(csr) {
+  const der = Buffer.from(csr.replace(/-----BEGIN CERTIFICATE REQUEST-----|-----END CERTIFICATE REQUEST-----|\s/g, ''), 'base64');
+  const parsed = asn1js.fromBER(der);
+  assert.equal(parsed.offset, der.length);
+  return parsed.result;
+}
+function nodeShape(node) {
+  const children = node.valueBlock?.value;
+  return [node.idBlock.tagClass, node.idBlock.tagNumber,
+    Array.isArray(children) ? children.map(nodeShape) : null];
+}
+assert.deepEqual(nodeShape(parsePemAsn1(almuhtarizWithSdkData.csrPem)),
+  nodeShape(parsePemAsn1(sdkFixture)), 'PKCS#10 ASN.1 structure must match the SDK');
+function templateEncoding(csr) {
+  const info = parsePemAsn1(csr).valueBlock.value[0];
+  const attributes = info.valueBlock.value[3];
+  const extensionRequest = attributes.valueBlock.value[0];
+  const extensions = extensionRequest.valueBlock.value[1].valueBlock.value[0].valueBlock.value;
+  const template = extensions.find(ext => ext.valueBlock.value[0].getValue() === '1.3.6.1.4.1.311.20.2');
+  assert.ok(template, 'Certificate template extension must exist');
+  const decoded = asn1js.fromBER(template.valueBlock.value[1].getValue());
+  assert.ok(decoded.offset > 0);
+  return decoded.result.idBlock.tagNumber;
+}
+assert.equal(templateEncoding(sdkFixture), 12, 'SDK uses ASN.1 UTF8String for the template');
+assert.equal(templateEncoding(almuhtarizWithSdkData.csrPem), 12, 'Almuhtariz must use SDK UTF8String encoding');
+assert.throws(() => createZatcaCsr({ privateKeyPem: pair.privateKey, config: { ...sdkConfig, invoiceType: '0000' } }),
+  /جميعها صفر/);
+console.log('PASS: independent official SDK R3.4.8 CSR fixture matches Almuhtariz fields, ASN.1 structure and UTF8String certificate template');
