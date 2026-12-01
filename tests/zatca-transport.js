@@ -64,3 +64,47 @@ const production=createTransport({environment:'production',binarySecurityToken:'
 assert.equal((await production.submit({operation:'clearance',uuid:'test-uuid',invoiceHash:'test-hash',xml,officialValidation})).state,'blocked');
 assert.throws(()=>createTransport({environment:'invalid'}),/غير صالحة/);
 console.log('نجحت اختبارات تصنيف النقل الآمن: قبول وتحذيرات ورفض ومصادقة ومهلة وانقطاع');
+
+// --- اختبارات السجل الآمن ومعالجة HTTP 409 ---
+const logTransport=createTransport({
+  environment:'simulation',
+  binarySecurityToken:'local-test-token',
+  secret:'local-test-secret',
+  fetchImpl:async(url)=>{
+    const errorBody={errorCode:'DUPLICATE_INVOICE',errorMessage:'الفاتورة مكررة',validationResults:{errorMessages:[{message:'مكرر'}]}};
+    return {status:409,json:async()=>errorBody};
+  },
+});
+const conflict=await logTransport.submit({operation:'reporting',uuid:'test-uuid',invoiceHash:'test-hash',xml,officialValidation});
+assert.equal(conflict.state,'rejected','409 يجب أن يكون مرفوضاً');
+assert.equal(conflict.httpStatus,409,'httpStatus يجب أن يكون 409');
+assert.match(conflict.reason,/الفاتورة مكررة/,'يجب أن يظهر سبب الرفض من الهيئة');
+assert.equal(conflict.errorCode,'DUPLICATE_INVOICE','يجب أن يظهر رمز الخطأ من الهيئة');
+
+const log=logTransport.getConnectionLog();
+assert.equal(log.length,1,'يجب أن يكون هناك إدخال واحد في السجل');
+assert.equal(log[0].state,'rejected','حالة السجل يجب أن تكون مرفوض');
+assert.equal(log[0].httpStatus,409,'رمز الحالة في السجل يجب أن يكون 409');
+assert.equal(log[0].errorCode,'DUPLICATE_INVOICE','رمز الخطأ في السجل يجب أن يكون DUPLICATE_INVOICE');
+
+// التحقق من عدم وجود بيانات سرية في السجل
+const logJson=JSON.stringify(log);
+assert.ok(!logJson.includes('local-test-token'),'السجل لا يجب أن يحتوي على التوكن');
+assert.ok(!logJson.includes('local-test-secret'),'السجل لا يجب أن يحتوي على السر');
+assert.ok(!logJson.includes('Authorization'),'السجل لا يجب أن يحتوي على رأس التفويض');
+
+// اختبار قراءة صيغة خطأ بديلة (error_code / error_message)
+const altTransport=createTransport({
+  environment:'simulation',
+  binarySecurityToken:'local-test-token',
+  secret:'local-test-secret',
+  fetchImpl:async()=>{
+    return {status:400,json:async()=>({error_code:'INVALID_CSR',error_message:'صيغة CSR غير صالحة'})};
+  },
+});
+const altRejected=await altTransport.submit({operation:'reporting',uuid:'test-uuid',invoiceHash:'test-hash',xml,officialValidation});
+assert.equal(altRejected.state,'rejected');
+assert.match(altRejected.reason,/صيغة CSR غير صالحة/,'يجب أن يقرأ صيغة error_code/error_message');
+assert.equal(altRejected.errorCode,'INVALID_CSR','يجب أن يقرأ error_code البديل');
+
+console.log('نجحت اختبارات السجل الآمن ومعالجة HTTP 409 وصيغ الأخطاء البديلة');
