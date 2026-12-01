@@ -406,3 +406,25 @@ try {
 }
 
 console.log('\n=== All 18 integration tests passed! ===');
+console.log('\n=== Test 19: Production CSID response may have a new requestID ===');
+{
+  const complianceRequestID = '12345';
+  const productionRequestID = '67890';
+  const response = await requestOnboarding({
+    environment: 'production',
+    stage: 'production',
+    requestId: complianceRequestID,
+    credentials: { binarySecurityToken: 'compliance-token', secret: 'compliance-secret' },
+    fetchImpl: async (url, options) => {
+      assert.ok(url.endsWith('/production/csids'));
+      assert.equal(JSON.parse(options.body).compliance_request_id, complianceRequestID);
+      return new Response(JSON.stringify({
+        binarySecurityToken: 'production-token',
+        secret: 'production-secret',
+        requestID: productionRequestID,
+      }), { status: 200 });
+    },
+  });
+  assert.equal(response.requestID, productionRequestID, 'ZATCA returns its own production requestID');
+  console.log('✓ production requestID need not equal compliance requestID');
+}
