@@ -485,6 +485,17 @@ export async function renderCompliance({api,shell,esc,loadSignal}){
     } catch (error) { result.textContent = error.message; } finally { if (btn.isConnected) btn.disabled = false; }
   };
 
+  // Authority diagnostics originate from the server's sanitized error response.
+  const formatAuthorityError=error=>{
+    const details=error?.details||{};
+    const parts=[];
+    if(details.zatcaErrorCode)parts.push('ZATCA: '+details.zatcaErrorCode);
+    if(details.zatcaErrorMessage)parts.push(details.zatcaErrorMessage);
+    if(Array.isArray(details.zatcaValidationErrors)&&details.zatcaValidationErrors.length)parts.push('تفاصيل الرفض: '+details.zatcaValidationErrors.join('؛ '));
+    const message=parts.length?parts.join(' — '):(error?.message||'فشل الطلب');
+    return message+(Number.isInteger(error?.httpStatus)?' (HTTP '+error.httpStatus+')':'');
+  };
+
   // CSID request helpers
   const submitCsid=async(button,path,body,pending,success)=>{
     const result=document.querySelector('#compliance-csid-result');
@@ -498,7 +509,7 @@ export async function renderCompliance({api,shell,esc,loadSignal}){
     } catch(error) {
       result.textContent=signal.aborted
         ? 'انتهت مهلة انتظار النتيجة. راجع حالة الشهادة قبل إعادة الطلب'
-        : error.message;
+        : formatAuthorityError(error);
       button.disabled=false;
       return;
     }
@@ -753,7 +764,7 @@ export async function renderCompliance({api,shell,esc,loadSignal}){
       } catch (error) {
         result = document.querySelector('#flow-cert-result');
         if (result) {
-          result.textContent = error.message;
+          result.textContent = formatAuthorityError(error);
           result.className = 'hint error';
         }
         flowCertRequest.disabled = false;
@@ -777,7 +788,7 @@ export async function renderCompliance({api,shell,esc,loadSignal}){
       } catch (error) {
         result = document.querySelector('#flow-cert-result');
         if (result) {
-          result.textContent = error.message;
+          result.textContent = formatAuthorityError(error);
           result.className = 'hint error';
         }
       } finally {
@@ -793,7 +804,7 @@ export async function renderCompliance({api,shell,esc,loadSignal}){
       let result = document.querySelector('#flow-cert-result');
       flowCertGetCsid.disabled = true; result.textContent = 'جاري الحصول على CSID...';
       try {
-        const outcome = await api('compliance/csid/compliance', {method:'POST', body:{}});
+        const outcome = await api('compliance/certificate/request', {method:'POST', body:{}});
         await renderCompliance({api,shell,esc});
         result = document.querySelector('#flow-cert-result');
         if (result) {
@@ -803,7 +814,7 @@ export async function renderCompliance({api,shell,esc,loadSignal}){
       } catch (error) {
         result = document.querySelector('#flow-cert-result');
         if (result) {
-          result.textContent = error.message;
+          result.textContent = formatAuthorityError(error);
           result.className = 'hint error';
         }
         flowCertGetCsid.disabled = false;
