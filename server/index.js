@@ -1659,8 +1659,8 @@ const environment = await getOnboardingEnvironment(db, releaseEnvironment);
   // Authority messages are untrusted: do not echo credentials or six-digit OTPs to the browser.
   const safeAuthorityText=value=>String(value??'')
     .replace(/-----BEGIN [^-]*PRIVATE KEY-----[\s\S]*?(?:-----END [^-]*PRIVATE KEY-----|$)/gi,'[REDACTED]')
-    .replace(/\b(otp|secret|binarySecurityToken|privateKey|accessToken|authorization|password)\b\s*[:=]\s*(?:"[^"]*"|'[^']*'|[^\s,;]+)/gi,'$1=[REDACTED]')
     .replace(/\b(?:Bearer|Basic)\s+[A-Za-z0-9+/_=-]{8,}/gi,'[REDACTED]')
+    .replace(/\b(otp|secret|binarySecurityToken|privateKey|accessToken|authorization|password)\b\s*[:=]\s*(?:"[^"]*"|'[^']*'|[^\s,;]+)/gi,'$1=[REDACTED]')
     .replace(/\b\d{6}\b/g,'[REDACTED]')
     .replace(/[A-Za-z0-9+/_=-]{96,}/g,'[REDACTED]')
     .slice(0,1200);
