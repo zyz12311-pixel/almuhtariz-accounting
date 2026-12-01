@@ -963,15 +963,54 @@ export async function renderCompliance({api,shell,esc,loadSignal}){
     return FLOW_STEPS.map(step => {
       const stepData = flowState.details?.[step.key] || {};
       let statusClass = 'pending';
-      let statusText = 'معلق';
+      let statusText = 'غير مهيأة';
       let actionHtml = '';
 
+      // Determine step status based on actual state
       if (step.id < flowState.step) {
         statusClass = 'completed';
         statusText = 'مكتمل';
       } else if (step.id === flowState.step) {
         statusClass = 'current';
-        statusText = 'الحالي';
+        // Check if there are errors for this step (data missing)
+        const stepErrors = flowState.errors.filter(e => isErrorForStep(e, step.id));
+        if (stepErrors.length > 0) {
+          statusText = 'بيانات ناقصة';
+          statusClass = 'current';
+        } else {
+          statusText = 'الحالي';
+        }
+      }
+
+      // Check for authority rejection in this step
+      const stepRejection = stepData.rejection || stepData.error;
+      if (stepRejection && step.id >= flowState.step) {
+        statusText = 'رفض الهيئة';
+        statusClass = 'rejected';
+      }
+
+      // Check for in-progress state
+      if (stepData.status === 'requested' || stepData.status === 'sending' || stepData.status === 'in_progress') {
+        statusText = 'جاري تنفيذ الطلب';
+        statusClass = 'current';
+      }
+
+      // Check for local success (verified locally but not yet accepted by authority)
+      if (stepData.status === 'verified' || stepData.status === 'local_success') {
+        statusText = 'تم التحقق محليًا';
+        statusClass = 'completed';
+      }
+
+      // Check for authority acceptance
+      if (stepData.status === 'accepted' || stepData.status === 'active') {
+        statusText = 'مقبول لدى الهيئة';
+        statusClass = 'completed';
+      }
+
+      // Check for registration complete
+      if (step.id === 10 && flowState.step === 10 && flowState.ready) {
+        statusText = 'شهادة الإنتاج محفوظة';
+        statusClass = 'completed';
       }
 
       if (step.id === 1) {
@@ -1143,7 +1182,9 @@ export async function renderCompliance({api,shell,esc,loadSignal}){
           </div>
           <div class="flow-step-content" ${step.id > flowState.step ? 'hidden' : ''}>
             ${actionHtml}
+            ${stepRejection ? `<div class="flow-rejection" role="alert"><strong>رفض الهيئة:</strong><span>${esc(typeof stepRejection === 'string' ? stepRejection : (stepRejection.errorMessage || stepRejection.message || JSON.stringify(stepRejection)))}</span>${stepRejection.errorCode ? `<code>${esc(stepRejection.errorCode)}</code>` : ''}</div>` : ''}
             ${flowState.errors.filter(e => isErrorForStep(e, step.id)).map(e => `<p class="flow-error">${esc(e)}</p>`).join('')}
+            ${stepErrors.length > 0 && step.id === flowState.step ? `<div class="flow-missing-fields"><strong>الخانات المطلوبة:</strong><ul>${stepErrors.map(e => `<li>${esc(e)}</li>`).join('')}</ul></div>` : ''}
           </div>
         </article>
       `;
