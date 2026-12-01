@@ -67,7 +67,12 @@ function updatePosPrice(row){
 async function api(p, o = {}) {
   const r = await fetch('/api/' + p, { method: o.method || 'GET', headers: o.body ? { 'content-type': 'application/json' } : {}, body: o.body ? JSON.stringify(o.body) : undefined, signal: o.signal });
   const t = await r.text(); let j; try { j = JSON.parse(t); } catch { j = { error: t }; }
-  if (!r.ok) throw new Error(j.error || 'خطأ');
+  if (!r.ok) {
+    const error = new Error(j.error || 'خطأ');
+    if (j.details && typeof j.details === 'object' && !Array.isArray(j.details)) error.details = j.details;
+    if (Number.isInteger(j.httpStatus)) error.httpStatus = j.httpStatus;
+    throw error;
+  }
   return j;
 }
 const msg = (t, ok) => { const m = $('#msg'); if (m) { m.className = 'msg' + (ok ? ' ok' : ''); m.textContent = t; m.hidden = !t; } };

@@ -128,3 +128,23 @@ await assert.rejects(
     && err.details.zatcaValidationErrors.includes('Invalid CSR identity'),
 );
 console.log('PASS: official onboarding API errors array and nested details are preserved on 400/409');
+
+
+// Authority responses are untrusted and may echo a submitted OTP or an Authorization header.
+const echoedSecretTransport=createTransport({
+  environment:'simulation',
+  binarySecurityToken:'local-test-token',
+  secret:'local-test-secret',
+  fetchImpl:async()=>({status:409,json:async()=>({
+    errorCode:'INVALID_OTP',
+    errorMessage:'OTP=654321 Authorization: Basic dGVzdHNlY3JldA==',
+  })}),
+});
+await echoedSecretTransport.submit({operation:'reporting',uuid:'test-uuid',invoiceHash:'test-hash',xml,officialValidation});
+const echoedLog=JSON.stringify(echoedSecretTransport.getConnectionLog());
+assert.ok(!echoedLog.includes('654321'),'Authority-echoed OTP must not enter diagnostic logs');
+assert.ok(!echoedLog.includes('dGVzdHNlY3JldA=='),'Authority-echoed Basic credential must not enter diagnostic logs');
+const diagnosticCopy=echoedSecretTransport.getConnectionLog();
+diagnosticCopy[0].errorMessage='mutated externally';
+assert.ok(!JSON.stringify(echoedSecretTransport.getConnectionLog()).includes('mutated externally'),'Public log read cannot mutate stored log records');
+console.log('PASS: authority-echoed OTP and credentials are redacted from transport logs');

@@ -963,31 +963,25 @@ route('POST','/api/compliance/certificate/migrate',async()=>{
     };
   },{owner:true});
 
+  // Both onboarding entry points use the same context validation and certificate request.
   route('POST','/api/compliance/csid/compliance',async({body,user})=>{
     if(user.role!=='owner')throw new HttpError(403,'إدارة CSID للمالك فقط');
     const profile=issuerProfile();
     if(!profile)throw new HttpError(409,'أنشئ ملف وحدة الإصدار المحلي أولاً');
-    if(profile.registration_status === 'registered')throw new HttpError(409,'الوحدة مسجلة بالفعل؛ لا يمكن طلب CSID الامتثال مجدداً');
+    if(profile.registration_status==='registered')throw new HttpError(409,'الوحدة مسجلة بالفعل؛ لا يمكن طلب CSID الامتثال مجدداً');
     if(typeof body.otp!=='string'||!/^\d{6}$/.test(body.otp))throw new HttpError(400,'رمز الربط يجب أن يتكون من ستة أرقام');
     const csr=db.prepare("SELECT value FROM compliance_state WHERE key='csr_pem'").get()?.value;
     if(!csr)throw new HttpError(409,'أنشئ CSR قبل طلب شهادة الامتثال');
     const issuerKey=await getIssuerKeyStatus(complianceSecretStore,profile.local_id);
     if(issuerKey?.state!=='generated')throw new HttpError(409,'مفتاح وحدة الإصدار غير مهيأ');
-
-    if(!profile.company_vat_matches||!complianceSecretStore)throw new HttpError(409,'بيانات الوحدة أو مخزن الاعتماد غير مهيأ');
+    if(!profile.company_vat_matches||!complianceSecretStore)throw new HttpError(409,'بيانات الوحدة أو مخزن الاعتماد غير مهيأة');
     return onboardingExclusive(async()=>{
       if(complianceValue('csid_compliance'))throw new HttpError(409,'شهادة الامتثال موجودة بالفعل');
-      const environment=onboardingEnvironment();
-      // Use shared function
-      return requestComplianceCsid({
-        profile,
-        otp: body.otp,
-        csrPem: csr,
-        db,
-        complianceSecretStore,
-        releaseEnvironment,
-        saveNewOnboardingCredential
-      });
+      const environment=await getOnboardingEnvironment(db,releaseEnvironment);
+      const csrFingerprint=db.prepare("SELECT value FROM compliance_state WHERE key='csr_fingerprint'").get()?.value||'';
+      if(!csrFingerprint)throw new HttpError(409,'بصمة CSR غير متاحة؛ أعد التحقق من طلب CSR');
+      otpMemoryStore.set(user.id,{code:body.otp,environment,entered_at:new Date().toISOString(),profileLocalId:profile.local_id,vat:profile.company_vat_number,csrFingerprint});
+      return _requestComplianceCertificate({profile,user});
     });
   },{owner:true,external:true});
 
@@ -1418,13 +1412,8 @@ const environment = await getOnboardingEnvironment(db, releaseEnvironment);
     return {ok:true,message:'تم حفظ رمز OTP. يمكنك الآن طلب شهادة الامتثال.'};
   }),{owner:true,external:true});
 
-  // Step 7: Request compliance certificate (CSID compliance) - USE ORIGINAL ENDPOINT LOGIC
-  route('POST','/api/compliance/certificate/request',({body,user})=>onboardingExclusive(async()=>{
-    if(user.role!=='owner')throw new HttpError(403,'للمالك فقط');
-    const profile=issuerProfile();
-    if(!profile)throw new HttpError(409,'أنشئ ملف وحدة الإصدار المحلي أولاً');
-    if(!profile.company_vat_matches)throw new HttpError(409,'الرقم الضريبي لا يطابق ملف وحدة الإصدار');
-
+  // Shared certificate request path: both endpoints are guarded by onboardingExclusive.
+  async function _requestComplianceCertificate({profile,user}){
     // Read OTP from in-memory store (not database)
     const otpData = otpMemoryStore.get(user.id);
     if(!otpData)throw new HttpError(409,'يجب إدخال رمز OTP أولاً');
@@ -1439,7 +1428,7 @@ const environment = await getOnboardingEnvironment(db, releaseEnvironment);
       otpMemoryStore.delete(user.id);
       throw new HttpError(409,'رمز OTP لا يطابق بيئة التسجيل الحالية. أدخل رمزاً جديداً من بوابة فاتورة.');
     }
-    if(otpData.profileLocalId && otpData.profileLocalId !== profile.local_id){
+    if(otpData.profileLocalId !== profile.local_id){
       otpMemoryStore.delete(user.id);
       throw new HttpError(409,'رمز OTP لا يطابق وحدة الإصدار الحالية. أدخل رمزاً جديداً.');
     }
@@ -1448,7 +1437,7 @@ const environment = await getOnboardingEnvironment(db, releaseEnvironment);
       otpMemoryStore.delete(user.id);
       throw new HttpError(409, 'تم تغيير CSR بعد إدخال OTP أو بصمته غير متاحة. أدخل رمز OTP جديداً.');
     }
-    if (otpData.vat && otpData.vat !== profile.company_vat_number) {
+    if (otpData.vat !== profile.company_vat_number) {
       otpMemoryStore.delete(user.id);
       throw new HttpError(409, 'رمز OTP لا يطابق هوية المنشأة الحالية. أدخل رمزاً جديداً.');
     }
@@ -1480,6 +1469,13 @@ const environment = await getOnboardingEnvironment(db, releaseEnvironment);
       releaseEnvironment,
       saveNewOnboardingCredential
     });
+  }
+  route('POST','/api/compliance/certificate/request',({user})=>onboardingExclusive(async()=>{
+    if(user.role!=='owner')throw new HttpError(403,'للمالك فقط');
+    const profile=issuerProfile();
+    if(!profile)throw new HttpError(409,'أنشئ ملف وحدة الإصدار المحلي أولاً');
+    if(!profile.company_vat_matches)throw new HttpError(409,'الرقم الضريبي لا يطابق ملف وحدة الإصدار');
+    return _requestComplianceCertificate({profile,user});
   }),{owner:true,external:true});
 
   // Step 8: Run 6 official compliance document checks using requestOnboarding
@@ -1660,6 +1656,15 @@ const environment = await getOnboardingEnvironment(db, releaseEnvironment);
     fs.writeFileSync(licensePath, JSON.stringify(body)); return lic();
   }, { owner: true });
 
+  // Authority messages are untrusted: do not echo credentials or six-digit OTPs to the browser.
+  const safeAuthorityText=value=>String(value??'')
+    .replace(/-----BEGIN [^-]*PRIVATE KEY-----[\s\S]*?(?:-----END [^-]*PRIVATE KEY-----|$)/gi,'[REDACTED]')
+    .replace(/\b(?:Bearer|Basic)\s+[A-Za-z0-9+/_=-]{8,}/gi,'[REDACTED]')
+    .replace(/\b(otp|secret|binarySecurityToken|privateKey|accessToken|authorization|password)\b\s*[:=]\s*(?:"[^"]*"|'[^']*'|[^\s,;]+)/gi,'$1=[REDACTED]')
+    .replace(/\b\d{6}\b/g,'[REDACTED]')
+    .replace(/[A-Za-z0-9+/_=-]{96,}/g,'[REDACTED]')
+    .slice(0,1200);
+
   // ---------- المعالج العام ----------
   const handler = async (req, res) => {
     const send = (st, body, type = 'application/json', h = {}) => { res.writeHead(st, { 'Content-Type': type, 'X-Content-Type-Options': 'nosniff', 'Cache-Control': 'no-store', 'Connection': 'close', ...h }); res.end(body); };
@@ -1701,7 +1706,18 @@ const environment = await getOnboardingEnvironment(db, releaseEnvironment);
     } catch (e) {
       if(res.headersSent){res.destroy();return;}
       const st = e.status || 400;
-      send(st, JSON.stringify({ error: st >= 500 && !(e instanceof OnboardingGatewayError) ? 'خطأ داخلي' : e.message }));
+      const errorBody={error:st>=500&&!(e instanceof OnboardingGatewayError)?'خطأ داخلي':e instanceof OnboardingGatewayError?safeAuthorityText(e.message):e.message};
+      if(e instanceof OnboardingGatewayError&&e.details){
+        const details=e.details, safeDetails={};
+        if(typeof details.zatcaErrorCode==='string'&&/^[A-Za-z][A-Za-z0-9_.-]{0,79}$/.test(details.zatcaErrorCode))safeDetails.zatcaErrorCode=details.zatcaErrorCode;
+        if(typeof details.zatcaErrorMessage==='string')safeDetails.zatcaErrorMessage=safeAuthorityText(details.zatcaErrorMessage);
+        if(Array.isArray(details.zatcaValidationErrors))safeDetails.zatcaValidationErrors=details.zatcaValidationErrors.slice(0,10).map(safeAuthorityText);
+        if(Array.isArray(details.zatcaWarningMessages))safeDetails.zatcaWarningMessages=details.zatcaWarningMessages.slice(0,10).map(safeAuthorityText);
+        if(typeof details.stage==='string'&&['compliance','check','production','renewal'].includes(details.stage))safeDetails.stage=details.stage;
+        if(Object.keys(safeDetails).length)errorBody.details=safeDetails;
+        if(Number.isInteger(details.httpStatus)&&details.httpStatus>=100&&details.httpStatus<=599)errorBody.httpStatus=details.httpStatus;
+      }
+      send(st,JSON.stringify(errorBody));
     }
   };
   const server = tls ? https.createServer(tls, handler) : http.createServer(handler);

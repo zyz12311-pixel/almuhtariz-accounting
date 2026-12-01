@@ -351,11 +351,28 @@ async function runIntegrationTest() {
     assert.ok(!otpData || !JSON.parse(otpData).code, 'OTP should not be stored in database');
     console.log('✓ OTP not persisted to database');
 
-    // Step 3: Request compliance certificate - mock ZATCA response
-    console.log('\n3. Requesting compliance certificate (mocking ZATCA)...');
+    // Step 3: Official rejection must preserve code/status while redacting secret echoes.
+    setupMockFetch([new Response(JSON.stringify({
+      errors:[{code:'INVALID_OTP',message:'OTP=123456 Authorization: Basic dGVzdHNlY3JldA=='}],
+      validationResults:{errorMessages:[{message:'Rejected OTP=123456'}]},
+    }),{status:400})]);
+    res = await postJson(`${baseUrl}/api/compliance/certificate/request`, {});
+    restoreFetch();
+    assert.equal(res.status,422,'Authority 400 must map to actionable onboarding rejection');
+    assert.equal(res.data.httpStatus,400,'Preserve original authority status');
+    assert.equal(res.data.details?.zatcaErrorCode,'INVALID_OTP');
+    assert.ok(res.data.details?.zatcaValidationErrors?.length,'Expose structured authority validation errors');
+    assert.ok(!JSON.stringify(res.data).includes('123456'),'Never return submitted OTP in gateway errors');
+    assert.ok(!JSON.stringify(res.data).includes('dGVzdHNlY3JldA=='),'Never return echoed Authorization credentials');
+    assert.equal(db.prepare("SELECT value FROM compliance_state WHERE key='csid_compliance'").get(),undefined,'Rejection must not save CSID');
+
+    // Step 3b: Re-enter OTP; the alternate certificate route uses the same lifecycle.
+    res = await postJson(`${baseUrl}/api/compliance/otp/verify`,{otp:'654321'});
+    assert.equal(res.status,200);
+    console.log('\n3. Requesting compliance certificate via legacy CSID endpoint (mocking ZATCA)...');
     setupMockFetch([createComplianceCertificateResponse(testCertPem, 12345)]);
 
-    res = await postJson(`${baseUrl}/api/compliance/certificate/request`, {});
+    res = await postJson(`${baseUrl}/api/compliance/csid/compliance`, {otp:'654321'});
     restoreFetch();
     assert.equal(res.status, 200, `Expected 200, got ${res.status}: ${JSON.stringify(res.data)}`);
     assert.ok(res.data.csid, 'Should return CSID');
