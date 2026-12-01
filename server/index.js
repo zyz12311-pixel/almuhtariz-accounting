@@ -329,8 +329,9 @@ export function createApp({ dbFile, licensePath, tls, complianceIssuance = null,
       defaultUnitName = overrides.organizationUnitName || company.branch_name || company.name_ar || '';
     }
     const defaultIndustry = String(company.activity || '');
-    if (requireIndustry && !defaultIndustry) {
-      throw new HttpError(409, 'النشاط التجاري غير معرف؛ حدّث نشاط المنشأة قبل إنشاء CSR');
+    const resolvedIndustry = String(overrides.industry || defaultIndustry).trim();
+    if (requireIndustry && !resolvedIndustry) {
+      throw new HttpError(409, 'النشاط التجاري غير معرف؛ حدّث نشاط المنشأة أو أرسله في حقل industry قبل إنشاء CSR');
     }
     const defaultLocation = [company.city, company.district, company.street, company.building_number].filter(Boolean).join(', ');
     return {
@@ -342,7 +343,7 @@ export function createApp({ dbFile, licensePath, tls, complianceIssuance = null,
       countryName: overrides.countryName || 'SA',
       invoiceType: overrides.invoiceType || '1100',
       location: overrides.location || defaultLocation,
-      industry: overrides.industry || defaultIndustry,
+      industry: resolvedIndustry,
       template: overrides.template || (onboardingEnvironment() === 'production' ? 'ZATCA-Code-Signing' : 'PREZATCA-Code-Signing'),
     };
   }
