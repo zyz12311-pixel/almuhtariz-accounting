@@ -1,6 +1,6 @@
 // الإعدادات الافتراضية. كل شيء هنا قابل للتعديل من شاشة الإعدادات.
 export const DEFAULTS = {
-  company: { name_ar: '', name_en: '', vat_number: '', cr_number: '', address: '', phone: '', email: '', logo: '', activity: '', street: '', building_number: '', district: '', city: '', postal_code: '', country_code: 'SA', seller_id_scheme: 'CRN', seller_id: '' },
+  company: { name_ar: '', name_en: '', vat_number: '', cr_number: '', address: '', phone: '', email: '', logo: '', activity: '', business_activity: '', street: '', building_number: '', district: '', city: '', postal_code: '', country_code: 'SA', seller_id_scheme: 'CRN', seller_id: '' },
   compliance: { mode:'development' },
   pos_control: {require_shift:false},
   pos_scale: {mode:'off',prefix:'20'},

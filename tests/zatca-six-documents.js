@@ -207,6 +207,7 @@ async function main() {
   ok('الإعداد الأول وتسجيل الدخول كمالك');
 
   await call('PUT', '/api/settings/company', {
+    business_activity: 'Retail',
     vat_number: '300000000000003',
     cr_number: '1234567890',
     street: 'شارع الاختبار',

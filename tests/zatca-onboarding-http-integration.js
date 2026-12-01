@@ -46,7 +46,8 @@ async function setup() {
     district: 'حي الاختبار',
     city: 'الرياض',
     postal_code: '12345',
-    country_code: 'SA'
+    country_code: 'SA',
+    activity: 'trade'
   };
   db.prepare("INSERT INTO settings(key,value) VALUES('company',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value").run(JSON.stringify(company));
 
@@ -246,10 +247,10 @@ function restoreFetch() {
   globalThis.fetch = originalFetch;
 }
 
-async function postJson(url, body) {
+async function postJson(url, body, method = 'POST', cookie = cookies) {
   const res = await fetch(url, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json', Cookie: cookies },
+    method,
+    headers: { 'Content-Type': 'application/json', Cookie: cookie },
     body: JSON.stringify(body),
   });
   const data = await res.json();
@@ -326,7 +327,7 @@ function teardownMockSdk() {
 }
 
 async function runIntegrationTest() {
-  const { db, complianceSecretStore, profile, csrPem, fingerprint, privateKey, testCertPem } = await setup();
+  const { db, complianceSecretStore, profile, testCertPem } = await setup();
   setupMockSdk();
 
   try {
@@ -336,7 +337,44 @@ async function runIntegrationTest() {
     console.log('\n1. Checking initial flow status...');
     let status = await getJson(`${baseUrl}/api/compliance/flow/status`);
     assert.equal(status.status, 200);
-    assert.equal(status.data.step, 6); // Should be at step 6 (OTP entry) after environment + CSR
+    assert.equal(status.data.step, 2);
+    assert.equal(status.data.details.company.business_activity, '');
+
+    const settingsUrl = `${baseUrl}/api/settings/company`;
+    const generateUrl = `${baseUrl}/api/compliance/csr/generate`;
+    const certificateUrl = `${baseUrl}/api/compliance/certificate/request`;
+    const legacyCertificateUrl = `${baseUrl}/api/compliance/csid/compliance`;
+    assert.equal((await postJson(generateUrl, {industry:'Retail'})).status, 409);
+    assert.match((await postJson(certificateUrl, {industry:'Retail'})).data.error, /النشاط التجاري/);
+    assert.match((await postJson(legacyCertificateUrl, {otp:'123456',industry:'Retail'})).data.error, /النشاط التجاري/);
+
+    db.prepare("INSERT INTO users(username,pass,role) VALUES('clerk',?,'accountant')").run(hashPass('password123'));
+    const login = await fetch(`${baseUrl}/api/login`, {
+      method:'POST', headers:{'Content-Type':'application/json'},
+      body:JSON.stringify({username:'clerk',password:'password123',portal:'accountant'}),
+    });
+    assert.equal(login.status, 200);
+    assert.equal((await postJson(settingsUrl, {business_activity:'Retail'}, 'PUT', login.headers.get('set-cookie'))).status, 403);
+    for (const business_activity of ['   ', 42, 'Retail\nServices', 'x'.repeat(257)]) {
+      assert.equal((await postJson(settingsUrl, {business_activity}, 'PUT')).status, 400);
+    }
+    const saved = await postJson(settingsUrl, {business_activity:'  تجارة التجزئة  '}, 'PUT');
+    assert.equal(saved.status, 200);
+    assert.equal(saved.data.business_activity, 'تجارة التجزئة');
+    assert.equal(saved.data.activity, 'trade');
+    assert.equal((await getJson(`${baseUrl}/api/compliance/status`)).data.company.business_activity, 'تجارة التجزئة');
+    status = await getJson(`${baseUrl}/api/compliance/flow/status`);
+    assert.equal(status.data.details.company.business_activity, 'تجارة التجزئة');
+    assert.equal(status.data.step, 5);
+    assert.match((await postJson(certificateUrl, {})).data.error, /احذف CSR/);
+    assert.match((await postJson(legacyCertificateUrl, {otp:'123456'})).data.error, /احذف CSR/);
+    assert.equal((await postJson(`${baseUrl}/api/compliance/csr/delete`, {})).status, 200);
+    const generated = await postJson(generateUrl, {industry:'bypass'});
+    assert.equal(generated.status, 200, JSON.stringify(generated.data));
+    const verified = await postJson(`${baseUrl}/api/compliance/csr/verify`, {csrPem:generated.data.csrPem});
+    assert.equal(verified.data.san?.['2.5.4.15'], 'تجارة التجزئة');
+    status = await getJson(`${baseUrl}/api/compliance/flow/status`);
+    assert.equal(status.data.step, 6);
     console.log('✓ Step 6 (OTP entry) is current');
 
     // Step 2: Enter OTP - should NOT store OTP in database
@@ -383,6 +421,13 @@ async function runIntegrationTest() {
     status = await getJson(`${baseUrl}/api/compliance/flow/status`);
     assert.equal(status.status, 200);
     assert.ok(status.data.step >= 7);
+    assert.equal((await postJson(settingsUrl, {business_activity:'خدمات'}, 'PUT')).status, 200);
+    const certified = await getJson(`${baseUrl}/api/compliance/status`);
+    assert.equal(certified.data.csr_regeneration_required, false);
+    assert.equal(certified.data.csr_pem, generated.data.csrPem);
+    assert.equal((await postJson(generateUrl, {})).status, 409);
+    assert.equal((await postJson(`${baseUrl}/api/compliance/csr/delete`, {})).status, 409);
+    assert.equal((await getJson(`${baseUrl}/api/compliance/flow/status`)).data.details.complianceCsid.csid, res.data.csid.csid);
     console.log('✓ Step advanced to 7 or higher (compliance CSID obtained)');
 
     // Step 5: Run compliance checks - mock ZATCA responses for all 6 documents

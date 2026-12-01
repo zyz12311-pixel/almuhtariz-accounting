@@ -16,6 +16,7 @@ import { DEFAULTS } from './defaults.js';
 import { profileKey, validatePrintSettings, validateCompany } from './printing.js';
 import { tx } from './db.js';
 import { validateIdentity } from './compliance.js';
+import { verifyZatcaCsr } from './zatca/csr.js';
 import { calculateLines } from './money.js';
 import { appendAudit } from './audit.js';
 import {maintenance} from './maintenance.js';
@@ -107,6 +108,7 @@ export function createApp({ dbFile, licensePath, tls, complianceIssuance = null,
       issuer_matches:Boolean(issuerId&&stored.issuer_id===issuerId),
       has_private_key:Boolean(stored.private_key_pem),
       has_certificate:Boolean(stored.certificate_pem),
+      has_onboarding_credential:Boolean(stored.compliance_credential || stored.production_credential),
       certificate_expires_at,
       revoked:stored.certificate_revoked===true,
       revocation_type:stored.revocation_type||null,
@@ -313,8 +315,30 @@ export function createApp({ dbFile, licensePath, tls, complianceIssuance = null,
     }
   }
 
+  const savedBusinessActivity = company => typeof company.business_activity === 'string' ? company.business_activity.trim() : '';
+  const businessActivityRequired = 'احفظ النشاط التجاري في الخطوة الثانية قبل متابعة الربط';
+  const staleCsrMessage = 'نشاط CSR الحالي لا يطابق النشاط التجاري المحفوظ. احذف CSR وأعد إنشاءه قبل طلب الشهادة.';
+  const hasIssuedCertificate = (profile, stored) => profile?.registration_status === 'registered' ||
+    Boolean(stored.has_certificate || stored.has_onboarding_credential ||
+      complianceValue('csid_compliance') || complianceValue('csid_production'));
+
+  function csrNeedsRegeneration(csrPem, activity) {
+    if (!csrPem || !activity) return false;
+    try {
+      return verifyZatcaCsr(csrPem).san['2.5.4.15'] !== activity;
+    } catch {
+      return true;
+    }
+  }
+
+  function requireSavedCsrActivity(csrPem) {
+    const activity = savedBusinessActivity(getSetting(db,'company'));
+    if (!activity) throw new HttpError(409, businessActivityRequired);
+    if (csrNeedsRegeneration(csrPem, activity)) throw new HttpError(409, staleCsrMessage);
+  }
+
   // ---------- CSR configuration (unified field sources) ----------
-  function buildCsrConfig(company, profile, overrides = {}, { requireIndustry = true } = {}) {
+  function buildCsrConfig(company, profile, overrides = {}) {
     const vat = String(company.vat_number || '');
     const isVatGroup = vat.length >= 11 && vat[10] === '1';
     const organizationName = String(overrides.organizationName || company.name_ar || '').trim();
@@ -333,11 +357,8 @@ export function createApp({ dbFile, licensePath, tls, complianceIssuance = null,
     } else {
       defaultUnitName = overrides.organizationUnitName || company.branch_name || company.name_ar || '';
     }
-    const defaultIndustry = String(company.activity || '');
-    const resolvedIndustry = String(overrides.industry || defaultIndustry).trim();
-    if (requireIndustry && !resolvedIndustry) {
-      throw new HttpError(409, 'النشاط التجاري غير معرف؛ حدّث نشاط المنشأة أو أرسله في حقل industry قبل إنشاء CSR');
-    }
+    const resolvedIndustry = savedBusinessActivity(company);
+    if (!resolvedIndustry) throw new HttpError(409, businessActivityRequired);
     const defaultLocation = [company.city, company.district, company.street, company.building_number].filter(Boolean).join(', ');
     return {
       commonName: overrides.commonName || defaultCommonName,
@@ -516,6 +537,7 @@ export function createApp({ dbFile, licensePath, tls, complianceIssuance = null,
       }
     }
     if (params.g === 'company') {
+      if (Object.hasOwn(body,'business_activity') && onboardingBusy()) throw new HttpError(409,'يوجد طلب ربط قيد التنفيذ');
       const old=getSetting(db,'company');if(Object.hasOwn(body,'vat_number')&&old.vat_number!==body.vat_number&&db.prepare("SELECT 1 FROM invoices WHERE status='issued' LIMIT 1").get())throw new HttpError(409,'لا يمكن تغيير هوية المنشأة الضريبية بعد إصدار المستندات');
       setSetting(db, 'company', { ...getSetting(db,'company'), ...validateCompany(body) });
     } else if (params.g === 'invoice' || params.g === 'invoice_pos') {
@@ -746,7 +768,7 @@ export function createApp({ dbFile, licensePath, tls, complianceIssuance = null,
     return {
       mode:getSetting(db,'compliance').mode,
       seller_errors:validateIdentity(company),
-      company:{name_ar:company.name_ar,vat_number:company.vat_number},
+      company:{name_ar:company.name_ar,vat_number:company.vat_number,business_activity:savedBusinessActivity(company)},
       ...jobs.auditStatus(db),
       production_ready:false,
       official_sdk_validated:false,
@@ -767,6 +789,7 @@ export function createApp({ dbFile, licensePath, tls, complianceIssuance = null,
       blocked:counts.blocked||0,
       acceptance:complianceAcceptance(),
       csr_generated:Boolean(csrPem),
+      csr_regeneration_required:!hasIssuedCertificate(issuer, stored) && csrNeedsRegeneration(csrPem, savedBusinessActivity(company)),
       csr_pem:csrPem||null,
       csr_fingerprint:csrFingerprint||null,
       remaining:['تسجيل هوية EGS الرسمية والتحقق من قواعد الهيئة','إنشاء CSR وتهيئة الشهادة عبر مسار آمن','تشغيل اختبارات القبول الستة عشر وإرفاق أدلتها','اعتماد متطلبات الهيئة قبل تفعيل أي بيئة خارج التطوير'],
@@ -1135,30 +1158,36 @@ route('POST','/api/compliance/certificate/migrate',async()=>{
 
 
 
-  route('POST','/api/compliance/csr/generate',async({body,user})=>{
+  route('POST','/api/compliance/csr/generate',({body,user})=>onboardingExclusive(async()=>{
     if(user.role!=='owner')throw new HttpError(403,'إدارة CSR للمالك فقط');
     const profile=issuerProfile();
     if(!profile)throw new HttpError(409, 'أنشئ ملف وحدة الإصدار المحلي أولاً');
     if(profile.registration_status !== 'not_registered')throw new HttpError(409, 'ملف الوحدة مسجل بالفعل؛ لا يمكن إنشاء CSR جديد');
     const stored = await storedCredentialState(profile.local_id);
+    if(hasIssuedCertificate(profile, stored))throw new HttpError(409,'لا يمكن إنشاء CSR جديد بعد إصدار شهادة للوحدة');
     if(!stored.has_private_key)throw new HttpError(409, 'لم يُولّد مفتاح الوحدة بعد؛ وّلده أولاً عبر /api/compliance/key/generate');
     const company=getSetting(db,'company');
     const config=buildCsrConfig(company, profile, body);
     const keyPem = (await complianceSecretStore.load()).private_key_pem;
     const { createZatcaCsr } = await import('./zatca/csr.js');
     const result = createZatcaCsr({ privateKeyPem: keyPem, config });
-    db.prepare("INSERT INTO compliance_state(key,value) VALUES('csr_pem',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value").run(result.csrPem);
-    db.prepare("INSERT INTO compliance_state(key,value) VALUES('csr_fingerprint',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value").run(result.fingerprint);
+    tx(db,()=>{
+      db.prepare("INSERT INTO compliance_state(key,value) VALUES('csr_pem',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value").run(result.csrPem);
+      db.prepare("INSERT INTO compliance_state(key,value) VALUES('csr_fingerprint',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value").run(result.fingerprint);
+    });
+    for (const [uid, otp] of otpMemoryStore) {
+      if (otp.profileLocalId === profile.local_id) otpMemoryStore.delete(uid);
+    }
     appendAudit(db,{actor:user.id,event:'compliance.csr_generated',entity_type:'csr',entity_id:profile.local_id,details:{template:config.template}});
     return { csrPem: result.csrPem, fingerprint: result.fingerprint, subject: result.subject };
-  },{owner:true,external:true});
+  }),{owner:true,external:true});
 
   route('POST','/api/compliance/csr/delete',({user})=>onboardingExclusive(async()=>{
     if(user.role!=='owner')throw new HttpError(403,'إدارة CSR للمالك فقط');
     const profile=issuerProfile();
     if(!profile)throw new HttpError(409,'ملف وحدة الإصدار غير موجود');
     if(profile.registration_status!=='not_registered')throw new HttpError(409,'لا يمكن حذف CSR بعد تسجيل الوحدة');
-    if(complianceValue('csid_compliance')||complianceValue('csid_production'))throw new HttpError(409,'لا يمكن حذف CSR بعد إصدار شهادة للوحدة');
+    if(hasIssuedCertificate(profile, await storedCredentialState(profile.local_id)))throw new HttpError(409,'لا يمكن حذف CSR بعد إصدار شهادة للوحدة');
     const csrPem=complianceValue('csr_pem');
     if(!csrPem)throw new HttpError(409,'لا يوجد CSR لحذفه');
     tx(db,()=>{
@@ -1174,10 +1203,10 @@ route('POST','/api/compliance/certificate/migrate',async()=>{
   route('POST','/api/compliance/csr/verify',async({body,user})=>{
     if(user.role!=='owner')throw new HttpError(403, 'للمالك فقط');
     if(!body.csrPem)throw new HttpError(400, 'بيانات CSR مطلوبة');
-    const { verifyZatcaCsr } = await import('./zatca/csr.js');
     const company=getSetting(db,'company');
     const profile=issuerProfile();
-    const expected = profile ? buildCsrConfig(company, profile, body, { requireIndustry: false }) : null;
+    const issued = profile && hasIssuedCertificate(profile, await storedCredentialState(profile.local_id));
+    const expected = profile && !issued ? buildCsrConfig(company, profile, body) : null;
     const result = verifyZatcaCsr(body.csrPem, expected || undefined);
     return { valid: result.valid, subject: result.subject, san: result.san, template: result.template, publicKeyFingerprint: result.publicKeyFingerprint };
   },{owner:true,external:true});
@@ -1224,6 +1253,8 @@ route('POST','/api/compliance/certificate/migrate',async()=>{
 
     // Step 2: Company data
     const sellerErrors = validateIdentity(company);
+    const issued = hasIssuedCertificate(issuer, stored);
+    if (!issued && !savedBusinessActivity(company)) sellerErrors.push(businessActivityRequired);
     if (sellerErrors.length > 0) {
       step = 2; stepStatus = 'current';
       errors.push(...sellerErrors.map(e => `بيانات المنشأة: ${e}`));
@@ -1253,9 +1284,10 @@ route('POST','/api/compliance/certificate/migrate',async()=>{
     step = 5; stepStatus = 'completed';
 
     // Step 5: CSR generation
-    if (!csrPem) {
+    const staleCsr = !issued && csrNeedsRegeneration(csrPem, savedBusinessActivity(company));
+    if (!csrPem || staleCsr) {
       step = 5; stepStatus = 'current';
-      errors.push('يجب إنشاء CSR وتقديمه للهيئة.');
+      errors.push(staleCsr ? staleCsrMessage : 'يجب إنشاء CSR وتقديمه للهيئة.');
       return await buildFlowResponse(step, stepStatus, errors, warnings, { company, issuer, stored, csrPem, csrFingerprint, complianceCsid, productionCsid, otpData, complianceChecks, acceptance, mode, onboardingEnv });
     }
     step = 6; stepStatus = 'completed';
@@ -1348,7 +1380,7 @@ route('POST','/api/compliance/certificate/migrate',async()=>{
       errors,
       warnings,
       details: {
-        company: { name_ar: company.name_ar, vat_number: company.vat_number, errors: validateIdentity(company) },
+        company: { name_ar: company.name_ar, vat_number: company.vat_number, business_activity: savedBusinessActivity(company), errors: validateIdentity(company) },
         issuer: issuer ? { name: issuer.name, scope: issuer.scope, registration_status: issuer.registration_status, company_vat_matches: issuer.company_vat_matches } : null,
         key: { configured: issuerKey?.configured, fingerprint: issuerKey?.fingerprint, state: issuerKey?.state },
         csr: { generated: Boolean(csrPem), fingerprint: csrFingerprint },
@@ -1393,6 +1425,7 @@ const environment = await getOnboardingEnvironment(db, releaseEnvironment);
 
     const csrPem = db.prepare("SELECT value FROM compliance_state WHERE key='csr_pem'").get()?.value;
     if(!csrPem)throw new HttpError(409,'يجب إنشاء CSR أولاً');
+    if (!hasIssuedCertificate(profile, stored)) requireSavedCsrActivity(csrPem);
     const csrFingerprint = db.prepare("SELECT value FROM compliance_state WHERE key='csr_fingerprint'").get()?.value || '';
 
     // Check for duplicate OTP submission in memory store
@@ -1418,6 +1451,8 @@ const environment = await getOnboardingEnvironment(db, releaseEnvironment);
 
   // Shared certificate request path: both endpoints are guarded by onboardingExclusive.
   async function _requestComplianceCertificate({profile,user}){
+    const csrPem = complianceValue('csr_pem');
+    if (!complianceValue('csid_compliance')) requireSavedCsrActivity(csrPem);
     // Read OTP from in-memory store (not database)
     const otpData = otpMemoryStore.get(user.id);
     if(!otpData)throw new HttpError(409,'يجب إدخال رمز OTP أولاً');
@@ -1457,8 +1492,8 @@ const environment = await getOnboardingEnvironment(db, releaseEnvironment);
       if(csid.status === 'active')return {ok:true,message:'CSID الامتثال موجود بالفعل',csid};
     }
 
-    const csrPem = db.prepare("SELECT value FROM compliance_state WHERE key='csr_pem'").get()?.value;
     if(!csrPem)throw new HttpError(409,'يجب إنشاء CSR أولاً');
+    if(existingCsid)requireSavedCsrActivity(csrPem);
 
     // Use the shared function which handles both simulation and production
     // Pass OTP from memory, then clear it after use (ZATCA validates it)
