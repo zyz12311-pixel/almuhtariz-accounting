@@ -300,11 +300,22 @@ export async function checkComplianceDocument({ profile, xml, key, db, complianc
   return { key: docKey, passed, uuid, invoiceHash, checks };
 }
 
-export async function requestProductionCsid({ profile, db, complianceSecretStore, releaseEnvironment, saveNewOnboardingCredential }) {
+export async function requestProductionCsid({ profile, db, complianceSecretStore, releaseEnvironment, saveNewOnboardingCredential, complianceAcceptance: customComplianceAcceptance }) {
   const environment = await getOnboardingEnvironment(db, releaseEnvironment);
 
   if (db.prepare("SELECT value FROM compliance_state WHERE key='csid_production'").get()?.value) {
     throw new Error('شهادة التشغيل موجودة بالفعل');
+  }
+
+  // Verify compliance CSID exists and is valid (not expired/revoked)
+  const complianceCsidRow = db.prepare("SELECT value FROM compliance_state WHERE key='csid_compliance'").get()?.value;
+  if (!complianceCsidRow) {
+    throw new Error('CSID الامتثال غير موجود');
+  }
+  let complianceCsid;
+  try { complianceCsid = JSON.parse(complianceCsidRow); } catch { throw new Error('CSID الامتثال غير صالح'); }
+  if (complianceCsid.status !== 'active') {
+    throw new Error('CSID الامتثال غير نشط');
   }
 
   const stored = await complianceSecretStore.load();
@@ -314,9 +325,17 @@ export async function requestProductionCsid({ profile, db, complianceSecretStore
     throw new Error('بيانات الامتثال لا تطابق الوحدة والبيئة');
   }
 
+  // Verify all 6 compliance checks passed with matching requestID
   const checks = JSON.parse(db.prepare("SELECT value FROM compliance_state WHERE key='onboarding_checks'").get()?.value || '{}');
   if (!['388:01', '381:01', '383:01', '388:02', '381:02', '383:02'].every(k => checks[k]?.requestID === credentials.requestID && checks[k]?.passed === true)) {
     throw new Error('أكمل فحوصات الامتثال الستة أولاً');
+  }
+
+  // Verify acceptance tests are complete (if acceptance module is available)
+  const acceptanceFn = customComplianceAcceptance || (await import('../compliance-acceptance.js')).complianceAcceptance;
+  const acceptance = acceptanceFn();
+  if (acceptance.pending > 0) {
+    throw new Error(`اختبارات القبول غير مكتملة: ${acceptance.pending} معلق`);
   }
 
   const result = await requestOnboarding({
