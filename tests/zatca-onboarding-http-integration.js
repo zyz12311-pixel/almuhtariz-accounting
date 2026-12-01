@@ -369,9 +369,28 @@ async function runIntegrationTest() {
     assert.match((await postJson(certificateUrl, {})).data.error, /احذف CSR/);
     assert.match((await postJson(legacyCertificateUrl, {otp:'123456'})).data.error, /احذف CSR/);
     assert.equal((await postJson(`${baseUrl}/api/compliance/csr/delete`, {})).status, 200);
+    const oversized = await postJson(generateUrl, {commonName: 'أ'.repeat(65)});
+    assert.equal(oversized.status, 400);
+    assert.match(oversized.data.error, /CN.*64/);
+
+    const maxCommonName = 'أ'.repeat(64);
+    const atLimit = await postJson(generateUrl, {commonName: maxCommonName});
+    assert.equal(atLimit.status, 200, JSON.stringify(atLimit.data));
+    const verifiedAtLimit = await postJson(`${baseUrl}/api/compliance/csr/verify`, {
+      csrPem: atLimit.data.csrPem,
+      commonName: maxCommonName,
+    });
+    assert.equal(verifiedAtLimit.status, 200, JSON.stringify(verifiedAtLimit.data));
+    assert.equal(verifiedAtLimit.data.subject['2.5.4.3'], maxCommonName);
+
     const generated = await postJson(generateUrl, {industry:'bypass'});
     assert.equal(generated.status, 200, JSON.stringify(generated.data));
     const verified = await postJson(`${baseUrl}/api/compliance/csr/verify`, {csrPem:generated.data.csrPem});
+    assert.equal(verified.status, 200, JSON.stringify(verified.data));
+    assert.equal(verified.data.valid, true);
+    assert.equal(verified.data.subject['2.5.4.3'], `EGS-${profile.local_id}`);
+    assert.equal(verified.data.subject['2.5.4.10'], saved.data.name_ar);
+    assert.equal(verified.data.subject['2.5.4.11'], saved.data.branch_name || saved.data.name_ar);
     assert.equal(verified.data.san?.['2.5.4.15'], 'تجارة التجزئة');
     status = await getJson(`${baseUrl}/api/compliance/flow/status`);
     assert.equal(status.data.step, 6);

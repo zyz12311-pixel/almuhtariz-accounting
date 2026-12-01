@@ -346,7 +346,7 @@ export function createApp({ dbFile, licensePath, tls, complianceIssuance = null,
       throw new HttpError(409, 'الاسم النظامي للمنشأة مطلوب قبل إنشاء CSR');
     }
     // The EGS unit must be uniquely identifiable even when one taxpayer has multiple units.
-    const defaultCommonName = `${organizationName} - ${profile.local_id}`;
+    const defaultCommonName = `EGS-${profile.local_id}`;
     const defaultSerialNumber = `1-Almuhtariz|2-Accounting|3-${profile.local_id}`;
     let defaultUnitName;
     if (isVatGroup) {
@@ -360,8 +360,12 @@ export function createApp({ dbFile, licensePath, tls, complianceIssuance = null,
     const resolvedIndustry = savedBusinessActivity(company);
     if (!resolvedIndustry) throw new HttpError(409, businessActivityRequired);
     const defaultLocation = [company.city, company.district, company.street, company.building_number].filter(Boolean).join(', ');
+    const commonName = overrides.commonName || defaultCommonName;
+    if (typeof commonName === 'string' && [...commonName.trim()].length > 64) {
+      throw new HttpError(400, 'الاسم الشائع لوحدة الإصدار (CN) يجب ألا يتجاوز 64 حرفاً');
+    }
     return {
-      commonName: overrides.commonName || defaultCommonName,
+      commonName,
       serialNumber: overrides.serialNumber || defaultSerialNumber,
       organizationIdentifier: overrides.organizationIdentifier || company.vat_number,
       organizationUnitName: defaultUnitName,
