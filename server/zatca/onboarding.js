@@ -307,6 +307,20 @@ export async function requestProductionCsid({ profile, db, complianceSecretStore
     throw new Error('شهادة التشغيل موجودة بالفعل');
   }
 
+  // Verify compliance CSID exists and is valid (not expired/revoked)
+  const complianceCsidRow = db.prepare("SELECT value FROM compliance_state WHERE key='csid_compliance'").get()?.value;
+  if (!complianceCsidRow) {
+    throw new Error('CSID الامتثال غير موجود');
+  }
+  let complianceCsid;
+  try { complianceCsid = JSON.parse(complianceCsidRow); } catch { throw new Error('CSID الامتثال غير صالح'); }
+  if (complianceCsid.status !== 'active') {
+    throw new Error('CSID الامتثال غير نشط');
+  }
+  if (complianceCsid.environment !== environment) {
+    throw new Error('CSID الامتثال لا يطابق بيئة التسجيل');
+  }
+
   const stored = await complianceSecretStore.load();
   const credentials = stored.compliance_credential;
 
@@ -314,10 +328,16 @@ export async function requestProductionCsid({ profile, db, complianceSecretStore
     throw new Error('بيانات الامتثال لا تطابق الوحدة والبيئة');
   }
 
+  // Verify all 6 compliance checks passed with matching requestID
   const checks = JSON.parse(db.prepare("SELECT value FROM compliance_state WHERE key='onboarding_checks'").get()?.value || '{}');
   if (!['388:01', '381:01', '383:01', '388:02', '381:02', '383:02'].every(k => checks[k]?.requestID === credentials.requestID && checks[k]?.passed === true)) {
     throw new Error('أكمل فحوصات الامتثال الستة أولاً');
   }
+
+  // Acceptance is a separate activation gate. The current acceptance catalog
+  // is static (16 pending), so it cannot prove whether the authority approved
+  // the six compliance documents; authoritative checks are validated above.
+  // Do not block requesting the production CSID on the static catalog.
 
   const result = await requestOnboarding({
     environment,
