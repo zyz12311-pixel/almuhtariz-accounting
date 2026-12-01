@@ -1,28 +1,96 @@
 const BASES={production:'https://gw-fatoora.zatca.gov.sa/e-invoicing/core',sandbox:'https://gw-fatoora.zatca.gov.sa/e-invoicing/developer-portal',simulation:'https://gw-fatoora.zatca.gov.sa/e-invoicing/simulation'};
-function messages(values=[]){return values.slice(0,100).map(value=>String(typeof value==='string'?value:value?.message||value?.error||JSON.stringify(value)||'').slice(0,500)).filter(Boolean);}
+
+function messages(values=[]){return (Array.isArray(values)?values:[]).slice(0,100).map(value=>String(typeof value==='string'?value:value?.message||value?.error||JSON.stringify(value)||'').slice(0,500)).filter(Boolean);}
+
+function extractZatcaDetails(body){
+  if(!body||typeof body!=='object')return{};
+  const safe={};
+  if(typeof body.errorCode==='string')safe.errorCode=body.errorCode;
+  if(typeof body.error_code==='string')safe.errorCode=safe.errorCode||body.error_code;
+  if(typeof body.code==='string')safe.errorCode=safe.errorCode||body.code;
+  if(typeof body.errorMessage==='string')safe.errorMessage=body.errorMessage;
+  if(typeof body.error_message==='string')safe.errorMessage=safe.errorMessage||body.error_message;
+  if(typeof body.message==='string'&&!safe.errorMessage)safe.errorMessage=body.message;
+  if(typeof body.error==='string'&&!safe.errorMessage)safe.errorMessage=body.error;
+  if(Array.isArray(body.errors)){
+    safe.validationErrors=messages(body.errors.map(e=>e&&(e.message||e.error||JSON.stringify(e))));
+    safe.errorCode=safe.errorCode||(body.errors[0]&&body.errors[0].code);
+  }
+  if(body.validationResults){
+    safe.validationErrors=(safe.validationErrors||[]).concat(messages(body.validationResults.errorMessages));
+    safe.warningMessages=(safe.warningMessages||[]).concat(messages(body.validationResults.warningMessages));
+  }
+  if(body.details&&typeof body.details==='object'){
+    if(typeof body.details.errorCode==='string')safe.errorCode=safe.errorCode||body.details.errorCode;
+    if(typeof body.details.errorMessage==='string')safe.errorMessage=safe.errorMessage||body.details.errorMessage;
+    if(Array.isArray(body.details.validationErrors))safe.validationErrors=(safe.validationErrors||[]).concat(messages(body.details.validationErrors));
+    if(Array.isArray(body.details.warningMessages))safe.warningMessages=(safe.warningMessages||[]).concat(messages(body.details.warningMessages));
+  }
+  safe.validationErrors=[...new Set(safe.validationErrors||[])].slice(0,100);
+  safe.warningMessages=[...new Set(safe.warningMessages||[])].slice(0,100);
+  return safe;
+}
+
+function safeLogEntry(environment,operation,httpStatus,state,errorCode,errorMessage){
+  return{
+    timestamp:new Date().toISOString(),
+    environment,
+    operation,
+    httpStatus:httpStatus||null,
+    state,
+    errorCode:typeof errorCode==='string'?errorCode:null,
+    errorMessage:typeof errorMessage==='string'?errorMessage.slice(0,500):null,
+  };
+}
 
 export function createTransport({environment='simulation',binarySecurityToken,secret,fetchImpl=globalThis.fetch}){
   if(!Object.hasOwn(BASES,environment))throw Error('بيئة الهيئة غير صالحة');
   if(environment!=='simulation'&&(!binarySecurityToken||!secret))throw Error('شهادة الجهاز وبيانات مصادقته غير مهيأة');
   const base=BASES[environment];
+  const connectionLog=[];
   return {
    async submit({operation,uuid,invoiceHash,xml,officialValidation}){
-    if(!['reporting','clearance'].includes(operation))throw Error('نوع الإرسال غير صالح');
-    if(!officialValidation?.passed||officialValidation.xmlSha256!==await sha256(xml))throw Error('يجب التحقق الرسمي من نفس XML الموقّع قبل الإرسال');
-    const headers={'Content-Type':'application/json','Accept':'application/json','Accept-Language':'en','Accept-Version':'V2','Authorization':'Basic '+Buffer.from(binarySecurityToken+':'+secret).toString('base64')};if(operation==='clearance')headers['Clearance-Status']='1';
-    let response;try{response=await fetchImpl(base+'/invoices/'+operation+'/single',{method:'POST',headers,body:JSON.stringify({uuid,invoiceHash,invoice:Buffer.from(xml,'utf8').toString('base64')}),signal:AbortSignal.timeout(30000)});}catch(error){
-     const timeout=error.name==='TimeoutError'||error.cause?.name==='TimeoutError'||error.code==='ETIMEDOUT';
-     return{state:'retry',reason:timeout?'انتهت مهلة الاتصال بالهيئة؛ سيعاد إرسال المستند نفسه':'انقطع الاتصال بالهيئة؛ سيعاد إرسال المستند نفسه',errorCode:error.code||error.name};
-    }
-    if(response.status===401||response.status===403)return{state:'blocked',reason:`auth: رفضت الهيئة المصادقة (${response.status})؛ تحقق من الشهادة وبياناتها`,httpStatus:response.status};
-    let result;try{result=await response.json();}catch{return{state:response.status>=500?'retry':'rejected',reason:'رد غير قابل للقراءة من الهيئة',httpStatus:response.status};}
-    const errors=messages(result.validationResults?.errorMessages),warnings=messages(result.validationResults?.warningMessages);
-    if([429,500,502,503,504].includes(response.status))return{state:'retry',reason:`استجابة مؤقتة من الهيئة (${response.status})`,httpStatus:response.status,result,warnings};
-    if(response.status<200||response.status>=300)return{state:'rejected',reason:errors.join('؛ ')||`رفضت الهيئة الطلب (HTTP ${response.status})`,httpStatus:response.status,result,warnings};
-    const accepted=operation==='reporting'?result.reportingStatus==='REPORTED':result.clearanceStatus==='CLEARED'&&Boolean(result.clearedInvoice);
-    if(!accepted||errors.length)return{state:'rejected',reason:errors.join('؛ ')||'لم تؤكد الهيئة حالة القبول المتوقعة',httpStatus:response.status,result,warnings};
-    return{state:'accepted',httpStatus:response.status,result,warnings};
-   }
+     if(!['reporting','clearance'].includes(operation))throw Error('نوع الإرسال غير صالح');
+     if(!officialValidation?.passed||officialValidation.xmlSha256!==await sha256(xml))throw Error('يجب التحقق الرسمي من نفس XML الموقّع قبل الإرسال');
+     const headers={'Content-Type':'application/json','Accept':'application/json','Accept-Language':'en','Accept-Version':'V2','Authorization':'Basic '+Buffer.from(binarySecurityToken+':'+secret).toString('base64')};if(operation==='clearance')headers['Clearance-Status']='1';
+     let response;try{response=await fetchImpl(base+'/invoices/'+operation+'/single',{method:'POST',headers,body:JSON.stringify({uuid,invoiceHash,invoice:Buffer.from(xml,'utf8').toString('base64')}),signal:AbortSignal.timeout(30000)});}catch(error){
+      const timeout=error.name==='TimeoutError'||error.cause?.name==='TimeoutError'||error.code==='ETIMEDOUT';
+      const entry=safeLogEntry(environment,operation,null,'retry',error.code||error.name,timeout?'انتهت مهلة الاتصال بالهيئة':'انقطع الاتصال بالهيئة');
+      connectionLog.push(entry);
+      return{state:'retry',reason:timeout?'انتهت مهلة الاتصال بالهيئة؛ سيعاد إرسال المستند نفسه':'انقطع الاتصال بالهيئة؛ سيعاد إرسال المستند نفسه',errorCode:error.code||error.name};
+     }
+     if(response.status===401||response.status===403){
+      const entry=safeLogEntry(environment,operation,response.status,'blocked',null,`auth: رفضت الهيئة المصادقة (${response.status})`);
+      connectionLog.push(entry);
+      return{state:'blocked',reason:`auth: رفضت الهيئة المصادقة (${response.status})؛ تحقق من الشهادة وبياناتها`,httpStatus:response.status};
+     }
+     if(response.status===409){
+      let details={};
+      try{details=extractZatcaDetails(await response.json());}catch{}
+      const entry=safeLogEntry(environment,operation,response.status,'rejected',details.errorCode,details.errorMessage||`تعارض في الطلب (HTTP 409)`);
+      connectionLog.push(entry);
+      return{state:'rejected',reason:details.errorMessage||`رفضت الهيئة الطلب بسبب تعارض (HTTP 409)${details.errorCode?'; ZATCA: '+details.errorCode:''}`,httpStatus:response.status,errorCode:details.errorCode,result:details,warnings:details.warningMessages};
+     }
+     let result;try{result=await response.json();}catch{return{state:response.status>=500?'retry':'rejected',reason:'رد غير قابل للقراءة من الهيئة',httpStatus:response.status};}
+     const details=extractZatcaDetails(result);
+     const errors=messages(details.validationErrors||result.validationResults?.errorMessages),warnings=messages(details.warningMessages||result.validationResults?.warningMessages);
+     if([429,500,502,503,504].includes(response.status))return{state:'retry',reason:`استجابة مؤقتة من الهيئة (${response.status})`,httpStatus:response.status,result,warnings};
+     if(response.status<200||response.status>=300){
+      const entry=safeLogEntry(environment,operation,response.status,'rejected',details.errorCode,details.errorMessage||`رفضت الهيئة الطلب (HTTP ${response.status})`);
+      connectionLog.push(entry);
+      return{state:'rejected',reason:details.errorMessage||errors.join('؛ ')||`رفضت الهيئة الطلب (HTTP ${response.status})`,httpStatus:response.status,errorCode:details.errorCode,result,warnings};
+     }
+     const accepted=operation==='reporting'?result.reportingStatus==='REPORTED':result.clearanceStatus==='CLEARED'&&Boolean(result.clearedInvoice);
+     if(!accepted||errors.length){
+      const entry=safeLogEntry(environment,operation,response.status,'rejected',details.errorCode,details.errorMessage||errors.join('؛ ')||'لم تؤكد الهيئة حالة القبول المتوقعة');
+      connectionLog.push(entry);
+      return{state:'rejected',reason:details.errorMessage||errors.join('؛ ')||'لم تؤكد الهيئة حالة القبول المتوقعة',httpStatus:response.status,errorCode:details.errorCode,result,warnings};
+     }
+     const entry=safeLogEntry(environment,operation,response.status,'accepted',null,null);
+     connectionLog.push(entry);
+     return{state:'accepted',httpStatus:response.status,result,warnings};
+    },
+    getConnectionLog(){return connectionLog.slice();}
   };
 }
 async function sha256(xml){const {createHash}=await import('node:crypto');return createHash('sha256').update(xml).digest('base64');}
@@ -50,11 +118,17 @@ function onboardingRejection(stage, status, zatcaDetails = {}) {
     zatcaWarningMessages: zatcaDetails.warningMessages,
   };
 
-  if ([400, 401, 403, 422].includes(status)) {
+  if ([400, 401, 403, 409, 422].includes(status)) {
     const reason = stage === 'compliance' || stage === 'renewal'
       ? 'رفضت الهيئة طلب الشهادة. تحقق من رمز بوابة فاتورة للبيئة المختارة ومن طلب CSR'
       : 'رفضت الهيئة الطلب. تحقق من بيانات اعتماد الامتثال وبيانات الطلب';
-    return new OnboardingGatewayError(reason + code, 422, status, baseDetails);
+    // Authority-supplied messages may contain user data or be excessively long:
+    // preserve structured details, but keep the public error bounded.
+    const detail = [zatcaDetails.errorMessage, ...(zatcaDetails.validationErrors || [])]
+      .filter(value => typeof value === 'string' && value.trim())
+      .map(value => value.trim().slice(0, 500))
+      .slice(0, 3).join('؛ ').slice(0, 1200);
+    return new OnboardingGatewayError(reason + code + (detail ? ': ' + detail : ''), 422, status, baseDetails);
   }
   return new OnboardingGatewayError('تعذر إكمال طلب الربط لدى الهيئة' + code, 502, status, baseDetails);
 }
@@ -94,12 +168,7 @@ export async function requestOnboarding({environment, stage, otp, csr, requestId
     let zatcaDetails = {};
     try {
       const errorBody = await response.json();
-      zatcaDetails = {
-        errorCode: errorBody.errorCode || errorBody.error_code || errorBody.code,
-        errorMessage: errorBody.message || errorBody.errorMessage || errorBody.error,
-        validationErrors: messages(errorBody.validationResults?.errorMessages),
-        warningMessages: messages(errorBody.validationResults?.warningMessages),
-      };
+      zatcaDetails = extractZatcaDetails(errorBody);
     } catch {
       // Response body not JSON or unreadable
       zatcaDetails = {errorMessage: `HTTP ${response.status}: ${response.statusText}`};
