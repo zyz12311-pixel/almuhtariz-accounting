@@ -112,6 +112,7 @@ function parsePemAsn1(csr) {
   return parsed.result;
 }
 function nodeShape(node) {
+  if (!node || !node.idBlock) return [null, null, null];
   const children = node.valueBlock?.value;
   return [node.idBlock.tagClass, node.idBlock.tagNumber,
     Array.isArray(children) ? children.map(nodeShape) : null];
