@@ -49,5 +49,6 @@ await import('./price-levels-extra.js');
 await import('./zatca-c14n-vectors.js');
 await import('./zatca-onboarding-flow.js');
 await import('./zatca-onboarding-http-integration.js');
+await import('./zatca-six-documents.js');
 
 
