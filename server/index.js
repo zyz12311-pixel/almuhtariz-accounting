@@ -317,8 +317,13 @@ export function createApp({ dbFile, licensePath, tls, complianceIssuance = null,
   function buildCsrConfig(company, profile, overrides = {}, { requireIndustry = true } = {}) {
     const vat = String(company.vat_number || '');
     const isVatGroup = vat.length >= 11 && vat[10] === '1';
-    const defaultCommonName = `${company.name_ar || 'Almuhtariz'} - ${vat}`;
-    const defaultSerialNumber = `1-${company.name_ar || 'Almuhtariz'}|2-Almuhtariz Accounting|3-${profile.local_id}`;
+    const organizationName = String(overrides.organizationName || company.name_ar || '').trim();
+    if (!organizationName) {
+      throw new HttpError(409, 'الاسم النظامي للمنشأة مطلوب قبل إنشاء CSR');
+    }
+    // The EGS unit must be uniquely identifiable even when one taxpayer has multiple units.
+    const defaultCommonName = `${organizationName} - ${profile.local_id}`;
+    const defaultSerialNumber = `1-Almuhtariz|2-Accounting|3-${profile.local_id}`;
     let defaultUnitName;
     if (isVatGroup) {
       defaultUnitName = overrides.organizationUnitName || company.group_tin || '';
@@ -339,7 +344,7 @@ export function createApp({ dbFile, licensePath, tls, complianceIssuance = null,
       serialNumber: overrides.serialNumber || defaultSerialNumber,
       organizationIdentifier: overrides.organizationIdentifier || company.vat_number,
       organizationUnitName: defaultUnitName,
-      organizationName: overrides.organizationName || company.name_ar || 'Almuhtariz',
+      organizationName,
       countryName: overrides.countryName || 'SA',
       invoiceType: overrides.invoiceType || '1100',
       location: overrides.location || defaultLocation,
