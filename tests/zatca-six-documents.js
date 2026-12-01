@@ -207,6 +207,7 @@ async function main() {
   ok('الإعداد الأول وتسجيل الدخول كمالك');
 
   await call('PUT', '/api/settings/company', {
+    business_activity: 'Retail',
     vat_number: '300000000000003',
     cr_number: '1234567890',
     street: 'شارع الاختبار',
@@ -229,14 +230,13 @@ async function main() {
   await complianceSecretStore.save({
     issuer_id: issuerProfileId,
     private_key_pem: testPrivateKeyPem,
-    certificate_pem: testCertificatePem,
     generated_at: new Date().toISOString(),
     fingerprint: createHash('sha256').update(createPublicKey(createPrivateKey(testPrivateKeyPem)).export({ format: 'der', type: 'spki' })).digest('hex')
   });
-  ok('تخزين مفتاح ECDSA secp256k1 والشهادة في مخزن الأسرار');
+  ok('تخزين مفتاح ECDSA secp256k1 في مخزن الأسرار');
 
   const csrGen = await call('POST', '/api/compliance/csr/generate', {}, cookie);
-  assert.equal(csrGen.st, 200);
+  assert.equal(csrGen.st, 200, JSON.stringify(csrGen.j));
   const csrPem = csrGen.j.csrPem;
   ok('إنشاء CSR لوحدة الإصدار');
 
@@ -250,6 +250,7 @@ async function main() {
   };
   await complianceSecretStore.save({
     ...(await complianceSecretStore.load()),
+    certificate_pem: testCertificatePem,
     compliance_credential: complianceCredential,
   });
   db.prepare("INSERT INTO compliance_state(key,value) VALUES('csid_compliance',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value").run(JSON.stringify({

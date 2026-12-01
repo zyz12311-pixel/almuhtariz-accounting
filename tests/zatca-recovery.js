@@ -48,6 +48,7 @@ try {
 
   // 2. إكمال بيانات الشركة الضريبية
   await call('PUT', '/api/settings/company', {
+    business_activity: 'Retail',
     vat_number: '300000000000003',
     cr_number: '1234567890',
     street: 'شارع الاختبار',
@@ -281,7 +282,7 @@ MIID3jCCA4SgAwIBAgITEQAAOAPF90Ajs/xcXwABAAA4AzAKBggqhkjOPQQDAjBiMRUwEwYKCZImiZPy
     const login3 = await call3('POST', '/api/login', { username: 'owner', password: 'password123' });
     const cookie3 = login3.r.headers.get('set-cookie').split(';')[0];
 
-    const companySetup3 = await call3('PUT', '/api/settings/company', { vat_number: '300000000000003', cr_number: '1234567890', street: 'شارع', building_number: '1234', district: 'حي', city: 'الرياض', postal_code: '12345', country_code: 'SA' }, cookie3);
+    const companySetup3 = await call3('PUT', '/api/settings/company', { business_activity: 'Retail', vat_number: '300000000000003', cr_number: '1234567890', street: 'شارع', building_number: '1234', district: 'حي', city: 'الرياض', postal_code: '12345', country_code: 'SA' }, cookie3);
     assert.equal(companySetup3.st, 200, `Company setup failed: ${companySetup3.st} ${JSON.stringify(companySetup3.j)}`);
 
     const issuer3 = await call3('PUT', '/api/compliance/issuer', { name: 'وحدة إصدار', scope: 'central_server' }, cookie3);
@@ -424,7 +425,7 @@ MIID3jCCA4SgAwIBAgITEQAAOAPF90Ajs/xcXwABAAA4AzAKBggqhkjOPQQDAjBiMRUwEwYKCZImiZPy
     const login4a = await call4a('POST', '/api/login', { username: 'owner', password: 'password123' });
     const cookie4a = login4a.r.headers.get('set-cookie').split(';')[0];
 
-    const companySetup4a = await call4a('PUT', '/api/settings/company', { vat_number: '300000000000003', cr_number: '1234567890', street: 'شارع', building_number: '1234', district: 'حي', city: 'الرياض', postal_code: '12345', country_code: 'SA' }, cookie4a);
+    const companySetup4a = await call4a('PUT', '/api/settings/company', { business_activity: 'Retail', vat_number: '300000000000003', cr_number: '1234567890', street: 'شارع', building_number: '1234', district: 'حي', city: 'الرياض', postal_code: '12345', country_code: 'SA' }, cookie4a);
     assert.equal(companySetup4a.st, 200, `Company setup failed: ${companySetup4a.st} ${JSON.stringify(companySetup4a.j)}`);
     const issuer4a = await call4a('PUT', '/api/compliance/issuer', { name: 'وحدة إصدار أصلية', scope: 'central_server' }, cookie4a);
     assert.equal(issuer4a.st, 200, `Issuer creation failed: ${issuer4a.st} ${JSON.stringify(issuer4a.j)}`);

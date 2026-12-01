@@ -78,6 +78,12 @@ export function validatePrintSettings(input, base = DEFAULTS.invoice) {
 export function validateCompany(data) {
   const clean={...data};
   for(const key of ['name_ar','name_en','vat_number','cr_number','address','phone','email','logo','activity','street','building_number','district','city','postal_code','country_code','seller_id_scheme','seller_id']) if(Object.hasOwn(clean,key)&&typeof clean[key]!=='string') throw new Error('بيانات المنشأة يجب أن تكون نصية');
+  if(Object.hasOwn(clean,'business_activity')) {
+    const activity = typeof clean.business_activity === 'string' ? clean.business_activity.trim() : '';
+    if(!activity || activity.length > 256 || /[\u0000-\u001f\u007f]/.test(activity))
+      throw new Error('أدخل نشاطًا تجاريًا صالحًا من 1 إلى 256 حرفًا');
+    clean.business_activity = activity;
+  }
   if(clean.country_code&&clean.country_code!=='SA')throw new Error('هذه النسخة تدعم المنشآت المحلية في السعودية فقط');
   if(clean.building_number&&!/^\d{4}$/.test(clean.building_number))throw new Error('رقم المبنى يجب أن يكون 4 أرقام');
   if(clean.postal_code&&!/^\d{5}$/.test(clean.postal_code))throw new Error('الرمز البريدي يجب أن يكون 5 أرقام');

@@ -316,6 +316,40 @@ export async function renderCompliance({api,shell,esc,loadSignal}){
     } catch (error) { result.textContent = error.message; migrateButton.disabled = false; }
   };
 
+  const activityForm = document.querySelector('#flow-business-activity-form');
+  if (activityForm) activityForm.onsubmit = async event => {
+    event.preventDefault();
+    const input = activityForm.elements.business_activity;
+    const button = activityForm.querySelector('button');
+    const activity = input.value.trim();
+    let result = document.querySelector('#flow-business-activity-result');
+    if (!activity) {
+      result.textContent = 'أدخل النشاط التجاري.';
+      result.className = 'hint error';
+      input.focus();
+      return;
+    }
+    button.disabled = true;
+    input.readOnly = true;
+    result.textContent = 'جارٍ حفظ النشاط التجاري…';
+    result.className = 'hint';
+    try {
+      await api('settings/company',{method:'PUT',body:{business_activity:activity}});
+      await renderCompliance({api,shell,esc});
+      result = document.querySelector('#flow-business-activity-result');
+      const saved = document.querySelector('#flow-business-activity').defaultValue;
+      if (saved !== activity) throw Error('تعذر تأكيد النشاط التجاري المحفوظ.');
+      result.textContent = 'تم حفظ النشاط التجاري والتحقق منه.';
+      result.className = 'hint success';
+    } catch (error) {
+      result.textContent = error.message;
+      result.className = 'hint error';
+    } finally {
+      button.disabled = false;
+      input.readOnly = false;
+    }
+  };
+
   // CSR generation
   const generateCsrButton = document.querySelector('#compliance-generate-csr');
   if (generateCsrButton) generateCsrButton.onclick = async () => {
@@ -932,7 +966,7 @@ export async function renderCompliance({api,shell,esc,loadSignal}){
   function buildFlowHtml() {
     const FLOW_STEPS = [
       {id:1,key:'environment',title:'اختيار البيئة وحفظها',desc:'اختر وضع التشغيل: تطوير، محاكاة، أو إنتاج'},
-      {id:2,key:'company',title:'استكمال بيانات المنشأة',desc:'أدخل الاسم، الرقم الضريبي، السجل التجاري، والعنوان'},
+      {id:2,key:'company',title:'استكمال بيانات المنشأة',desc:'أكمل بيانات المنشأة واحفظ النشاط التجاري'},
       {id:3,key:'issuer',title:'تعريف وحدة الإصدار',desc:'أنشئ ملف الوحدة المحلية (معرف، نطاق، ربط ضريبي)'},
       {id:4,key:'key',title:'توليد المفتاح وحمايته',desc:'ولّد مفتاح ECDSA داخل مخزن DPAPI المحمي'},
       {id:5,key:'csr',title:'إنشاء CSR والتحقق منه',desc:'أنشئ طلب توقيع شهادة وتحقق من صحته'},
@@ -946,7 +980,7 @@ export async function renderCompliance({api,shell,esc,loadSignal}){
     function isErrorForStep(error, stepId) {
       const stepErrors = {
         1: ['بيئة'],
-        2: ['منشأة','ضريبي','سجل','عنوان','مدينة','حي','شارع','مبنى'],
+        2: ['النشاط التجاري في الخطوة الثانية','منشأة','ضريبي','سجل','عنوان','مدينة','حي','شارع','مبنى'],
         3: ['وحدة الإصدار','ملف الوحدة','ربط','ضريبي'],
         4: ['مفتاح','DPAPI','ECDSA'],
         5: ['CSR','طلب توقيع'],
@@ -978,7 +1012,7 @@ export async function renderCompliance({api,shell,esc,loadSignal}){
       // Derive displayed status from the API's actual field names; never infer
       // official acceptance merely from step progression or generic active state.
       const verifiedLocally = (step.id === 4 && details.key?.configured) ||
-        (step.id === 5 && details.csr?.generated) ||
+        (step.id === 5 && details.csr?.generated && !state.csr_regeneration_required) ||
         (step.id === 6 && details.otp?.status === 'entered');
       if (verifiedLocally) {
         statusClass = 'completed';
@@ -1030,7 +1064,13 @@ export async function renderCompliance({api,shell,esc,loadSignal}){
         actionHtml = `
           <div class="flow-action">
             <p class="hint">أكمل بيانات المنشأة في <a href="#settings" id="flow-company-link">الإعدادات ← بيانات المنشأة</a></p>
-            ${state.seller_errors.length?'<ul class="compliance-errors">'+state.seller_errors.map(e=>'<li>'+esc(e)+'</li>').join('')+'</ul>':'<p class="compliance-ok">بيانات المنشأة مكتملة وصحيحة.</p>'}
+            ${state.seller_errors.length?'<ul class="compliance-errors">'+state.seller_errors.map(e=>'<li>'+esc(e)+'</li>').join('')+'</ul>':''}
+            <form id="flow-business-activity-form">
+              <label for="flow-business-activity">النشاط التجاري للربط مع الهيئة</label>
+              <input id="flow-business-activity" name="business_activity" type="text" required maxlength="256" value="${esc(stepData.business_activity || '')}">
+              <button class="p" type="submit">حفظ النشاط التجاري</button>
+              <p id="flow-business-activity-result" role="status" class="hint"></p>
+            </form>
           </div>`;
       } else if (step.id === 3) {
         if (!issuer) {
@@ -1083,7 +1123,7 @@ export async function renderCompliance({api,shell,esc,loadSignal}){
           actionHtml = `
             <div class="flow-action">
               <p class="compliance-ok">CSR مولد. بصمة المفتاح: <code>${esc(state.csr_fingerprint)}</code></p>
-              <button class="p" id="flow-csr-verify">التحقق من CSR</button>
+              <button class="p" id="flow-csr-verify" ${state.csr_regeneration_required?'disabled':''}>التحقق من CSR</button>
               <button id="flow-csr-download">تنزيل CSR</button>
               <button id="flow-csr-delete" class="danger" ${canDeleteCsr?'':'disabled'} title="حذف CSR الحالي وإعادة إنشائه">حذف CSR</button>
               <p id="flow-csr-verify-result" role="status"></p>

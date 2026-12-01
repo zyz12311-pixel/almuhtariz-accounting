@@ -178,9 +178,19 @@ async function run() {
     })()`);
     assert.equal(serverEnvironment, 'simulation');
 
+    await waitFor(`document.querySelector('[data-step="2"] .flow-step-content:not([hidden])')`, 'company step visible');
+    await evalExpr(`(() => {
+      document.querySelector('#flow-business-activity').value = '  تجارة التجزئة  ';
+      document.querySelector('#flow-business-activity-form').requestSubmit();
+    })()`);
+    await waitFor(`document.querySelector('#flow-business-activity-result.success')`, 'business activity saved');
+    assert.equal(await evalExpr(`document.querySelector('#flow-business-activity').value`), 'تجارة التجزئة');
+
     await cdp.send('Page.reload');
     await waitFor(`document.querySelector('#flow-env-select')?.value === 'simulation'
       && !document.querySelector('#flow-env-result.success')`, 'saved environment after reload');
+
+    await waitFor(`document.querySelector('#flow-business-activity')?.value === 'تجارة التجزئة'`, 'saved business activity after reload');
 
     const fatalPage = pageErrors.filter(e => /stored is not defined|ReferenceError|TypeError|SyntaxError/.test(String(e)));
     const fatalConsole = consoleErrors.filter(e => /stored is not defined|ReferenceError|TypeError|SyntaxError|Uncaught/.test(String(e)));
