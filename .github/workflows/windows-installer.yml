@@ -2,11 +2,14 @@ name: Windows installer
 on:
   push:
     branches: [main, fix/compliance-lifecycle-main]
+  pull_request:
+    branches: [main]
   workflow_dispatch:
 permissions:
   contents: read
 jobs:
   installer:
+    if: github.event_name != 'pull_request' || github.head_ref == 'fix/compliance-lifecycle-main'
     runs-on: windows-latest
     timeout-minutes: 40
     steps:
