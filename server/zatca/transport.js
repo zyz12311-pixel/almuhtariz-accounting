@@ -1,6 +1,6 @@
 const BASES={production:'https://gw-fatoora.zatca.gov.sa/e-invoicing/core',sandbox:'https://gw-fatoora.zatca.gov.sa/e-invoicing/developer-portal',simulation:'https://gw-fatoora.zatca.gov.sa/e-invoicing/simulation'};
 
-function messages(values=[]){return values.slice(0,100).map(value=>String(typeof value==='string'?value:value?.message||value?.error||JSON.stringify(value)||'').slice(0,500)).filter(Boolean);}
+function messages(values=[]){return (Array.isArray(values)?values:[]).slice(0,100).map(value=>String(typeof value==='string'?value:value?.message||value?.error||JSON.stringify(value)||'').slice(0,500)).filter(Boolean);}
 
 function extractZatcaDetails(body){
   if(!body||typeof body!=='object')return{};
@@ -23,8 +23,8 @@ function extractZatcaDetails(body){
   if(body.details&&typeof body.details==='object'){
     if(typeof body.details.errorCode==='string')safe.errorCode=safe.errorCode||body.details.errorCode;
     if(typeof body.details.errorMessage==='string')safe.errorMessage=safe.errorMessage||body.details.errorMessage;
-    if(Array.isArray(body.details.validationErrors))safe.validationErrors=safe.validationErrors.concat(messages(body.details.validationErrors));
-    if(Array.isArray(body.details.warningMessages))safe.warningMessages=safe.warningMessages.concat(messages(body.details.warningMessages));
+    if(Array.isArray(body.details.validationErrors))safe.validationErrors=(safe.validationErrors||[]).concat(messages(body.details.validationErrors));
+    if(Array.isArray(body.details.warningMessages))safe.warningMessages=(safe.warningMessages||[]).concat(messages(body.details.warningMessages));
   }
   safe.validationErrors=[...new Set(safe.validationErrors||[])].slice(0,100);
   safe.warningMessages=[...new Set(safe.warningMessages||[])].slice(0,100);
@@ -118,11 +118,17 @@ function onboardingRejection(stage, status, zatcaDetails = {}) {
     zatcaWarningMessages: zatcaDetails.warningMessages,
   };
 
-  if ([400, 401, 403, 422].includes(status)) {
+  if ([400, 401, 403, 409, 422].includes(status)) {
     const reason = stage === 'compliance' || stage === 'renewal'
       ? 'رفضت الهيئة طلب الشهادة. تحقق من رمز بوابة فاتورة للبيئة المختارة ومن طلب CSR'
       : 'رفضت الهيئة الطلب. تحقق من بيانات اعتماد الامتثال وبيانات الطلب';
-    return new OnboardingGatewayError(reason + code, 422, status, baseDetails);
+    // Authority-supplied messages may contain user data or be excessively long:
+    // preserve structured details, but keep the public error bounded.
+    const detail = [zatcaDetails.errorMessage, ...(zatcaDetails.validationErrors || [])]
+      .filter(value => typeof value === 'string' && value.trim())
+      .map(value => value.trim().slice(0, 500))
+      .slice(0, 3).join('؛ ').slice(0, 1200);
+    return new OnboardingGatewayError(reason + code + (detail ? ': ' + detail : ''), 422, status, baseDetails);
   }
   return new OnboardingGatewayError('تعذر إكمال طلب الربط لدى الهيئة' + code, 502, status, baseDetails);
 }
@@ -162,12 +168,7 @@ export async function requestOnboarding({environment, stage, otp, csr, requestId
     let zatcaDetails = {};
     try {
       const errorBody = await response.json();
-      zatcaDetails = {
-        errorCode: errorBody.errorCode || errorBody.error_code || errorBody.code,
-        errorMessage: errorBody.message || errorBody.errorMessage || errorBody.error,
-        validationErrors: messages(errorBody.validationResults?.errorMessages),
-        warningMessages: messages(errorBody.validationResults?.warningMessages),
-      };
+      zatcaDetails = extractZatcaDetails(errorBody);
     } catch {
       // Response body not JSON or unreadable
       zatcaDetails = {errorMessage: `HTTP ${response.status}: ${response.statusText}`};
