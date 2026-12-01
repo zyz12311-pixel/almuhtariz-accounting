@@ -9,6 +9,7 @@ await import('./compliance.js');
 await import('./compliance-xml.js');
 await import('./zatca-crypto.js');
 await import('./zatca-csr.js');
+await import('./zatca-csr-sdk-alignment.js');
 await import('./zatca-qr.js');
 await import('./zatca-issuance.js');
 await import('./zatca-transport.js');
