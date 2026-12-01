@@ -938,7 +938,7 @@ export async function renderCompliance({api,shell,esc,loadSignal}){
       {id:5,key:'csr',title:'إنشاء CSR والتحقق منه',desc:'أنشئ طلب توقيع شهادة وتحقق من صحته'},
       {id:6,key:'otp',title:'الحصول على OTP وإدخاله',desc:'اطلب رمز التحقق من الهيئة وأدخله'},
       {id:7,key:'cert',title:'طلب شهادة الامتثال',desc:'احصل على CSID الامتثال من الهيئة'},
-      {id:8,key:'acceptance',title:'تنفيذ فحوصات الامتثال',desc:'أكمل قائمة القبول (17 اختباراً) مع الأدلة'},
+      {id:8,key:'acceptance',title:'تنفيذ فحوصات الامتثال',desc:'أكمل قائمة القبول (16 اختبارًا) مع الأدلة'},
       {id:9,key:'production',title:'طلب شهادة الإنتاج',desc:'احصل على CSID الإنتاج بعد اجتياز القبول'},
       {id:10,key:'readiness',title:'التحقق من الجاهزية وتفعيل الإصدار',desc:'تأكد من اكتمال المتطلبات وفعل الإنتاج بموافقة المالك'},
     ];
@@ -961,56 +961,55 @@ export async function renderCompliance({api,shell,esc,loadSignal}){
     }
 
     return FLOW_STEPS.map(step => {
-      const stepData = flowState.details?.[step.key] || {};
-      let statusClass = 'pending';
-      let statusText = 'غير مهيأة';
+      const details = flowState.details || {};
+      const stepErrors = (flowState.errors || []).filter(e => isErrorForStep(e, step.id));
+      const compliance = details.complianceCsid;
+      const production = details.productionCsid;
+      const checks = details.complianceChecks || {};
+      const requiredChecks = ['388:01', '381:01', '383:01', '388:02', '381:02', '383:02'];
+      const matchedChecks = requiredChecks.every(k => checks[k]?.passed === true);
+      const stepData = details[step.key] || {};
+      let statusClass = step.id < flowState.step ? 'completed' : step.id === flowState.step ? 'current' : 'pending';
+      let statusText = step.id < flowState.step ? 'مكتمل محليًا' : step.id === flowState.step ? 'الحالي' : 'غير مهيأة';
       let actionHtml = '';
 
-      // Determine step status based on actual state
-      if (step.id < flowState.step) {
+      if (step.id === flowState.step && stepErrors.length > 0) statusText = 'بيانات ناقصة';
+
+      // Derive displayed status from the API's actual field names; never infer
+      // official acceptance merely from step progression or generic active state.
+      const verifiedLocally = (step.id === 4 && details.key?.configured) ||
+        (step.id === 5 && details.csr?.generated) ||
+        (step.id === 6 && details.otp?.status === 'entered');
+      if (verifiedLocally) {
         statusClass = 'completed';
-        statusText = 'مكتمل';
-      } else if (step.id === flowState.step) {
-        statusClass = 'current';
-        // Check if there are errors for this step (data missing)
-        const stepErrors = flowState.errors.filter(e => isErrorForStep(e, step.id));
-        if (stepErrors.length > 0) {
-          statusText = 'بيانات ناقصة';
-          statusClass = 'current';
-        } else {
-          statusText = 'الحالي';
-        }
+        statusText = 'تم التحقق محليًا';
+      }
+      if (step.id === 7 && compliance?.status === 'active') {
+        statusClass = 'completed';
+        statusText = 'شهادة الامتثال محفوظة';
+      }
+      if (step.id === 8 && matchedChecks && step.id < flowState.step) {
+        statusClass = 'completed';
+        statusText = 'فحوصات المستندات الستة مكتملة';
+      }
+      if (step.id === 9 && production?.status === 'active') {
+        statusClass = 'completed';
+        statusText = 'شهادة الإنتاج محفوظة';
+      }
+      if (step.id === 10 && details.productionReady === true && flowState.stepStatus === 'completed') {
+        statusClass = 'completed';
+        statusText = 'الجاهزية مكتملة';
       }
 
-      // Check for authority rejection in this step
       const stepRejection = stepData.rejection || stepData.error;
-      if (stepRejection && step.id >= flowState.step) {
-        statusText = 'رفض الهيئة';
+      if (stepRejection) {
+        statusText = 'خطأ في خطوة الربط';
         statusClass = 'rejected';
       }
-
-      // Check for in-progress state
-      if (stepData.status === 'requested' || stepData.status === 'sending' || stepData.status === 'in_progress') {
-        statusText = 'جاري تنفيذ الطلب';
-        statusClass = 'current';
-      }
-
-      // Check for local success (verified locally but not yet accepted by authority)
-      if (stepData.status === 'verified' || stepData.status === 'local_success') {
-        statusText = 'تم التحقق محليًا';
-        statusClass = 'completed';
-      }
-
-      // Check for authority acceptance
-      if (stepData.status === 'accepted' || stepData.status === 'active') {
-        statusText = 'مقبول لدى الهيئة';
-        statusClass = 'completed';
-      }
-
-      // Check for registration complete
-      if (step.id === 10 && flowState.step === 10 && flowState.ready) {
-        statusText = 'شهادة الإنتاج محفوظة';
-        statusClass = 'completed';
+      if (step.id === 8 && step.id === flowState.step &&
+          Object.values(checks).some(c => c?.passed === false)) {
+        statusText = 'فشل فحص مستند';
+        statusClass = 'rejected';
       }
 
       if (step.id === 1) {
