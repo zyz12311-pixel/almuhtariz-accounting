@@ -65,7 +65,7 @@ function normalizeConfig(input) {
   if (!/^1-[^|]+\|2-[^|]+\|3-[^|]+$/.test(fields.serialNumber)) {
     throw new TypeError('رقم CSR التسلسلي يجب أن يتبع الصيغة 1-…|2-…|3-…');
   }
-  if (!/^[01]{4}$/.test(fields.invoiceType)) throw new TypeError('مؤشر أنواع الفواتير في CSR يجب أن يتكون من أربعة أرقام 0 أو 1');
+  if (!/^[01]{4}$/.test(fields.invoiceType) || fields.invoiceType === '0000') throw new TypeError('مؤشر أنواع الفواتير في CSR يجب أن يتكون من أربعة أرقام 0 أو 1 ولا يجوز أن تكون جميعها صفرًا');
   if (fields.organizationIdentifier[10] === '1' && !/^\d{10}$/.test(fields.organizationUnitName)) {
     throw new TypeError('وحدة المنشأة في مجموعة VAT يجب أن تكون رقم TIN من 10 أرقام');
   }
@@ -96,7 +96,7 @@ function extensionRequest(config) {
   const generalNames = new asn1js.Sequence({ value: [directoryName] });
   const extensions = new asn1js.Sequence({
     value: [
-      extension(OID.certificateTemplate, encode(string(config.template, true))),
+      extension(OID.certificateTemplate, encode(string(config.template))),
       extension(OID.subjectAlternativeName, encode(generalNames)),
     ],
   });

@@ -313,28 +313,44 @@ export function createApp({ dbFile, licensePath, tls, complianceIssuance = null,
     }
   }
 
-  // ---------- CSR generation helpers ----------
-  async function csrGenerate(issuerId) {
-    const profile = issuerProfile();
-    if (!profile) throw new HttpError(409, 'أنشئ ملف وحدة الإصدار المحلي قبل إنشاء CSR');
-    if (profile.registration_status !== 'not_registered') throw new HttpError(409, 'ملف الوحدة مسجل بالفعل؛ لا يمكن إنشاء CSR جديد');
-    const stored = await storedCredentialState(issuerId);
-    if (!stored.has_private_key) throw new HttpError(409, 'لم يُولّد مفتاح الوحدة بعد؛ وّلده أولاً');
-    const company = getSetting(db, 'company');
-    const config = {
-      commonName: `${company.name_ar || 'Almuhtariz'} - ${profile.local_id.slice(0, 8)}`,
-      serialNumber: `1-Almuhtariz|2-Accounting|3-${profile.local_id}`,
-      organizationIdentifier: company.vat_number,
-      organizationUnitName: (String(company.vat_number || '')[10] === '1' ? '' : (company.branch_name || company.name_ar || '')),
-      organizationName: company.name_ar || 'Almuhtariz',
-      countryName: 'SA',
-      invoiceType: '1100',
-      location: [company.city, company.district, company.street, company.building_number].filter(Boolean).join(', '),
-      industry: String(company.activity || ''),
-      template: onboardingEnvironment()==='production'?'ZATCA-Code-Signing':'PREZATCA-Code-Signing',
+  // ---------- CSR configuration (unified field sources) ----------
+  function buildCsrConfig(company, profile, overrides = {}, { requireIndustry = true } = {}) {
+    const vat = String(company.vat_number || '');
+    const isVatGroup = vat.length >= 11 && vat[10] === '1';
+    const organizationName = String(overrides.organizationName || company.name_ar || '').trim();
+    if (!organizationName) {
+      throw new HttpError(409, 'الاسم النظامي للمنشأة مطلوب قبل إنشاء CSR');
+    }
+    // The EGS unit must be uniquely identifiable even when one taxpayer has multiple units.
+    const defaultCommonName = `${organizationName} - ${profile.local_id}`;
+    const defaultSerialNumber = `1-Almuhtariz|2-Accounting|3-${profile.local_id}`;
+    let defaultUnitName;
+    if (isVatGroup) {
+      defaultUnitName = overrides.organizationUnitName || company.group_tin || '';
+      if (!/^\d{10}$/.test(defaultUnitName || '')) {
+        throw new HttpError(409, 'وحدة المنشأة في مجموعة ضريبة القيمة المضافة يجب أن تكون رقم TIN من 10 أرقام (أرسل organizationUnitName أو حدّث بيانات المنشأة بحقل group_tin)');
+      }
+    } else {
+      defaultUnitName = overrides.organizationUnitName || company.branch_name || company.name_ar || '';
+    }
+    const defaultIndustry = String(company.activity || '');
+    const resolvedIndustry = String(overrides.industry || defaultIndustry).trim();
+    if (requireIndustry && !resolvedIndustry) {
+      throw new HttpError(409, 'النشاط التجاري غير معرف؛ حدّث نشاط المنشأة أو أرسله في حقل industry قبل إنشاء CSR');
+    }
+    const defaultLocation = [company.city, company.district, company.street, company.building_number].filter(Boolean).join(', ');
+    return {
+      commonName: overrides.commonName || defaultCommonName,
+      serialNumber: overrides.serialNumber || defaultSerialNumber,
+      organizationIdentifier: overrides.organizationIdentifier || company.vat_number,
+      organizationUnitName: defaultUnitName,
+      organizationName,
+      countryName: overrides.countryName || 'SA',
+      invoiceType: overrides.invoiceType || '1100',
+      location: overrides.location || defaultLocation,
+      industry: resolvedIndustry,
+      template: overrides.template || (onboardingEnvironment() === 'production' ? 'ZATCA-Code-Signing' : 'PREZATCA-Code-Signing'),
     };
-    const keyPem = (await complianceSecretStore.load()).private_key_pem;
-    return { csrPem: null, fingerprint: '', config };
   }
 
   async function csrSignWithStoredKey(csrPem) {
@@ -1129,18 +1145,7 @@ route('POST','/api/compliance/certificate/migrate',async()=>{
     const stored = await storedCredentialState(profile.local_id);
     if(!stored.has_private_key)throw new HttpError(409, 'لم يُولّد مفتاح الوحدة بعد؛ وّلده أولاً عبر /api/compliance/key/generate');
     const company=getSetting(db,'company');
-    const config={
-      commonName: body.commonName || `${company.name_ar || 'Almuhtariz'} - ${profile.local_id.slice(0, 8)}`,
-      serialNumber: body.serialNumber || `1-Almuhtariz|2-Accounting|3-${profile.local_id}`,
-      organizationIdentifier: body.organizationIdentifier || company.vat_number,
-      organizationUnitName: body.organizationUnitName || (String(company.vat_number || '')[10] === '1' ? '' : (company.branch_name || company.name_ar || '')),
-      organizationName: body.organizationName || company.name_ar || 'Almuhtariz',
-      countryName: body.countryName || 'SA',
-      invoiceType: body.invoiceType || '1100',
-      location: body.location || [company.city, company.district, company.street, company.building_number].filter(Boolean).join(', '),
-      industry: body.industry || String(company.activity || ''),
-      template: body.template || (onboardingEnvironment()==='production'?'ZATCA-Code-Signing':'PREZATCA-Code-Signing'),
-    };
+    const config=buildCsrConfig(company, profile, body);
     const keyPem = (await complianceSecretStore.load()).private_key_pem;
     const { createZatcaCsr } = await import('./zatca/csr.js');
     const result = createZatcaCsr({ privateKeyPem: keyPem, config });
@@ -1174,18 +1179,7 @@ route('POST','/api/compliance/certificate/migrate',async()=>{
     const { verifyZatcaCsr } = await import('./zatca/csr.js');
     const company=getSetting(db,'company');
     const profile=issuerProfile();
-    const expected = profile ? {
-      commonName: body.commonName || `${company.name_ar || 'Almuhtariz'} - ${profile.local_id.slice(0, 8)}`,
-      serialNumber: body.serialNumber || `1-Almuhtariz|2-Accounting|3-${profile.local_id}`,
-      organizationIdentifier: body.organizationIdentifier || company.vat_number,
-      organizationUnitName: body.organizationUnitName || (String(company.vat_number || '')[10] === '1' ? '' : (company.branch_name || company.name_ar || '')),
-      organizationName: body.organizationName || company.name_ar || 'Almuhtariz',
-      countryName: body.countryName || 'SA',
-      invoiceType: body.invoiceType || '1100',
-      location: body.location || [company.city, company.district, company.street, company.building_number].filter(Boolean).join(', '),
-      industry: body.industry || String(company.activity || ''),
-      template: body.template || (onboardingEnvironment()==='production'?'ZATCA-Code-Signing':'PREZATCA-Code-Signing'),
-    } : null;
+    const expected = profile ? buildCsrConfig(company, profile, body, { requireIndustry: false }) : null;
     const result = verifyZatcaCsr(body.csrPem, expected || undefined);
     return { valid: result.valid, subject: result.subject, san: result.san, template: result.template, publicKeyFingerprint: result.publicKeyFingerprint };
   },{owner:true,external:true});
