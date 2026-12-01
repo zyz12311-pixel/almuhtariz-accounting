@@ -376,7 +376,12 @@ async function runIntegrationTest() {
     const maxCommonName = 'أ'.repeat(64);
     const atLimit = await postJson(generateUrl, {commonName: maxCommonName});
     assert.equal(atLimit.status, 200, JSON.stringify(atLimit.data));
-    assert.equal(atLimit.data.subject['2.5.4.3'], maxCommonName);
+    const verifiedAtLimit = await postJson(`${baseUrl}/api/compliance/csr/verify`, {
+      csrPem: atLimit.data.csrPem,
+      commonName: maxCommonName,
+    });
+    assert.equal(verifiedAtLimit.status, 200, JSON.stringify(verifiedAtLimit.data));
+    assert.equal(verifiedAtLimit.data.subject['2.5.4.3'], maxCommonName);
 
     const generated = await postJson(generateUrl, {industry:'bypass'});
     assert.equal(generated.status, 200, JSON.stringify(generated.data));
