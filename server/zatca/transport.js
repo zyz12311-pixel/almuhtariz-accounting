@@ -31,6 +31,15 @@ function extractZatcaDetails(body){
   return safe;
 }
 
+function redactLogText(value){
+  return String(value??'')
+    .replace(/-----BEGIN [^-]*PRIVATE KEY-----[\s\S]*?(?:-----END [^-]*PRIVATE KEY-----|$)/gi,'[REDACTED]')
+    .replace(/\b(otp|secret|binarySecurityToken|privateKey|accessToken|authorization|password)\b\s*[:=]\s*(?:"[^"]*"|'[^']*'|[^\s,;]+)/gi,'$1=[REDACTED]')
+    .replace(/\b(?:Bearer|Basic)\s+[A-Za-z0-9+/_=-]{8,}/gi,'[REDACTED]')
+    .replace(/\b\d{6}\b/g,'[REDACTED]')
+    .replace(/[A-Za-z0-9+/_=-]{96,}/g,'[REDACTED]')
+    .slice(0,500);
+}
 function safeLogEntry(environment,operation,httpStatus,state,errorCode,errorMessage){
   return{
     timestamp:new Date().toISOString(),
@@ -38,8 +47,8 @@ function safeLogEntry(environment,operation,httpStatus,state,errorCode,errorMess
     operation,
     httpStatus:httpStatus||null,
     state,
-    errorCode:typeof errorCode==='string'?errorCode:null,
-    errorMessage:typeof errorMessage==='string'?errorMessage.slice(0,500):null,
+    errorCode:typeof errorCode==='string'&&/^[A-Za-z][A-Za-z0-9_.-]{0,79}$/.test(errorCode)?errorCode:null,
+    errorMessage:typeof errorMessage==='string'?redactLogText(errorMessage):null,
   };
 }
 
@@ -48,6 +57,7 @@ export function createTransport({environment='simulation',binarySecurityToken,se
   if(environment!=='simulation'&&(!binarySecurityToken||!secret))throw Error('شهادة الجهاز وبيانات مصادقته غير مهيأة');
   const base=BASES[environment];
   const connectionLog=[];
+  const recordConnectionLog=entry=>{connectionLog.push(entry);if(connectionLog.length>200)connectionLog.shift();};
   return {
    async submit({operation,uuid,invoiceHash,xml,officialValidation}){
      if(!['reporting','clearance'].includes(operation))throw Error('نوع الإرسال غير صالح');
@@ -56,19 +66,19 @@ export function createTransport({environment='simulation',binarySecurityToken,se
      let response;try{response=await fetchImpl(base+'/invoices/'+operation+'/single',{method:'POST',headers,body:JSON.stringify({uuid,invoiceHash,invoice:Buffer.from(xml,'utf8').toString('base64')}),signal:AbortSignal.timeout(30000)});}catch(error){
       const timeout=error.name==='TimeoutError'||error.cause?.name==='TimeoutError'||error.code==='ETIMEDOUT';
       const entry=safeLogEntry(environment,operation,null,'retry',error.code||error.name,timeout?'انتهت مهلة الاتصال بالهيئة':'انقطع الاتصال بالهيئة');
-      connectionLog.push(entry);
+      recordConnectionLog(entry);
       return{state:'retry',reason:timeout?'انتهت مهلة الاتصال بالهيئة؛ سيعاد إرسال المستند نفسه':'انقطع الاتصال بالهيئة؛ سيعاد إرسال المستند نفسه',errorCode:error.code||error.name};
      }
      if(response.status===401||response.status===403){
       const entry=safeLogEntry(environment,operation,response.status,'blocked',null,`auth: رفضت الهيئة المصادقة (${response.status})`);
-      connectionLog.push(entry);
+      recordConnectionLog(entry);
       return{state:'blocked',reason:`auth: رفضت الهيئة المصادقة (${response.status})؛ تحقق من الشهادة وبياناتها`,httpStatus:response.status};
      }
      if(response.status===409){
       let details={};
       try{details=extractZatcaDetails(await response.json());}catch{}
       const entry=safeLogEntry(environment,operation,response.status,'rejected',details.errorCode,details.errorMessage||`تعارض في الطلب (HTTP 409)`);
-      connectionLog.push(entry);
+      recordConnectionLog(entry);
       return{state:'rejected',reason:details.errorMessage||`رفضت الهيئة الطلب بسبب تعارض (HTTP 409)${details.errorCode?'; ZATCA: '+details.errorCode:''}`,httpStatus:response.status,errorCode:details.errorCode,result:details,warnings:details.warningMessages};
      }
      let result;try{result=await response.json();}catch{return{state:response.status>=500?'retry':'rejected',reason:'رد غير قابل للقراءة من الهيئة',httpStatus:response.status};}
@@ -77,20 +87,20 @@ export function createTransport({environment='simulation',binarySecurityToken,se
      if([429,500,502,503,504].includes(response.status))return{state:'retry',reason:`استجابة مؤقتة من الهيئة (${response.status})`,httpStatus:response.status,result,warnings};
      if(response.status<200||response.status>=300){
       const entry=safeLogEntry(environment,operation,response.status,'rejected',details.errorCode,details.errorMessage||`رفضت الهيئة الطلب (HTTP ${response.status})`);
-      connectionLog.push(entry);
+      recordConnectionLog(entry);
       return{state:'rejected',reason:details.errorMessage||errors.join('؛ ')||`رفضت الهيئة الطلب (HTTP ${response.status})`,httpStatus:response.status,errorCode:details.errorCode,result,warnings};
      }
      const accepted=operation==='reporting'?result.reportingStatus==='REPORTED':result.clearanceStatus==='CLEARED'&&Boolean(result.clearedInvoice);
      if(!accepted||errors.length){
       const entry=safeLogEntry(environment,operation,response.status,'rejected',details.errorCode,details.errorMessage||errors.join('؛ ')||'لم تؤكد الهيئة حالة القبول المتوقعة');
-      connectionLog.push(entry);
+      recordConnectionLog(entry);
       return{state:'rejected',reason:details.errorMessage||errors.join('؛ ')||'لم تؤكد الهيئة حالة القبول المتوقعة',httpStatus:response.status,errorCode:details.errorCode,result,warnings};
      }
      const entry=safeLogEntry(environment,operation,response.status,'accepted',null,null);
-     connectionLog.push(entry);
+     recordConnectionLog(entry);
      return{state:'accepted',httpStatus:response.status,result,warnings};
     },
-    getConnectionLog(){return connectionLog.slice();}
+    getConnectionLog(){return connectionLog.map(entry=>({...entry}));}
   };
 }
 async function sha256(xml){const {createHash}=await import('node:crypto');return createHash('sha256').update(xml).digest('base64');}
