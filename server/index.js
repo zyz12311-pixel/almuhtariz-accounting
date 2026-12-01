@@ -912,12 +912,10 @@ route('POST','/api/compliance/certificate/migrate',async()=>{
   async function saveOnboardingCredential(profile,stage,result,environment,renewal){
     const stored=await complianceSecretStore.load();
     if(stored.issuer_id!==profile.local_id)throw new HttpError(409,'هوية مخزن الاعتماد غير مطابقة');
-    // For production stage, verify the production requestID matches the compliance requestID
-    if(stage==='production'){
-      const complianceCred=stored.compliance_credential;
-      if(!complianceCred?.requestID)throw new HttpError(409,'معرف طلب الامتثال مفقود');
-      if(String(result.requestID)!==String(complianceCred.requestID))throw new HttpError(409,'معرف طلب الإنتاج لا يطابق معرف طلب الامتثال');
-    }
+    // ZATCA issues a distinct production requestID; the compliance requestID is
+    // supplied as compliance_request_id to /production/csids.
+    if(stage==='production'&&!stored.compliance_credential?.requestID)
+      throw new HttpError(409,'معرف طلب الامتثال مفقود');
     let pem=Buffer.from(result.binarySecurityToken,'base64').toString('utf8');
     if(!pem.includes('-----BEGIN CERTIFICATE-----'))pem='-----BEGIN CERTIFICATE-----\n'+Buffer.from(result.binarySecurityToken,'base64').toString('base64').match(/.{1,64}/g).join('\n')+'\n-----END CERTIFICATE-----';
     const cert=loadEcdsaCertificate(pem);
