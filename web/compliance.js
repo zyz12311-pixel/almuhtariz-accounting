@@ -1012,7 +1012,7 @@ export async function renderCompliance({api,shell,esc,loadSignal}){
       // Derive displayed status from the API's actual field names; never infer
       // official acceptance merely from step progression or generic active state.
       const verifiedLocally = (step.id === 4 && details.key?.configured) ||
-        (step.id === 5 && details.csr?.generated) ||
+        (step.id === 5 && details.csr?.generated && !state.csr_regeneration_required) ||
         (step.id === 6 && details.otp?.status === 'entered');
       if (verifiedLocally) {
         statusClass = 'completed';
