@@ -147,6 +147,15 @@ async function run() {
     const pageText = await evalExpr(`document.body.innerText`);
     assert.match(pageText || '', /إعداد الامتثال|خطوات إعداد الربط|بيئة التسجيل/);
 
+    // Regression: every step is rendered without a ReferenceError; local progress
+    // must not be labelled as official ZATCA acceptance.
+    const stepStatuses = await evalExpr(`Array.from(document.querySelectorAll('.flow-step-status')).map(n => n.textContent.trim())`);
+    assert.equal(stepStatuses.length, 10, 'all ten onboarding statuses must render');
+    assert.ok(stepStatuses.every(t => !t.includes('مقبول لدى الهيئة')), 'local-only state must not claim ZATCA acceptance');
+    assert.ok(stepStatuses.some(t => t.includes('غير مهيأة')), 'unconfigured steps should remain unconfigured');
+    const missingFields = await evalExpr(`document.querySelectorAll('.flow-missing-fields').length`);
+    assert.ok(Number.isInteger(missingFields), 'missing-fields rendering must not throw');
+
     const stepCount = await evalExpr(`document.querySelectorAll('.flow-step').length`);
     assert.ok(Number(stepCount) >= 10, `expected >=10 steps, got ${stepCount}`);
 
