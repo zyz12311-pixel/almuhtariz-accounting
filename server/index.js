@@ -43,7 +43,7 @@ import {listPriceLevels,createPriceLevel,updatePriceLevel,deletePriceLevel,listI
 import { complianceAcceptance } from './compliance-acceptance.js';
 import { createWindowsDpapiStore } from './zatca/windows-dpapi.js';
 import { generateAndStoreIssuerKey, getIssuerKeyStatus, IssuerKeyConflict } from './zatca/keys.js';
-import { loadEcdsaCertificate, loadEcdsaPrivateKey } from './zatca/node-crypto.js';
+import { loadEcdsaCertificate, loadEcdsaPrivateKey, decodeZatcaCertificate } from './zatca/node-crypto.js';
 import { signInvoiceXml } from './zatca/signature.js';
 import { buildInvoiceXml, candidateHash, regulatoryCandidateHash } from './zatca/xml.js';
 import { createComplianceIssuance } from './zatca/issuance.js';
@@ -943,9 +943,14 @@ route('POST','/api/compliance/certificate/migrate',async()=>{
     // supplied as compliance_request_id to /production/csids.
     if(stage==='production'&&!renewal&&!stored.compliance_credential?.requestID)
       throw new HttpError(409,'معرف طلب الامتثال مفقود');
-    let pem=Buffer.from(result.binarySecurityToken,'base64').toString('utf8');
-    if(!pem.includes('-----BEGIN CERTIFICATE-----'))pem='-----BEGIN CERTIFICATE-----\n'+Buffer.from(result.binarySecurityToken,'base64').toString('base64').match(/.{1,64}/g).join('\n')+'\n-----END CERTIFICATE-----';
-    const cert=loadEcdsaCertificate(pem);
+    let decoded;
+    try {
+      decoded = decodeZatcaCertificate(result.binarySecurityToken);
+    } catch (error) {
+      throw new HttpError(409, 'فشل فك ترميز الشهادة المستلمة: ' + error.message);
+    }
+    const pem = decoded.pem;
+    const cert = decoded.certificate;
     const pub=crypto.createPublicKey(loadEcdsaPrivateKey(stored.private_key_pem).nodeKey).export({format:'der',type:'spki'});
     if(!pub.equals(cert.publicKey.export({format:'der',type:'spki'})))throw new HttpError(409,'الشهادة المستلمة لا تطابق مفتاح الوحدة');
     if(renewal&&(Date.parse(cert.validFrom)>Date.now()||Date.parse(cert.validTo)<=Date.now()))throw new HttpError(409,'شهادة التجديد خارج فترة صلاحيتها');

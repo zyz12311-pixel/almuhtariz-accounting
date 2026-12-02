@@ -116,3 +116,42 @@ export function loadEcdsaCertificate(pem) {
   assertKey(certificate.publicKey);
   return certificate;
 }
+
+export function decodeZatcaCertificate(input) {
+  if (!input || typeof input !== 'string') {
+    throw new Error('Certificate input must be a non-empty string');
+  }
+
+  if (!/^[A-Za-z0-9+/=]+$/.test(input)) {
+    throw new Error('Invalid Base64 encoding in certificate');
+  }
+
+  let decoded;
+  try {
+    decoded = Buffer.from(input, 'base64');
+  } catch {
+    throw new Error('Invalid Base64 encoding in certificate');
+  }
+
+  const asUtf8 = decoded.toString('utf8');
+
+  if (asUtf8.includes('-----BEGIN CERTIFICATE-----')) {
+    const cert = new X509Certificate(asUtf8);
+    assertKey(cert.publicKey);
+    return { pem: asUtf8, certificate: cert };
+  }
+
+  let der = decoded;
+  if (/^[A-Za-z0-9+/=]+$/.test(asUtf8)) {
+    try {
+      const doubleDecoded = Buffer.from(asUtf8, 'base64');
+      der = doubleDecoded;
+    } catch {
+    }
+  }
+
+  const pem = '-----BEGIN CERTIFICATE-----\n' + der.toString('base64').match(/.{1,64}/g).join('\n') + '\n-----END CERTIFICATE-----\n';
+  const cert = new X509Certificate(pem);
+  assertKey(cert.publicKey);
+  return { pem, certificate: cert };
+}
