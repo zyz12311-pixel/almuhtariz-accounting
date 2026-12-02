@@ -106,6 +106,14 @@ const mockBuildInvoiceXml = ({ invoice, company, buyer, taxes, includeQr }) => {
 </Invoice>`;
 };
 
+// Mock signWithOfficialSdk for test environment (no Java SDK)
+const mockSignWithOfficialSdk = async ({ invoiceXml, privateKeyPem, certificatePem }) => {
+  // Return a mock signed XML with a signature element and invoiceHash
+  const signedXml = invoiceXml.replace('</Invoice>', '<cac:Signature xmlns:cac="urn:oasis:names:specification:ubl:schema:xsd:CommonAggregateComponents-2"><cbc:ID>mock-signature</cbc:ID></cac:Signature></Invoice>');
+  const invoiceHash = crypto.createHash('sha256').update(signedXml).digest('base64');
+  return { xml: signedXml, invoiceHash };
+};
+
 function makeMockFetch(responses) {
   let callIndex = 0;
   return async (url, options) => {
@@ -190,7 +198,10 @@ KoZIzj0CAQYFK4EEACIDYgAEJQ==
       environment: 'simulation'
     }
   });
-  
+
+  // Set up csr_config with valid invoiceType (1100 = both standard and simplified)
+  db.prepare("INSERT INTO compliance_state(key,value) VALUES('csr_config',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value").run(JSON.stringify({ invoiceType: '1100' }));
+
   const result = await generateComplianceSamples({
     profile,
     db,
@@ -213,7 +224,8 @@ KoZIzj0CAQYFK4EEACIDYgAEJQ==
     },
     // Use mock functions for test environment
     regulatoryCandidateHash: mockRegulatoryCandidateHash,
-    buildInvoiceXml: mockBuildInvoiceXml
+    buildInvoiceXml: mockBuildInvoiceXml,
+    signWithOfficialSdk: mockSignWithOfficialSdk
   });
   
   assert.ok(result.documents);
