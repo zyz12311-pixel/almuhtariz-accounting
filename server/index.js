@@ -156,6 +156,9 @@ export function createApp({ dbFile, licensePath, tls, complianceIssuance = null,
             console.warn(`[Onboarding Recovery] Detected incomplete ${onboardingRecovery.stage} onboarding: ${onboardingRecovery.message}`);
           }
           
+          // Sync SQLite from DPAPI first (may resolve pending requests if credentials exist)
+          await syncSqliteFromDpapi(db, complianceSecretStore, profile);
+          
           // Check for pending requests (unknown results from network interruption)
           const pendingRequests = await checkPendingOnboardingRequests(db, complianceSecretStore);
           for (const req of pendingRequests) {
@@ -176,9 +179,6 @@ export function createApp({ dbFile, licensePath, tls, complianceIssuance = null,
               console.warn(`[Onboarding Recovery] Could not resolve pending ${req.stage} request: ${resolveError.message}`);
             }
           }
-          
-          // Sync SQLite from DPAPI if DPAPI has valid credentials but SQLite is missing
-          await syncSqliteFromDpapi(db, complianceSecretStore, profile);
         }
       } catch (recoveryError) {
         console.warn('[Onboarding Recovery] Detection failed:', recoveryError.message);

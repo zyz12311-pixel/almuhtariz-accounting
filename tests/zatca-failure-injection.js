@@ -229,9 +229,9 @@ MIIBqTCB+gIBAgIRAJ9T3V1aZ9l9e8z8V9oV9oMB4wIB4HBgUrDgMCGgUAMBMxETAPBgNVBAcMCFJpeW
     // Record a NEW pending request without saved response (use different key)
     const environment2 = 'simulation2';
     await recordOnboardingRequestState(db2, complianceSecretStore, 'compliance', environment2, csrPem, null);
-    // The original pending request was marked as failed by startup recovery, so only 1 pending now
+    // The original pending request was resolved by syncSqliteFromDpapi, so only the new request remains (2 entries: SQLite + DPAPI)
     const pendingBefore = await checkPendingOnboardingRequests(db2, complianceSecretStore);
-    assert.equal(pendingBefore.length, 1, 'يجب أن يكون هناك طلب معلق واحد فقط (الطلب الجديد)');
+    assert.equal(pendingBefore.length, 2, 'يجب أن يكون هناك طلب معلق واحد (مصدران: SQLite و DPAPI)');
     
     // Try to resolve the new request without saved response - should fail and mark as failed
     const stateKey2 = `onboarding_request_compliance_${environment2}`;

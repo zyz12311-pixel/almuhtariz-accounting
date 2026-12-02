@@ -178,7 +178,7 @@ export async function syncSqliteFromDpapi(db, complianceSecretStore, profile) {
     // Resolve pending onboarding requests if credentials exist
     if (stored.compliance_credential) {
       const key = `onboarding_request_compliance_${environment}`;
-      // Resolve in SQLite
+      // Resolve in SQLite (resolve both pending and failed)
       db.prepare("UPDATE compliance_state SET value=? WHERE key=?")
         .run(JSON.stringify({ status: 'resolved', resolvedAt: new Date().toISOString() }), key);
       // Resolve in DPAPI
@@ -186,7 +186,7 @@ export async function syncSqliteFromDpapi(db, complianceSecretStore, profile) {
         try {
           const stored2 = await complianceSecretStore.load();
           const requests = stored2.onboarding_requests || {};
-          if (requests[key]?.status === 'pending') {
+          if (requests[key] && (requests[key].status === 'pending' || requests[key].status === 'failed')) {
             requests[key] = { ...requests[key], status: 'resolved', resolvedAt: new Date().toISOString() };
             await complianceSecretStore.save({ ...stored2, onboarding_requests: requests });
           }
@@ -195,7 +195,7 @@ export async function syncSqliteFromDpapi(db, complianceSecretStore, profile) {
     }
     if (stored.production_credential) {
       const key = `onboarding_request_production_${environment}`;
-      // Resolve in SQLite
+      // Resolve in SQLite (resolve both pending and failed)
       db.prepare("UPDATE compliance_state SET value=? WHERE key=?")
         .run(JSON.stringify({ status: 'resolved', resolvedAt: new Date().toISOString() }), key);
       // Resolve in DPAPI
@@ -203,7 +203,7 @@ export async function syncSqliteFromDpapi(db, complianceSecretStore, profile) {
         try {
           const stored2 = await complianceSecretStore.load();
           const requests = stored2.onboarding_requests || {};
-          if (requests[key]?.status === 'pending') {
+          if (requests[key] && (requests[key].status === 'pending' || requests[key].status === 'failed')) {
             requests[key] = { ...requests[key], status: 'resolved', resolvedAt: new Date().toISOString() };
             await complianceSecretStore.save({ ...stored2, onboarding_requests: requests });
           }
@@ -257,6 +257,39 @@ export async function resumeOnboarding({ profile, db, complianceSecretStore, rel
 
   if (typeof complianceSecretStore.loadRawResponse !== 'function') {
     throw new Error('مخزن الاعتماد لا يدعم استعادة الاستجابات الخام؛ لا يمكن استئناف التسجيل');
+  }
+
+  // Get current CSR and verify fingerprint matches pending request
+  const csrPem = db.prepare("SELECT value FROM compliance_state WHERE key='csr_pem'").get()?.value;
+  if (!csrPem) {
+    throw new Error('CSR الحالي مفقود؛ لا يمكن التحقق من بصمة CSR');
+  }
+  const currentFingerprint = await computeCsrFingerprint(csrPem);
+  const pendingKey = `onboarding_request_${detection.stage}_${environment}`;
+  let storedFingerprint = null;
+  
+  // Check SQLite for stored fingerprint
+  const sqliteState = db.prepare("SELECT value FROM compliance_state WHERE key=?").get(pendingKey);
+  if (sqliteState?.value) {
+    try {
+      const parsed = JSON.parse(sqliteState.value);
+      storedFingerprint = parsed.csrFingerprint;
+    } catch {}
+  }
+  
+  // Check DPAPI for stored fingerprint (fallback)
+  if (!storedFingerprint && complianceSecretStore && complianceSecretStore.has()) {
+    try {
+      const dpapiStored = await complianceSecretStore.load();
+      const requests = dpapiStored.onboarding_requests || {};
+      if (requests[pendingKey]?.csrFingerprint) {
+        storedFingerprint = requests[pendingKey].csrFingerprint;
+      }
+    } catch {}
+  }
+  
+  if (storedFingerprint && storedFingerprint !== currentFingerprint) {
+    throw new Error('بصمة CSR الحالية لا تطابق بصمة الطلب المعلق؛ تم تغيير CSR، لا يمكن استئناف التسجيل');
   }
 
   if (detection.stage === 'compliance') {
