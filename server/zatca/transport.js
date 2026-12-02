@@ -111,6 +111,8 @@ export class OnboardingGatewayError extends Error {
     this.status = status;
     this.httpStatus = httpStatus;
     this.details = details; // Contains ZATCA error details: errorCode, errorMessage, stage, timestamp, etc.
+    this.isLocalConflict = details.isLocalConflict === true;
+    this.isExternalConflict = details.isExternalConflict === true;
   }
 }
 
@@ -129,6 +131,29 @@ function onboardingRejection(stage, status, zatcaDetails = {}) {
   };
 
   if ([400, 401, 403, 409, 422].includes(status)) {
+    // Classify 409 based on ZATCA error code (primary) and message (fallback)
+    // ZATCA error codes for external conflicts (duplicate CSID/certificate):
+    // - DUPLICATE_CSR, DUPLICATE_CERTIFICATE, CSID_ALREADY_EXISTS, etc.
+    // Local conflicts (credential mismatch, missing data) don't have specific ZATCA codes
+    const zatcaErrorCode = zatcaDetails.zatcaErrorCode || zatcaDetails.errorCode || '';
+    const isExternalConflictCode = /DUPLICATE|ALREADY_EXISTS|CSID.*EXIST|CERTIFICATE.*EXIST/i.test(zatcaErrorCode);
+    
+    const errorMessage = zatcaDetails.errorMessage || '';
+    const isExternalConflictText = /CSID.*already exists|certificate.*already exists|duplicate.*CSID|duplicate.*certificate/i.test(errorMessage);
+    
+    const isExternalConflict = status === 409 && (isExternalConflictCode || isExternalConflictText);
+    
+    // Local conflicts: credential store mismatch, missing requestID, etc.
+    // These are typically 409 from our own validation before calling ZATCA
+    const isLocalConflict = status === 409 && !isExternalConflict && (
+      errorMessage.includes('هوية مخزن الاعتماد غير مطابقة') ||
+      errorMessage.includes('معرف طلب الامتثال مفقود') ||
+      errorMessage.includes('issuer_id') ||
+      errorMessage.includes('requestID') ||
+      errorMessage.includes('credential store') ||
+      errorMessage.includes('compliance_request_id')
+    );
+
     const reason = stage === 'compliance' || stage === 'renewal'
       ? 'رفضت الهيئة طلب الشهادة. تحقق من رمز بوابة فاتورة للبيئة المختارة ومن طلب CSR'
       : 'رفضت الهيئة الطلب. تحقق من بيانات اعتماد الامتثال وبيانات الطلب';
@@ -138,7 +163,11 @@ function onboardingRejection(stage, status, zatcaDetails = {}) {
       .filter(value => typeof value === 'string' && value.trim())
       .map(value => value.trim().slice(0, 500))
       .slice(0, 3).join('؛ ').slice(0, 1200);
-    return new OnboardingGatewayError(reason + code + (detail ? ': ' + detail : ''), 422, status, baseDetails);
+    return new OnboardingGatewayError(reason + code + (detail ? ': ' + detail : ''), 422, status, {
+      ...baseDetails,
+      isLocalConflict,
+      isExternalConflict,
+    });
   }
   return new OnboardingGatewayError('تعذر إكمال طلب الربط لدى الهيئة' + code, 502, status, baseDetails);
 }

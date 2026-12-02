@@ -55,7 +55,13 @@ import {
   checkComplianceDocument,
   requestProductionCsid,
   checkReadiness,
-  getOnboardingEnvironment
+  getOnboardingEnvironment,
+  detectIncompleteOnboarding,
+  resumeOnboarding,
+  handleZatca409Error,
+  checkPendingOnboardingRequests,
+  handleUnknownOnboardingResult,
+  syncSqliteFromDpapi,
 } from './zatca/onboarding.js';
 import { getOfficialSdkRuntime, checkOfficialSdkConfiguration } from './zatca/runtime-sdk.js';
 
@@ -85,6 +91,7 @@ export function createApp({ dbFile, licensePath, tls, complianceIssuance = null,
     db.close();
     throw new Error('Database issuance mode does not match ALMUHTARIZ_RELEASE_ENV');
   }
+
   const recoveredComplianceWork=recoverInterruptedComplianceWork(db),fails = new Map(), routes = [], jobs=maintenance(dbFile);
   // In-memory OTP store (not persisted to DB) - keyed by user ID, cleared after use
   const otpMemoryStore = new Map();
@@ -136,6 +143,48 @@ export function createApp({ dbFile, licensePath, tls, complianceIssuance = null,
   };
 
   const syncStatus = () => ({ mode: 'local', cloud_configured:syncInfo(db).configured, ...syncInfo(db), pending: db.prepare('SELECT COUNT(*) n FROM sync_outbox o LEFT JOIN sync_receipts r ON r.event_id=o.event_id WHERE r.event_id IS NULL').get().n });
+
+  // Phase 3: Startup onboarding recovery detection (after issuerProfile is defined)
+  let onboardingRecovery = null;
+  if (complianceSecretStore && complianceSecretStore.has()) {
+    (async () => {
+      try {
+        const profile = issuerProfile();
+        if (profile) {
+          onboardingRecovery = detectIncompleteOnboarding(db);
+          if (onboardingRecovery?.incomplete) {
+            console.warn(`[Onboarding Recovery] Detected incomplete ${onboardingRecovery.stage} onboarding: ${onboardingRecovery.message}`);
+          }
+          
+          // Check for pending requests (unknown results from network interruption)
+          const pendingRequests = await checkPendingOnboardingRequests(db, complianceSecretStore);
+          for (const req of pendingRequests) {
+            console.warn(`[Onboarding Recovery] Found pending ${req.stage} request (${req.source}): ${req.key}`);
+            // Attempt to resolve from saved raw response
+            try {
+              await handleUnknownOnboardingResult({
+                profile,
+                db,
+                complianceSecretStore,
+                releaseEnvironment,
+                saveNewOnboardingCredential,
+                stage: req.stage,
+                environment: req.environment,
+              });
+              console.warn(`[Onboarding Recovery] Resolved pending ${req.stage} request from saved response`);
+            } catch (resolveError) {
+              console.warn(`[Onboarding Recovery] Could not resolve pending ${req.stage} request: ${resolveError.message}`);
+            }
+          }
+          
+          // Sync SQLite from DPAPI if DPAPI has valid credentials but SQLite is missing
+          await syncSqliteFromDpapi(db, complianceSecretStore, profile);
+        }
+      } catch (recoveryError) {
+        console.warn('[Onboarding Recovery] Detection failed:', recoveryError.message);
+      }
+    })();
+  }
 
   // ---------- Compliance issuance wiring ----------
   let complianceIssuanceInstance = null;
@@ -933,6 +982,25 @@ route('POST','/api/compliance/certificate/migrate',async()=>{
       return await saveOnboardingCredential(profile,stage,result,environment);
     } catch(error) {
       if(error instanceof HttpError)throw error;
+      if (error instanceof OnboardingGatewayError && error.isExternalConflict) {
+        // External 409 from ZATCA - attempt recovery
+        try {
+          const stored = await complianceSecretStore.load();
+          const credentials = stage === 'compliance' ? stored.compliance_credential : stored.production_credential;
+          const recovery = await handleZatca409Error(error, stage, {
+            profile,
+            db,
+            complianceSecretStore,
+            releaseEnvironment,
+            credentials,
+          });
+          if (recovery.recovered) {
+            return { ok: true, csid: recovery.csid, recovered: true, message: recovery.message };
+          }
+        } catch (recoveryError) {
+          // Recovery failed, throw original error
+        }
+      }
       throw new OnboardingGatewayError('تعذر التحقق من الشهادة المستلمة أو حفظها محلياً. راجع حالة الوحدة في بوابة فاتورة قبل إعادة الطلب',502);
     }
   }
@@ -970,6 +1038,52 @@ route('POST','/api/compliance/certificate/migrate',async()=>{
     db.prepare("INSERT INTO compliance_state(key,value) VALUES('onboarding_environment',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value").run(body.environment);
     return {environment:body.environment};
   },{owner:true});
+
+  // Phase 3: Onboarding recovery status and resume endpoint
+  route('GET','/api/compliance/onboarding/recovery',async()=>{
+    const profile = issuerProfile();
+    if (!profile) return { incomplete: false, message: 'لا يوجد ملف وحدة إصدار' };
+    const detection = detectIncompleteOnboarding(db);
+    if (!detection.incomplete) return { incomplete: false };
+    return {
+      incomplete: true,
+      stage: detection.stage,
+      environment: detection.environment,
+      message: detection.message,
+      can_resume: true,
+    };
+  },{owner:true});
+
+  route('POST','/api/compliance/onboarding/resume',async({user})=>{
+    if (user.role !== 'owner') throw new HttpError(403, 'استئناف التسجيل للمالك فقط');
+    const profile = issuerProfile();
+    if (!profile) throw new HttpError(409, 'أنشئ ملف وحدة الإصدار المحلي أولاً');
+    if (!complianceSecretStore) throw new HttpError(503, 'مخزن DPAPI غير متاح');
+    if (!complianceSecretStore.has()) throw new HttpError(409, 'لا توجد بيانات اعتماد محفوظة للاستئناف');
+
+    const detection = detectIncompleteOnboarding(db);
+    if (!detection.incomplete) {
+      return { resumed: false, message: 'لا يوجد تسجيل غير مكتمل للاستئناف' };
+    }
+
+    try {
+      const result = await resumeOnboarding({
+        profile,
+        db,
+        complianceSecretStore,
+        releaseEnvironment,
+        saveNewOnboardingCredential,
+      });
+      if (!result.resumed) {
+        return { resumed: false, message: 'لا يمكن استئناف التسجيل في هذه المرحلة' };
+      }
+      return { resumed: true, stage: result.stage, message: result.message };
+    } catch (error) {
+      if (error instanceof HttpError) throw error;
+      throw new HttpError(409, `فشل استئناف التسجيل: ${error.message}`);
+    }
+  },{owner:true,external:true});
+
   // ---------- CSID Management (Task 08) ----------
   route('GET','/api/compliance/csid',async()=>{
     const profile=issuerProfile();

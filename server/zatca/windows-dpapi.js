@@ -44,6 +44,20 @@ function transform(operation, data) {
   return result;
 }
 
+async function atomicSave(filePath, protectedData) {
+  await mkdir(path.dirname(filePath), { recursive: true });
+  const temporaryPath = `${filePath}.${randomUUID()}.tmp`;
+  try {
+    await writeFile(temporaryPath, protectedData, { flag: 'wx', mode: 0o600 });
+    await rename(temporaryPath, filePath);
+  } catch (error) {
+    await unlink(temporaryPath).catch(cleanupError => {
+      if (cleanupError.code !== 'ENOENT') throw cleanupError;
+    });
+    throw error;
+  }
+}
+
 export function createWindowsDpapiStore(filePath) {
   if (process.platform !== 'win32') throw new Error('مخزن DPAPI متاح على Windows فقط');
   if (typeof filePath !== 'string' || !path.isAbsolute(filePath)) throw new TypeError('مسار مخزن DPAPI يجب أن يكون مطلقاً');
@@ -57,17 +71,7 @@ export function createWindowsDpapiStore(filePath) {
       const serialized = Buffer.from(JSON.stringify(value), 'utf8');
       if (!serialized.length || serialized.length > 1024 * 1024) throw new Error('حجم بيانات مخزن DPAPI غير صالح');
       const protectedData = Buffer.concat([HEADER, transform('protect', serialized)]);
-      await mkdir(path.dirname(filePath), { recursive: true });
-      const temporaryPath = `${filePath}.${randomUUID()}.tmp`;
-      try {
-        await writeFile(temporaryPath, protectedData, { flag: 'wx', mode: 0o600 });
-        await rename(temporaryPath, filePath);
-      } catch (error) {
-        await unlink(temporaryPath).catch(cleanupError => {
-          if (cleanupError.code !== 'ENOENT') throw cleanupError;
-        });
-        throw error;
-      }
+      await atomicSave(filePath, protectedData);
     },
     async load() {
       const stored = await readFile(filePath);
@@ -80,6 +84,31 @@ export function createWindowsDpapiStore(filePath) {
       } catch (error) {
         throw new Error('تعذر قراءة بيانات مخزن DPAPI', { cause: error });
       }
+    },
+    async saveRawResponse(rawResponse, stage) {
+      if (!rawResponse || typeof rawResponse !== 'object') throw new TypeError('استجابة ZATCA الخام يجب أن تكون كائناً');
+      const stored = await this.load();
+      const key = `${stage}_raw_response`;
+      const updated = {
+        ...stored,
+        [key]: {
+          binarySecurityToken: rawResponse.binarySecurityToken,
+          secret: rawResponse.secret,
+          requestID: rawResponse.requestID,
+          environment: rawResponse.environment,
+          received_at: new Date().toISOString(),
+        },
+      };
+      const serialized = Buffer.from(JSON.stringify(updated), 'utf8');
+      if (!serialized.length || serialized.length > 1024 * 1024) throw new Error('حجم بيانات مخزن DPAPI غير صالح');
+      const protectedData = Buffer.concat([HEADER, transform('protect', serialized)]);
+      await atomicSave(filePath, protectedData);
+      return updated;
+    },
+    async loadRawResponse(stage) {
+      const stored = await this.load();
+      const key = `${stage}_raw_response`;
+      return stored[key] || null;
     },
   };
 }

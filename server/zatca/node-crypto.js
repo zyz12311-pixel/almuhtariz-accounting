@@ -155,3 +155,13 @@ export function decodeZatcaCertificate(input) {
   assertKey(cert.publicKey);
   return { pem, certificate: cert };
 }
+
+export function computeCsrFingerprint(csrPem) {
+  if (!csrPem || typeof csrPem !== 'string') {
+    throw new Error('CSR PEM must be a non-empty string');
+  }
+  const der = Buffer.from(csrPem
+    .replace(/-----BEGIN CERTIFICATE REQUEST-----|-----END CERTIFICATE REQUEST-----|\s/g, ''), 'base64');
+  const fingerprint = createHash('sha256').update(der).digest('hex');
+  return fingerprint;
+}
