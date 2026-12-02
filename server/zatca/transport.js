@@ -173,6 +173,12 @@ function onboardingRejection(stage, status, zatcaDetails = {}) {
 }
 
 export async function requestOnboarding({environment, stage, otp, csr, requestId, credentials, invoice, fetchImpl = globalThis.fetch}) {
+  // NOTE: Certificate operations (compliance, check, production, renewal) do NOT use automatic retry.
+  // Unlike invoice submit() which retries on 429/5xx, certificate requests throw OnboardingGatewayError
+  // for all non-200 responses. The caller must decide whether to retry based on:
+  // - 400/401/403/409/422: Definitive rejection - do NOT retry
+  // - 504/5xx/timeout: Unknown result - MUST manually verify via ZATCA portal before retry
+  // This prevents duplicate certificate issuance when ZATCA processes request but response is lost.
   if (!['simulation', 'production'].includes(environment)) throw Error('اختر بيئة الربط');
   const paths = {compliance: '/compliance', check: '/compliance/invoices', production: '/production/csids', renewal: '/production/csids'};
   if (!Object.hasOwn(paths, stage)) throw Error('مرحلة الربط غير صالحة');
@@ -181,6 +187,12 @@ export async function requestOnboarding({environment, stage, otp, csr, requestId
   if (stage === 'compliance' || stage === 'renewal') {
     if (!/^\d{6}$/.test(otp) || !csr) throw Error('OTP وCSR مطلوبان');
     if (stage === 'renewal') {
+      // Renewal authentication contract (per ZATCA Fatoora API spec):
+      // - Uses PATCH /production/csids (not POST)
+      // - Authenticates via currentCSID header (existing production certificate)
+      // - Requires OTP header (6-digit from Fatoora portal)
+      // - Does NOT use Authorization Basic (unlike compliance/production/check stages)
+      // - Body contains new CSR from NEW key pair
       if (credentials?.environment !== environment || !credentials.binarySecurityToken) throw Error('شهادة التشغيل الحالية لا تطابق البيئة');
       headers.currentCSID = credentials.binarySecurityToken;
     }

@@ -1019,17 +1019,50 @@ route('POST','/api/compliance/certificate/migrate',async()=>{
     }
     const pem = decoded.pem;
     const cert = decoded.certificate;
-    const pub=crypto.createPublicKey(loadEcdsaPrivateKey(stored.private_key_pem).nodeKey).export({format:'der',type:'spki'});
-    if(!pub.equals(cert.publicKey.export({format:'der',type:'spki'})))throw new HttpError(409,'الشهادة المستلمة لا تطابق مفتاح الوحدة');
-    if(renewal&&(Date.parse(cert.validFrom)>Date.now()||Date.parse(cert.validTo)<=Date.now()))throw new HttpError(409,'شهادة التجديد خارج فترة صلاحيتها');
-    const metadata={csid:String(result.requestID),status:'active',requested_at:new Date().toISOString(),environment};
-    await complianceSecretStore.save({...stored,certificate_revoked:false,revocation_type:null,revoked_at:null,...(renewal?{renewal:{...renewal,status:'completed',completed_at:new Date().toISOString()}}:{}),certificate_pem:pem,[stage+'_credential']:{binarySecurityToken:result.binarySecurityToken,secret:result.secret,requestID:result.requestID,environment}});
+    
+    // For renewal, verify against the NEW renewal key and atomically replace private_key_pem
+    let newStored;
+    if (renewal) {
+      if (!stored.renewal_key_pem) throw new HttpError(409, 'مفتاح التجديد غير موجود في المخزن');
+      const renewalPub = crypto.createPublicKey(loadEcdsaPrivateKey(stored.renewal_key_pem).nodeKey).export({format:'der',type:'spki'});
+      if(!renewalPub.equals(cert.publicKey.export({format:'der',type:'spki'})))throw new HttpError(409,'شهادة التجديد لا تطابق مفتاح التجديد الجديد');
+      if(Date.parse(cert.validFrom)>Date.now()||Date.parse(cert.validTo)<=Date.now())throw new HttpError(409,'شهادة التجديد خارج فترة صلاحيتها');
+      
+      // Atomic: replace private_key_pem with renewal_key_pem AND save certificate in single store.save()
+      newStored = {
+        ...stored,
+        private_key_pem: stored.renewal_key_pem,
+        key_generated_at: stored.renewal_key_generated_at,
+        renewal_key_pem: undefined,
+        renewal_key_generated_at: undefined,
+        certificate_revoked: false,
+        revocation_type: null,
+        revoked_at: null,
+        renewal: {...renewal, status: 'completed', completed_at: new Date().toISOString()},
+        certificate_pem: pem,
+        ['production_credential']: {binarySecurityToken: result.binarySecurityToken, secret: result.secret, requestID: result.requestID, environment}
+      };
+    } else {
+      const pub = crypto.createPublicKey(loadEcdsaPrivateKey(stored.private_key_pem).nodeKey).export({format:'der',type:'spki'});
+      if(!pub.equals(cert.publicKey.export({format:'der',type:'spki'})))throw new HttpError(409,'الشهادة المستلمة لا تطابق مفتاح الوحدة');
+      newStored = {
+        ...stored,
+        certificate_revoked: false,
+        revocation_type: null,
+        revoked_at: null,
+        certificate_pem: pem,
+        [stage+'_credential']: {binarySecurityToken: result.binarySecurityToken, secret: result.secret, requestID: result.requestID, environment}
+      };
+    }
+    
+    await complianceSecretStore.save(newStored);
+    
     tx(db,()=>{
-      db.prepare("INSERT INTO compliance_state(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value").run('csid_'+stage,JSON.stringify(metadata));
+      db.prepare("INSERT INTO compliance_state(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value").run('csid_'+stage,JSON.stringify({csid:String(result.requestID),status:'active',requested_at:new Date().toISOString(),environment}));
       const updated={...profile,registration_status:'registered',official_identifier:String(result.requestID)};
       db.prepare("UPDATE compliance_state SET value=? WHERE key='issuer_profile'").run(JSON.stringify(updated));
     });
-    return {ok:true,csid:metadata};
+    return {ok:true,csid:{csid:String(result.requestID),status:'active',requested_at:new Date().toISOString(),environment}};
   }
   route('PUT','/api/compliance/onboarding/environment',({body})=>{
     if(!['simulation','production'].includes(body.environment))throw new HttpError(400,'بيئة الربط غير صالحة');
@@ -1247,7 +1280,7 @@ route('POST','/api/compliance/certificate/migrate',async()=>{
     if(stored.renewal?.status==='pending_confirmation')throw new HttpError(409,'نتيجة المحاولة السابقة غير مؤكدة؛ راجع حالة الوحدة في بوابة فاتورة');
     
     // Generate a NEW key pair for renewal
-    const { generateAndStoreRenewalKey, applyRenewalKey } = await import('./zatca/keys.js');
+    const { generateAndStoreRenewalKey } = await import('./zatca/keys.js');
     const renewalKeyResult = await generateAndStoreRenewalKey(complianceSecretStore, profile.local_id);
     
     // Reload stored credentials to get the renewal key
@@ -1267,23 +1300,44 @@ route('POST','/api/compliance/certificate/migrate',async()=>{
     try {
       result=await requestOnboarding({environment,stage:'renewal',otp:body.otp,csr,credentials});
     } catch(error) {
-      // On failure, clean up the renewal key
       const errStatus = error.httpStatus ?? error.status;
-      await complianceSecretStore.save({...storedAfterKeyGen,renewal:{...renewal,status:'rejected',http_status:errStatus},renewal_key_pem:undefined,renewal_key_generated_at:undefined});
-      if([400,401,403,409,422].includes(errStatus)){
-        throw error;
+      
+      // Classify error: do NOT delete renewal key for unknown external results
+      // (timeout 504, 5xx, network errors) - ZATCA might have processed the request
+      const isUnknownExternalResult = ![400,401,403,409,422].includes(errStatus);
+      
+      if (isUnknownExternalResult) {
+        // Preserve renewal key; mark status for manual verification via ZATCA portal
+        await complianceSecretStore.save({
+          ...storedAfterKeyGen,
+          renewal: {...renewal, status: 'unknown_result', http_status: errStatus, error_at: new Date().toISOString()}
+          // DO NOT clear renewal_key_pem and renewal_key_generated_at
+        });
+        throw new OnboardingGatewayError('نتيجة طلب التجديد غير مؤكدة (مهلة/خطأ شبكة/خطأ هيئة). راجع بوابة فاتورة وتحقق من حالة الوحدة قبل إعادة المحاولة', errStatus===504?504:502);
       }
-      throw new OnboardingGatewayError('نتيجة طلب التجديد غير مؤكدة. راجع بوابة فاتورة قبل إعادة طلب', errStatus===504?504:502);
+      
+      // For definitive rejections (400,401,403,409,422), clean up renewal key
+      await complianceSecretStore.save({...storedAfterKeyGen,renewal:{...renewal,status:'rejected',http_status:errStatus},renewal_key_pem:undefined,renewal_key_generated_at:undefined});
+      throw error;
     }
     try {
-      // Apply the renewal key (replace old key with new key) before saving credential
-      await applyRenewalKey(complianceSecretStore, profile.local_id);
+      // Atomic: saveOnboardingCredential now handles key replacement + certificate save together
       const saved=await saveOnboardingCredential(profile,'production',result,environment,renewal);
       appendAudit(db,{actor:user.id,event:'compliance.certificate_renewed',entity_type:'certificate',entity_id:profile.local_id,details:{environment}});
       return saved;
     } catch (saveError) {
       console.error('[Renewal] Save error:', saveError.message, saveError.status, saveError.httpStatus);
-      throw new OnboardingGatewayError('تعذر إكمال حفظ التجديد. راجع حالة الاعتماد وبوابة فاتورة',502);
+      // External success (200 from ZATCA) but local save failed - PRESERVE renewal key
+      // Mark status as save_failed so user can retry save without regenerating key
+      const currentStored = await complianceSecretStore.load();
+      if (currentStored.renewal_key_pem) {
+        await complianceSecretStore.save({
+          ...currentStored,
+          renewal: {...currentStored.renewal, status: 'save_failed', error_at: new Date().toISOString(), error_message: saveError.message}
+          // DO NOT clear renewal_key_pem and renewal_key_generated_at
+        });
+      }
+      throw new OnboardingGatewayError('تعذر إكمال حفظ التجديد محلياً رغم نجاح الهيئة. مفتاح التجديد محفوظ؛ راجع حالة الاعتماد وأعد المحاولة', 502);
     }
   }),{owner:true,external:true});
 
@@ -1304,26 +1358,51 @@ route('POST','/api/compliance/certificate/migrate',async()=>{
     const stored = await storedCredentialState(profile.local_id);
     if(hasIssuedCertificate(profile, stored))throw new HttpError(409,'لا يمكن إنشاء CSR جديد بعد إصدار شهادة للوحدة');
     if(!stored.has_private_key)throw new HttpError(409, 'لم يُولّد مفتاح الوحدة بعد؛ وّلده أولاً عبر /api/compliance/key/generate');
-    const company=getSetting(db,'company');
-    const config=buildCsrConfig(company, profile, body);
-    // Only write csr_config if invoiceType is explicitly provided in request, or if config doesn't exist yet
+    
+    // Check if csr_config already exists and is locked
     const existingConfigRow = db.prepare("SELECT value FROM compliance_state WHERE key='csr_config'").get();
-    const shouldWriteConfig = !existingConfigRow || (body && typeof body.invoiceType === 'string' && body.invoiceType.length === 4);
+    if (existingConfigRow) {
+      const existingConfig = JSON.parse(existingConfigRow.value);
+      // csr_config is locked after first CSR generation - reject any modification attempt
+      if (body && typeof body.invoiceType === 'string' && body.invoiceType.length === 4 && body.invoiceType !== existingConfig.invoiceType) {
+        throw new HttpError(409, 'نوع الفوترة (invoiceType) مربوط ببصمة CSR ولا يمكن تغييره بعد التوليد');
+      }
+      // Also reject any other config modification attempts
+      const allowedKeys = ['invoiceType'];
+      const requestKeys = body ? Object.keys(body).filter(k => k !== 'invoiceType') : [];
+      if (requestKeys.length > 0) {
+        throw new HttpError(409, 'تكوين CSR مقفل بعد التوليد الأول؛ لا يمكن تعديل الحقول: ' + requestKeys.join(', '));
+      }
+    }
+    
+    const company=getSetting(db,'company');
+    const config=buildCsrConfig(company, profile, body || {});
     const keyPem = (await complianceSecretStore.load()).private_key_pem;
     const { createZatcaCsr } = await import('./zatca/csr.js');
     const result = createZatcaCsr({ privateKeyPem: keyPem, config });
+    
+    // Lock csr_config by storing it with the CSR fingerprint binding
+    // The invoiceType is now permanently bound to this CSR fingerprint
+    const lockedConfig = {
+      ...config,
+      csrFingerprint: result.fingerprint,
+      lockedAt: new Date().toISOString(),
+      locked: true
+    };
+    
     tx(db,()=>{
       db.prepare("INSERT INTO compliance_state(key,value) VALUES('csr_pem',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value").run(result.csrPem);
       db.prepare("INSERT INTO compliance_state(key,value) VALUES('csr_fingerprint',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value").run(result.fingerprint);
-      if (shouldWriteConfig) {
-        db.prepare("INSERT INTO compliance_state(key,value) VALUES('csr_config',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value").run(JSON.stringify(config));
+      // Always write locked config on first generation; subsequent generations are rejected above
+      if (!existingConfigRow) {
+        db.prepare("INSERT INTO compliance_state(key,value) VALUES('csr_config',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value").run(JSON.stringify(lockedConfig));
       }
     });
     for (const [uid, otp] of otpMemoryStore) {
       if (otp.profileLocalId === profile.local_id) otpMemoryStore.delete(uid);
     }
-    appendAudit(db,{actor:user.id,event:'compliance.csr_generated',entity_type:'csr',entity_id:profile.local_id,details:{template:config.template}});
-    return { csrPem: result.csrPem, fingerprint: result.fingerprint, subject: result.subject };
+    appendAudit(db,{actor:user.id,event:'compliance.csr_generated',entity_type:'csr',entity_id:profile.local_id,details:{template:config.template, invoiceType: config.invoiceType, csrFingerprint: result.fingerprint}});
+    return { csrPem: result.csrPem, fingerprint: result.fingerprint, subject: result.subject, invoiceType: config.invoiceType };
   }),{owner:true,external:true});
 
   route('POST','/api/compliance/csr/delete',({user})=>onboardingExclusive(async()=>{
@@ -1334,8 +1413,16 @@ route('POST','/api/compliance/certificate/migrate',async()=>{
     if(hasIssuedCertificate(profile, await storedCredentialState(profile.local_id)))throw new HttpError(409,'لا يمكن حذف CSR بعد إصدار شهادة للوحدة');
     const csrPem=complianceValue('csr_pem');
     if(!csrPem)throw new HttpError(409,'لا يوجد CSR لحذفه');
+    // Check if csr_config is locked
+    const existingConfigRow = db.prepare("SELECT value FROM compliance_state WHERE key='csr_config'").get();
+    if (existingConfigRow) {
+      const existingConfig = JSON.parse(existingConfigRow.value);
+      if (existingConfig.locked) {
+        throw new HttpError(409, 'تكوين CSR مقفل ولا يمكن حذفه؛ تم ربط invoiceType ببصمة CSR');
+      }
+    }
     tx(db,()=>{
-      db.prepare("DELETE FROM compliance_state WHERE key IN ('csr_pem','csr_fingerprint','onboarding_checks')").run();
+      db.prepare("DELETE FROM compliance_state WHERE key IN ('csr_pem','csr_fingerprint','onboarding_checks','csr_config')").run();
     });
     for (const [uid, otp] of otpMemoryStore.entries()) {
       if (uid === user.id || otp?.profileLocalId === profile.local_id) otpMemoryStore.delete(uid);
@@ -1350,7 +1437,10 @@ route('POST','/api/compliance/certificate/migrate',async()=>{
     const company=getSetting(db,'company');
     const profile=issuerProfile();
     const issued = profile && hasIssuedCertificate(profile, await storedCredentialState(profile.local_id));
-    const expected = profile && !issued ? buildCsrConfig(company, profile, body) : null;
+    // Use locked csr_config if available for invoiceType verification
+    const csrConfigRow = db.prepare("SELECT value FROM compliance_state WHERE key='csr_config'").get();
+    const lockedConfig = csrConfigRow ? JSON.parse(csrConfigRow.value) : null;
+    const expected = profile && !issued ? buildCsrConfig(company, profile, { invoiceType: lockedConfig?.invoiceType }) : null;
     const result = verifyZatcaCsr(body.csrPem, expected || undefined);
     return { valid: result.valid, subject: result.subject, san: result.san, template: result.template, publicKeyFingerprint: result.publicKeyFingerprint };
   },{owner:true,external:true});

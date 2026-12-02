@@ -497,10 +497,20 @@ export async function generateComplianceSamples({ profile, db, complianceSecretS
   const errors = validateIdentity(company);
   if (errors.length) throw new Error(errors.join('؛ '));
 
-  // Read CSR config to determine required document types from invoiceType
+  // Read locked CSR config to determine required document types from invoiceType
+  // The invoiceType is permanently bound to the CSR fingerprint
   const csrConfigRow = db.prepare("SELECT value FROM compliance_state WHERE key='csr_config'").get();
   const csrConfig = csrConfigRow ? JSON.parse(csrConfigRow.value) : null;
-  const invoiceType = csrConfig?.invoiceType || '1111';
+  if (!csrConfig || !csrConfig.locked) {
+    throw new Error('تكوين CSR غير مقفل؛ يجب توليد CSR أولاً لربط نوع الفوترة');
+  }
+  const invoiceType = csrConfig.invoiceType;
+  // Verify the CSR fingerprint matches the locked config
+  const csrFingerprintRow = db.prepare("SELECT value FROM compliance_state WHERE key='csr_fingerprint'").get();
+  const currentFingerprint = csrFingerprintRow?.value;
+  if (csrConfig.csrFingerprint && currentFingerprint && csrConfig.csrFingerprint !== currentFingerprint) {
+    throw new Error('بصمة CSR لا تطابق التكوين المقفل؛ تم توليد CSR جديد دون إذن');
+  }
   const requiredKeys = getRequiredComplianceKeys(invoiceType);
 
   // Reuse existing batch for the same compliance request to preserve PIH chain on resume
