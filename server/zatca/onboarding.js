@@ -15,30 +15,40 @@ export async function getOnboardingEnvironment(db, releaseEnvironment) {
     : (db.prepare("SELECT value FROM compliance_state WHERE key='onboarding_environment'").get()?.value || 'simulation');
 }
 
-// Determine required compliance document keys from CSR invoiceType (4-bit field)
-// Bit 1 (MSB): Standard Invoice (388:01)
-// Bit 2: Credit Note (381:01)
-// Bit 3: Debit Note (383:01)
-// Bit 4: Simplified Invoice (388:02) - implies simplified Credit/Debit notes too
+// Determine required compliance document keys from CSR invoiceType (4-bit TSCZ field)
+// Bit 1 (T, MSB): Standard invoicing - enables 388:01, 381:01, 383:01
+// Bit 2 (S): Simplified invoicing - enables 388:02, 381:02, 383:02
+// Bit 3 (C): Reserved for future use - MUST be 0
+// Bit 4 (Z, LSB): Reserved for future use - MUST be 0
+// Valid combinations: 1000 (standard), 0100 (simplified), 1100 (both)
+// Invalid: 0000, 1111, any with bits 3/4 set
 export function getRequiredComplianceKeys(invoiceType) {
   if (!invoiceType || typeof invoiceType !== 'string' || invoiceType.length !== 4) {
-    return ['388:01', '381:01', '383:01', '388:02', '381:02', '383:02']; // default all
+    throw new Error('invoiceType في CSR يجب أن يكون سلسلة من 4 أرقام (TSCZ)');
   }
-  const keys = [];
   const bits = invoiceType.split('').map(b => b === '1');
-  // Bit 1: Standard Invoice
-  if (bits[0]) keys.push('388:01');
-  // Bit 2: Credit Note
-  if (bits[1]) keys.push('381:01');
-  // Bit 3: Debit Note
-  if (bits[2]) keys.push('383:01');
-  // Bit 4: Simplified Invoice (implies simplified Credit/Debit)
-  if (bits[3]) {
-    keys.push('388:02');
-    keys.push('381:02');
-    keys.push('383:02');
+  
+  // Validate reserved bits (C and Z must be 0)
+  if (bits[2] || bits[3]) {
+    throw new Error('البتان الثالث والرابع (C, Z) في invoiceType محجوزان ويجب أن يكونا صفرًا');
   }
-  return keys.length > 0 ? keys : ['388:01', '381:01', '383:01', '388:02', '381:02', '383:02'];
+  
+  const hasStandard = bits[0];  // T bit
+  const hasSimplified = bits[1]; // S bit
+  
+  if (!hasStandard && !hasSimplified) {
+    throw new Error('invoiceType في CSR لا يمكن أن يكون 0000 (جميعها صفر)؛ يجب تفعيل الفوترة القياسية و/أو المبسطة');
+  }
+  
+  const keys = [];
+  if (hasStandard) {
+    keys.push('388:01', '381:01', '383:01'); // Standard: Invoice, Credit Note, Debit Note
+  }
+  if (hasSimplified) {
+    keys.push('388:02', '381:02', '383:02'); // Simplified: Invoice, Credit Note, Debit Note
+  }
+  
+  return keys;
 }
 
 export async function recordOnboardingRequestState(db, complianceSecretStore, stage, environment, csrPem, requestId) {

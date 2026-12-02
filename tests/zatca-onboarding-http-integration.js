@@ -104,8 +104,8 @@ async function setup() {
   db.prepare("INSERT INTO compliance_state(key,value) VALUES('csr_pem',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value").run(csrPem);
   const fingerprint = crypto.createHash('sha256').update(keyResult.private_key_pem).digest('hex').slice(0, 32);
   db.prepare("INSERT INTO compliance_state(key,value) VALUES('csr_fingerprint',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value").run(fingerprint);
-  // Store CSR config with invoiceType '1111' for all 6 document types
-  db.prepare("INSERT INTO compliance_state(key,value) VALUES('csr_config',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value").run(JSON.stringify({ invoiceType: '1111' }));
+  // Store CSR config with invoiceType '1100' for both standard and simplified (6 document types)
+  db.prepare("INSERT INTO compliance_state(key,value) VALUES('csr_config',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value").run(JSON.stringify({ invoiceType: '1100' }));
 
   return { db, complianceSecretStore, profile, csrPem, fingerprint, privateKey, testCertPem };
 }
