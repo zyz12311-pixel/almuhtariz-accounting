@@ -66,3 +66,60 @@ export async function generateAndStoreIssuerKey(store,issuerId){
     activeStores.delete(store);
   }
 }
+
+export async function generateAndStoreRenewalKey(store,issuerId){
+  if(!store||typeof store.has!=='function'||typeof store.load!=='function'||typeof store.save!=='function'){
+    throw new TypeError('مخزن مفاتيح وحدة الإصدار غير جاهز');
+  }
+  if(!/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(issuerId||'')){
+    throw new TypeError('معرّف ملف وحدة الإصدار غير صالح');
+  }
+  if(activeStores.has(store))throw new IssuerKeyConflict('يجري توليد مفتاح لهذه الوحدة؛ انتظر انتهاء العملية');
+  activeStores.add(store);
+  try{
+    const existing=store.has()?await store.load():null;
+    if(!existing||existing.issuer_id!==issuerId||!existing.private_key_pem){
+      throw new IssuerKeyConflict('مفتاح الوحدة الحالي غير موجود؛ لا يمكن توليد مفتاح تجديد');
+    }
+    const pair=generateKeyPairSync('ec',{
+      namedCurve:'secp256k1',
+      privateKeyEncoding:{type:'pkcs8',format:'pem'},
+      publicKeyEncoding:{type:'spki',format:'der'},
+    });
+    const generatedAt=new Date().toISOString();
+    const details=publicKeyDetails(pair.privateKey);
+    if(!Buffer.from(pair.publicKey).equals(Buffer.from(details.publicKey,'base64'))){
+      throw new Error('لم تتطابق مفاتيح ECDSA التي أُنشئت');
+    }
+    await store.save({
+      ...existing,
+      renewal_key_pem:pair.privateKey,
+      renewal_key_generated_at:generatedAt,
+    });
+    return{fingerprint:details.fingerprint,generated_at:generatedAt,algorithm:'ECDSA-secp256k1-SHA256'};
+  }finally{
+    activeStores.delete(store);
+  }
+}
+
+export async function applyRenewalKey(store,issuerId){
+  if(!store||typeof store.has!=='function'||typeof store.load!=='function'||typeof store.save!=='function'){
+    throw new TypeError('مخزن مفاتيح وحدة الإصدار غير جاهز');
+  }
+  if(!/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(issuerId||'')){
+    throw new TypeError('معرّف ملف وحدة الإصدار غير صالح');
+  }
+  const existing=store.has()?await store.load():null;
+  if(!existing||existing.issuer_id!==issuerId||!existing.renewal_key_pem){
+    throw new IssuerKeyConflict('مفتاح تجديد غير موجود للتطبيق');
+  }
+  await store.save({
+    ...existing,
+    private_key_pem:existing.renewal_key_pem,
+    key_generated_at:existing.renewal_key_generated_at,
+    renewal_key_pem:undefined,
+    renewal_key_generated_at:undefined,
+  });
+  const details=publicKeyDetails(existing.renewal_key_pem);
+  return{fingerprint:details.fingerprint,generated_at:existing.renewal_key_generated_at,algorithm:'ECDSA-secp256k1-SHA256'};
+}

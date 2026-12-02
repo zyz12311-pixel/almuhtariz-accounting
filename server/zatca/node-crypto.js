@@ -117,6 +117,93 @@ export function loadEcdsaCertificate(pem) {
   return certificate;
 }
 
+export function loadEcdsaCsr(pem) {
+  if (!pem || typeof pem !== 'string') {
+    throw new Error('CSR input must be a non-empty string');
+  }
+  // Extract base64 content from PEM
+  const b64 = pem.replace(/-----BEGIN [^-]*REQUEST-----/, '')
+    .replace(/-----END [^-]*REQUEST-----/, '')
+    .replace(/\s/g, '');
+  let der;
+  try {
+    der = Buffer.from(b64, 'base64');
+  } catch {
+    throw new Error('Invalid Base64 encoding in CSR');
+  }
+  
+  console.error('[loadEcdsaCsr] DER length:', der.length);
+  
+  // Parse CSR ASN.1 structure to extract subjectPublicKeyInfo
+  // CSR structure: SEQUENCE { certificationRequestInfo, signatureAlgorithm, signature }
+  // certificationRequestInfo: SEQUENCE { version, subject, subjectPublicKeyInfo, attributes }
+  
+  function parseAsn1(buf, offset = 0) {
+    if (offset >= buf.length) throw new Error('ASN.1 parse error: unexpected end at offset ' + offset + ' of ' + buf.length);
+    const tag = buf[offset];
+    offset++;
+    if (offset >= buf.length) throw new Error('ASN.1 parse error: length missing at offset ' + offset);
+    let len = buf[offset];
+    offset++;
+    if (len & 0x80) {
+      const numBytes = len & 0x7f;
+      if (offset + numBytes > buf.length) throw new Error('ASN.1 parse error: long length overflow at offset ' + offset);
+      len = 0;
+      for (let i = 0; i < numBytes; i++) {
+        len = (len << 8) | buf[offset + i];
+      }
+      offset += numBytes;
+    }
+    if (offset + len > buf.length) throw new Error('ASN.1 parse error: value overflow at offset ' + offset + ', len=' + len + ', buf.len=' + buf.length);
+    const value = buf.subarray(offset, offset + len);
+    offset += len;
+    return { tag, length: len, value, nextOffset: offset };
+  }
+  
+  // Parse outer SEQUENCE (tag 0x30)
+  const outer = parseAsn1(der);
+  console.error('[loadEcdsaCsr] Outer tag:', outer.tag.toString(16), 'len:', outer.length);
+  if (outer.tag !== 0x30) throw new Error('CSR must be a SEQUENCE');
+  
+  // Parse certificationRequestInfo (first element, should be SEQUENCE)
+  let outerOffset = 0;
+  const info = parseAsn1(outer.value, outerOffset);
+  console.error('[loadEcdsaCsr] Info tag:', info.tag.toString(16), 'len:', info.length, 'value.len:', info.value.length);
+  if (info.tag !== 0x30) throw new Error('certificationRequestInfo must be a SEQUENCE');
+  
+  // Parse elements within certificationRequestInfo
+  let infoOffset = 0;
+  // Skip version (INTEGER, tag 0x02)
+  const version = parseAsn1(info.value, infoOffset);
+  console.error('[loadEcdsaCsr] Version tag:', version.tag.toString(16), 'len:', version.length);
+  if (version.tag !== 0x02) throw new Error('version must be INTEGER');
+  infoOffset = version.nextOffset;
+  
+  // Skip subject (SEQUENCE, tag 0x30)
+  const subject = parseAsn1(info.value, infoOffset);
+  console.error('[loadEcdsaCsr] Subject tag:', subject.tag.toString(16), 'len:', subject.length);
+  if (subject.tag !== 0x30) throw new Error('subject must be a SEQUENCE');
+  infoOffset = subject.nextOffset;
+  
+  // subjectPublicKeyInfo (SEQUENCE, tag 0x30)
+  const spki = parseAsn1(info.value, infoOffset);
+  console.error('[loadEcdsaCsr] SPKI tag:', spki.tag.toString(16), 'len:', spki.length);
+  if (spki.tag !== 0x30) throw new Error('subjectPublicKeyInfo must be a SEQUENCE');
+  
+  // The subjectPublicKeyInfo is the DER-encoded SPKI
+  const spkiDer = info.value.subarray(infoOffset, spki.nextOffset);
+  console.error('[loadEcdsaCsr] SPKI DER length:', spkiDer.length);
+  
+  // Create a crypto KeyObject from the SPKI
+  const publicKey = createPublicKey({
+    key: spkiDer,
+    format: 'der',
+    type: 'spki'
+  });
+  
+  return { publicKey };
+}
+
 export function decodeZatcaCertificate(input) {
   if (!input || typeof input !== 'string') {
     throw new Error('Certificate input must be a non-empty string');

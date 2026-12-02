@@ -1240,34 +1240,49 @@ route('POST','/api/compliance/certificate/migrate',async()=>{
     const {profile,stored}=await lifecycleCredential();
     const environment=getSetting(db,'compliance').mode;
     const credentials=stored.production_credential;
-    const csr=complianceValue('csr_pem');
-    if(!profile.company_vat_matches||stored.certificate_revoked||!csr||!credentials||
+    if(!profile.company_vat_matches||stored.certificate_revoked||!credentials||
       !['simulation','production'].includes(environment)||credentials.environment!==environment||
-      !credentials.binarySecurityToken||!credentials.secret)throw new HttpError(409,'شهادة تشغيل الوحدة أو طلب CSR غير مهيأ للبيئة الحالية');
+      !credentials.binarySecurityToken||!credentials.secret)throw new HttpError(409,'شهادة تشغيل الوحدة غير مهيأة للبيئة الحالية');
     if(!/^\d{6}$/.test(body.otp||''))throw new HttpError(400,'أدخل رمز التجديد من بوابة فاتورة');
     if(stored.renewal?.status==='pending_confirmation')throw new HttpError(409,'نتيجة المحاولة السابقة غير مؤكدة؛ راجع حالة الوحدة في بوابة فاتورة');
-    const {verifyZatcaCsr}=await import('./zatca/csr.js');
-    const publicKey=crypto.createPublicKey(loadEcdsaPrivateKey(stored.private_key_pem).nodeKey).export({format:'der',type:'spki'});
-    if(verifyZatcaCsr(csr).publicKeyFingerprint!==crypto.createHash('sha256').update(publicKey).digest('hex')){
-      throw new HttpError(409,'طلب CSR لا يطابق المفتاح المحفوظ للوحدة');
-    }
+    
+    // Generate a NEW key pair for renewal
+    const { generateAndStoreRenewalKey, applyRenewalKey } = await import('./zatca/keys.js');
+    const renewalKeyResult = await generateAndStoreRenewalKey(complianceSecretStore, profile.local_id);
+    
+    // Reload stored credentials to get the renewal key
+    const storedAfterKeyGen = await complianceSecretStore.load();
+    
+    // Create CSR from the NEW renewal key
+    const { createZatcaCsr } = await import('./zatca/csr.js');
+    const company=getSetting(db,'company');
+    const config=buildCsrConfig(company, profile, {});
+    const renewalKeyPem = storedAfterKeyGen.renewal_key_pem;
+    const csrResult = createZatcaCsr({ privateKeyPem: renewalKeyPem, config });
+    const csr = csrResult.csrPem;
+    
     const renewal={status:'pending_confirmation',requested_at:new Date().toISOString()};
-    await complianceSecretStore.save({...stored,renewal});
+    await complianceSecretStore.save({...storedAfterKeyGen,renewal});
     let result;
     try {
       result=await requestOnboarding({environment,stage:'renewal',otp:body.otp,csr,credentials});
     } catch(error) {
-      if([400,401,403,422].includes(error.httpStatus)){
-        await complianceSecretStore.save({...stored,renewal:{...renewal,status:'rejected',http_status:error.httpStatus}});
+      // On failure, clean up the renewal key
+      const errStatus = error.httpStatus ?? error.status;
+      await complianceSecretStore.save({...storedAfterKeyGen,renewal:{...renewal,status:'rejected',http_status:errStatus},renewal_key_pem:undefined,renewal_key_generated_at:undefined});
+      if([400,401,403,409,422].includes(errStatus)){
         throw error;
       }
-      throw new OnboardingGatewayError('نتيجة طلب التجديد غير مؤكدة. راجع بوابة فاتورة قبل إعادة الطلب',error.status===504?504:502);
+      throw new OnboardingGatewayError('نتيجة طلب التجديد غير مؤكدة. راجع بوابة فاتورة قبل إعادة طلب', errStatus===504?504:502);
     }
     try {
+      // Apply the renewal key (replace old key with new key) before saving credential
+      await applyRenewalKey(complianceSecretStore, profile.local_id);
       const saved=await saveOnboardingCredential(profile,'production',result,environment,renewal);
       appendAudit(db,{actor:user.id,event:'compliance.certificate_renewed',entity_type:'certificate',entity_id:profile.local_id,details:{environment}});
       return saved;
-    } catch {
+    } catch (saveError) {
+      console.error('[Renewal] Save error:', saveError.message, saveError.status, saveError.httpStatus);
       throw new OnboardingGatewayError('تعذر إكمال حفظ التجديد. راجع حالة الاعتماد وبوابة فاتورة',502);
     }
   }),{owner:true,external:true});
