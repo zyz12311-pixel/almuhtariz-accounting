@@ -6,6 +6,7 @@ import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { fileURLToPath } from 'node:url';
 import { parseSdkResult } from './sdk-result.js';
+import { signInvoiceXmlWithKsp } from './signature.js';
 
 const run = promisify(execFile);
 export async function getOfficialSdkRuntime() {
@@ -108,4 +109,29 @@ export async function signWithOfficialSdk({ invoiceXml, privateKeyPem, certifica
   } finally {
     await fs.rm(dir, { recursive: true, force: true });
   }
+}
+
+export async function signWithKsp({ invoiceXml, keyName, certificatePem }) {
+  if (!keyName) throw new TypeError('معرف المفتاح في الوحدة الأمنية مطلوب');
+  
+  const certificate = new X509Certificate(certificatePem.startsWith('-----') 
+    ? certificatePem 
+    : Buffer.from(certificatePem, 'base64'));
+  
+  if (Date.parse(certificate.validFrom) > Date.now() || Date.parse(certificate.validTo) <= Date.now()) {
+    throw new Error('الشهادة خارج فترة صلاحيتها');
+  }
+  
+  const signed = await signInvoiceXmlWithKsp({
+    invoiceXml,
+    keyName,
+    certificatePem: certificatePem.startsWith('-----') ? certificatePem : `-----BEGIN CERTIFICATE-----\n${certificatePem.match(/.{1,64}/g).join('\n')}\n-----END CERTIFICATE-----\n`,
+  });
+  
+  const validation = await validateWithOfficialSdk(signed.xml, { operation: 'ksp-sign-validation' });
+  if (!validation.passed) {
+    throw new Error('فشل التحقق من XML الموقع باستخدام KSP');
+  }
+  
+  return { xml: signed.xml, invoiceHash: signed.invoiceHash };
 }

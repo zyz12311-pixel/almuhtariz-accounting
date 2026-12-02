@@ -16,7 +16,7 @@ import { DEFAULTS } from './defaults.js';
 import { profileKey, validatePrintSettings, validateCompany } from './printing.js';
 import { tx } from './db.js';
 import { validateIdentity } from './compliance.js';
-import { verifyZatcaCsr } from './zatca/csr.js';
+import { createZatcaCsr, createZatcaCsrWithKsp, verifyZatcaCsr } from './zatca/csr.js';
 import { calculateLines } from './money.js';
 import { appendAudit } from './audit.js';
 import {maintenance} from './maintenance.js';
@@ -42,9 +42,9 @@ import {listCostCenters,createCostCenter,updateCostCenter,deleteCostCenter,costC
 import {listPriceLevels,createPriceLevel,updatePriceLevel,deletePriceLevel,listItemPriceLevels,setItemPriceLevel,listPartyPriceLists,createPartyPriceList,deletePartyPriceList} from './price-levels.js';
 import { complianceAcceptance } from './compliance-acceptance.js';
 import { createWindowsDpapiStore } from './zatca/windows-dpapi.js';
-import { generateAndStoreIssuerKey, getIssuerKeyStatus, IssuerKeyConflict } from './zatca/keys.js';
+import { generateAndStoreIssuerKey, getIssuerKeyStatus, IssuerKeyConflict, deleteIssuerKey } from './zatca/keys.js';
 import { loadEcdsaCertificate, loadEcdsaPrivateKey, decodeZatcaCertificate } from './zatca/node-crypto.js';
-import { signInvoiceXml } from './zatca/signature.js';
+import { signInvoiceXml, signInvoiceXmlWithKsp } from './zatca/signature.js';
 import { buildInvoiceXml, candidateHash, regulatoryCandidateHash } from './zatca/xml.js';
 import { createComplianceIssuance } from './zatca/issuance.js';
 import { createTransport, OnboardingGatewayError, requestOnboarding } from './zatca/transport.js';
@@ -63,7 +63,7 @@ import {
   handleUnknownOnboardingResult,
   syncSqliteFromDpapi,
 } from './zatca/onboarding.js';
-import { getOfficialSdkRuntime, checkOfficialSdkConfiguration } from './zatca/runtime-sdk.js';
+import { getOfficialSdkRuntime, checkOfficialSdkConfiguration, signWithKsp } from './zatca/runtime-sdk.js';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const appVersion = JSON.parse(fs.readFileSync(path.join(here,'..','package.json'),'utf8').replace(/^\uFEFF/, '')).version;
@@ -113,7 +113,7 @@ export function createApp({ dbFile, licensePath, tls, complianceIssuance = null,
     return{
       available:true,
       issuer_matches:Boolean(issuerId&&stored.issuer_id===issuerId),
-      has_private_key:Boolean(stored.private_key_pem),
+      has_private_key:Boolean(stored.key_id || stored.private_key_pem),
       has_certificate:Boolean(stored.certificate_pem),
       has_onboarding_credential:Boolean(stored.compliance_credential || stored.production_credential),
       certificate_expires_at,
@@ -201,12 +201,27 @@ export function createApp({ dbFile, licensePath, tls, complianceIssuance = null,
         throw new HttpError(400, 'الشهادة والمفتاح المطابقان غير مهيأين لوحدة الإصدار المحلية');
       }
       const credentials = await complianceSecretStore.load();
-      const { signWithOfficialSdk } = await import('./zatca/runtime-sdk.js');
-      const signed = await signWithOfficialSdk({
-        invoiceXml,
-        privateKeyPem: credentials.private_key_pem,
-        certificatePem: credentials.certificate_pem,
-      });
+      const certificatePem = credentials.certificate_pem;
+      
+      let signed;
+      if (credentials.key_id) {
+        // New KSP format
+        signed = await signWithKsp({
+          invoiceXml,
+          keyName: credentials.key_id,
+          certificatePem,
+        });
+      } else if (credentials.private_key_pem) {
+        // Legacy format
+        const { signWithOfficialSdk } = await import('./zatca/runtime-sdk.js');
+        signed = await signWithOfficialSdk({
+          invoiceXml,
+          privateKeyPem: credentials.private_key_pem,
+          certificatePem,
+        });
+      } else {
+        throw new HttpError(409, 'مفتاح التوقيع غير متاح');
+      }
 
       let qr = null;
       try { qr = extractZatcaQr(signed.xml); } catch { /* QR may not exist if not inserted yet */ }
@@ -450,8 +465,7 @@ export function createApp({ dbFile, licensePath, tls, complianceIssuance = null,
     }
     const credentials = await complianceSecretStore.load();
     if(credentials.certificate_revoked||credentials.renewal?.status==='pending_confirmation')throw new HttpError(409,'الاعتماد موقوف محلياً أو قيد التجديد');
-    const privateKey = loadEcdsaPrivateKey(credentials.private_key_pem);
-    const certificate = loadEcdsaCertificate(credentials.certificate_pem);
+    const certificatePem = credentials.certificate_pem;
 
     // بناء XML المرشح من بيانات الفاتورة
     const company = getSetting(db, 'company');
@@ -481,12 +495,25 @@ export function createApp({ dbFile, licensePath, tls, complianceIssuance = null,
     const xmlCandidate = buildInvoiceXml({ invoice: invoiceData, company, buyer: party, taxes, includeQr: false });
     const hash = candidateHash({ invoice: invoiceData, company, buyer: party, taxes });
 
-    // توقيع XAdES
-    const signed = await signInvoiceXml({
-      invoiceXml: xmlCandidate,
-      privateKeyPem: credentials.private_key_pem,
-      certificatePem: credentials.certificate_pem,
-    });
+    // توقيع XAdES - استخدام KSP إذا متاح، وإلا المفتاح القديم
+    let signed;
+    if (credentials.key_id) {
+      // New KSP format
+      signed = await signInvoiceXmlWithKsp({
+        invoiceXml: xmlCandidate,
+        keyName: credentials.key_id,
+        certificatePem,
+      });
+    } else if (credentials.private_key_pem) {
+      // Legacy format
+      signed = await signInvoiceXml({
+        invoiceXml: xmlCandidate,
+        privateKeyPem: credentials.private_key_pem,
+        certificatePem,
+      });
+    } else {
+      throw new HttpError(409, 'مفتاح التوقيع غير متاح');
+    }
 
     // استخراج QR من XML الموقع
     let qr = null;
@@ -1377,10 +1404,21 @@ route('POST','/api/compliance/certificate/migrate',async()=>{
     
     const company=getSetting(db,'company');
     const config=buildCsrConfig(company, profile, body || {});
-    const keyPem = (await complianceSecretStore.load()).private_key_pem;
-    const { createZatcaCsr } = await import('./zatca/csr.js');
-    const result = createZatcaCsr({ privateKeyPem: keyPem, config });
-    
+    const storedCreds = await complianceSecretStore.load();
+
+    let result;
+    if (storedCreds.key_id) {
+      // KSP-backed non-exportable key
+      const keyName = storedCreds.key_id;
+      result = await createZatcaCsrWithKsp({ keyName, config });
+    } else if (storedCreds.private_key_pem) {
+      // Legacy exportable key (migration only)
+      const { createZatcaCsr } = await import('./zatca/csr.js');
+      result = createZatcaCsr({ privateKeyPem: storedCreds.private_key_pem, config });
+    } else {
+      throw new HttpError(409, 'مفتاح الوحدة غير متاح');
+    }
+
     // Lock csr_config by storing it with the CSR fingerprint binding
     // The invoiceType is now permanently bound to this CSR fingerprint
     const lockedConfig = {
