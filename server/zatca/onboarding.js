@@ -15,6 +15,32 @@ export async function getOnboardingEnvironment(db, releaseEnvironment) {
     : (db.prepare("SELECT value FROM compliance_state WHERE key='onboarding_environment'").get()?.value || 'simulation');
 }
 
+// Determine required compliance document keys from CSR invoiceType (4-bit field)
+// Bit 1 (MSB): Standard Invoice (388:01)
+// Bit 2: Credit Note (381:01)
+// Bit 3: Debit Note (383:01)
+// Bit 4: Simplified Invoice (388:02) - implies simplified Credit/Debit notes too
+export function getRequiredComplianceKeys(invoiceType) {
+  if (!invoiceType || typeof invoiceType !== 'string' || invoiceType.length !== 4) {
+    return ['388:01', '381:01', '383:01', '388:02', '381:02', '383:02']; // default all
+  }
+  const keys = [];
+  const bits = invoiceType.split('').map(b => b === '1');
+  // Bit 1: Standard Invoice
+  if (bits[0]) keys.push('388:01');
+  // Bit 2: Credit Note
+  if (bits[1]) keys.push('381:01');
+  // Bit 3: Debit Note
+  if (bits[2]) keys.push('383:01');
+  // Bit 4: Simplified Invoice (implies simplified Credit/Debit)
+  if (bits[3]) {
+    keys.push('388:02');
+    keys.push('381:02');
+    keys.push('383:02');
+  }
+  return keys.length > 0 ? keys : ['388:01', '381:01', '383:01', '388:02', '381:02', '383:02'];
+}
+
 export async function recordOnboardingRequestState(db, complianceSecretStore, stage, environment, csrPem, requestId) {
   const fingerprint = csrPem ? await computeCsrFingerprint(csrPem) : null;
   const state = {
@@ -461,9 +487,14 @@ export async function generateComplianceSamples({ profile, db, complianceSecretS
   const errors = validateIdentity(company);
   if (errors.length) throw new Error(errors.join('؛ '));
 
+  // Read CSR config to determine required document types from invoiceType
+  const csrConfigRow = db.prepare("SELECT value FROM compliance_state WHERE key='csr_config'").get();
+  const csrConfig = csrConfigRow ? JSON.parse(csrConfigRow.value) : null;
+  const invoiceType = csrConfig?.invoiceType || '1111';
+  const requiredKeys = getRequiredComplianceKeys(invoiceType);
+
   // Reuse existing batch for the same compliance request to preserve PIH chain on resume
   const batchKey = `compliance_batch_${credential.requestID}_${environment}`;
-  const requiredKeys = ['388:01', '381:01', '383:01', '388:02', '381:02', '383:02'];
   const existingBatchRow = db.prepare("SELECT value FROM compliance_state WHERE key=?").get(batchKey);
   if (existingBatchRow) {
     try {
@@ -472,7 +503,7 @@ export async function generateComplianceSamples({ profile, db, complianceSecretS
       const keys = docs.map(d => d?.key);
       const hasAllKeys = requiredKeys.every(k => keys.includes(k));
       const uniqueKeys = new Set(keys.filter(Boolean)).size === keys.length;
-      const docsValid = docs.length === 6 && hasAllKeys && uniqueKeys && docs.every(d =>
+      const docsValid = docs.length === requiredKeys.length && hasAllKeys && uniqueKeys && docs.every(d =>
         requiredKeys.includes(d.key)
         && typeof d.xml === 'string' && d.xml.trim()
         && typeof d.invoiceHash === 'string' && d.invoiceHash.trim()
@@ -497,66 +528,67 @@ export async function generateComplianceSamples({ profile, db, complianceSecretS
   let pih = INIT_HASH;
   let icv = 0;
 
-  for (const kind of ['standard', 'simplified']) {
-    const original = 'SIM-' + batch + '-' + kind + '-388';
-    for (const code of ['388', '381', '383']) {
-      const subtotal = code === '388' ? 10000 : 1000;
-      const vat = subtotal * 15 / 100;
-      const total = subtotal + vat;
+  // Generate only required document types based on CSR invoiceType
+  for (const key of requiredKeys) {
+    const [code, kindSuffix] = key.split(':');
+    const kind = kindSuffix === '01' ? 'standard' : 'simplified';
+    const original = kind === 'standard' ? 'SIM-' + batch + '-standard-388' : 'SIM-' + batch + '-simplified-388';
+    const subtotal = code === '388' ? 10000 : 1000;
+    const vat = subtotal * 15 / 100;
+    const total = subtotal + vat;
 
-      const invoice = {
-        number: 'SIM-' + batch + '-' + kind + '-' + code,
-        uuid: crypto.randomUUID(),
-        issue_date: date,
-        issue_time: time,
-        supply_date: date,
-        invoice_kind: kind,
-        document_code: code,
-        icv: ++icv,
-        pih,
-        payment: 'cash',
-        subtotal,
+    const invoice = {
+      number: 'SIM-' + batch + '-' + kind + '-' + code,
+      uuid: crypto.randomUUID(),
+      issue_date: date,
+      issue_time: time,
+      supply_date: date,
+      invoice_kind: kind,
+      document_code: code,
+      icv: ++icv,
+      pih,
+      payment: 'cash',
+      subtotal,
+      vat,
+      total,
+      ref_number: code === '388' ? null : original,
+      reason: code === '388' ? null : 'عينة اختبار الامتثال',
+      lines: [{
+        line_no: 1,
+        description: 'عينة امتثال غير محاسبية',
+        qty: 1,
+        unit_price: subtotal,
+        net: subtotal,
         vat,
         total,
-        ref_number: code === '388' ? null : original,
-        reason: code === '388' ? null : 'عينة اختبار الامتثال',
-        lines: [{
-          line_no: 1,
-          description: 'عينة امتثال غير محاسبية',
-          qty: 1,
-          unit_price: subtotal,
-          net: subtotal,
-          vat,
-          total,
-          tax_category: 'S',
-          vat_rate: 15,
-          unit_code: 'PCE'
-        }]
-      };
+        tax_category: 'S',
+        vat_rate: 15,
+        unit_code: 'PCE'
+      }]
+    };
 
-      const xml = buildInvoiceXmlFn({
-        invoice,
-        company,
-        buyer: kind === 'standard' ? buyer : null,
-        taxes: [{ tax_category: 'S', vat_rate: 15, taxable: subtotal, vat }],
-        includeQr: false
-      });
+    const xml = buildInvoiceXmlFn({
+      invoice,
+      company,
+      buyer: kind === 'standard' ? buyer : null,
+      taxes: [{ tax_category: 'S', vat_rate: 15, taxable: subtotal, vat }],
+      includeQr: false
+    });
 
-      pih = regulatoryCandidateHashFn({
-        invoice,
-        company,
-        buyer: kind === 'standard' ? buyer : null,
-        taxes: [{ tax_category: 'S', vat_rate: 15, taxable: subtotal, vat }]
-      });
+    pih = regulatoryCandidateHashFn({
+      invoice,
+      company,
+      buyer: kind === 'standard' ? buyer : null,
+      taxes: [{ tax_category: 'S', vat_rate: 15, taxable: subtotal, vat }]
+    });
 
-      documents.push({
-        key: code + ':' + (kind === 'standard' ? '01' : '02'),
-        number: invoice.number,
-        uuid: invoice.uuid,
-        xml,
-        invoiceHash: '', // Will be filled after signing
-      });
-    }
+    documents.push({
+      key,
+      number: invoice.number,
+      uuid: invoice.uuid,
+      xml,
+      invoiceHash: '', // Will be filled after signing
+    });
   }
 
   // Sign all documents and store the batch for resume capability
@@ -582,6 +614,8 @@ export async function generateComplianceSamples({ profile, db, complianceSecretS
     complianceRequestID: credential.requestID,
     environment,
     createdAt: new Date().toISOString(),
+    invoiceType,
+    requiredKeys,
     documents: signedDocuments,
   }));
 
@@ -604,23 +638,25 @@ export async function checkComplianceDocument({ profile, xml, key, db, complianc
     throw new Error('اكتمل تسجيل الوحدة');
   }
 
+  // Load batch to get requiredKeys and invoiceType for validation
+  const batchKey = `compliance_batch_${credentials.requestID}_${environment}`;
+  const batchRow = db.prepare("SELECT value FROM compliance_state WHERE key=?").get(batchKey);
+  const batch = batchRow ? JSON.parse(batchRow.value) : null;
+  const requiredKeys = batch?.requiredKeys || getRequiredComplianceKeys(batch?.invoiceType);
+  const order = requiredKeys.length > 0 ? requiredKeys : ['388:01', '381:01', '383:01', '388:02', '381:02', '383:02'];
+
   let signed;
   let uuid;
   let invoiceHash;
 
   // If key is provided, try to load from saved batch for resume capability
   if (key) {
-    const batchKey = `compliance_batch_${credentials.requestID}_${environment}`;
-    const batchRow = db.prepare("SELECT value FROM compliance_state WHERE key=?").get(batchKey);
-    if (batchRow) {
-      const batch = JSON.parse(batchRow.value);
-      if (batch.complianceRequestID === credentials.requestID) {
-        const doc = batch.documents.find(d => d.key === key);
-        if (doc) {
-          signed = { xml: doc.xml, invoiceHash: doc.invoiceHash };
-          uuid = doc.uuid;
-          invoiceHash = doc.invoiceHash;
-        }
+    if (batch && batch.complianceRequestID === credentials.requestID) {
+      const doc = batch.documents.find(d => d.key === key);
+      if (doc) {
+        signed = { xml: doc.xml, invoiceHash: doc.invoiceHash };
+        uuid = doc.uuid;
+        invoiceHash = doc.invoiceHash;
       }
     }
   }
@@ -655,14 +691,13 @@ export async function checkComplianceDocument({ profile, xml, key, db, complianc
     return type?.textContent?.trim() + ':' + type?.getAttribute('name')?.slice(0, 2);
   })();
 
-  if (!uuid || !['388:01', '381:01', '383:01', '388:02', '381:02', '383:02'].includes(docKey)) {
-    throw new Error('نوع مستند الامتثال غير صالح');
+  if (!uuid || !order.includes(docKey)) {
+    throw new Error('نوع مستند الامتثال غير صالح أو غير مطلوب لهذا الإصدار');
   }
 
   const checks = JSON.parse(db.prepare("SELECT value FROM compliance_state WHERE key='onboarding_checks'").get()?.value || '{}');
-  const order = ['388:01', '381:01', '383:01', '388:02', '381:02', '383:02'];
   const previous = checks[order[order.indexOf(docKey) - 1]];
-  const expectedPih = docKey === '388:01' ? INIT_HASH :
+  const expectedPih = docKey === order[0] ? INIT_HASH :
     previous?.passed && previous.requestID === credentials.requestID ? previous.invoiceHash : null;
 
   if (!expectedPih) {
@@ -735,10 +770,20 @@ export async function requestProductionCsid({ profile, db, complianceSecretStore
     throw new Error('بيانات الامتثال لا تطابق الوحدة والبيئة');
   }
 
-  // Verify all 6 compliance checks passed with matching requestID
+  // Verify required compliance checks passed with matching requestID
+  // Determine required keys from CSR invoiceType
+  const batchKey = `compliance_batch_${credentials.requestID}_${environment}`;
+  const batchRow = db.prepare("SELECT value FROM compliance_state WHERE key=?").get(batchKey);
+  const batch = batchRow ? JSON.parse(batchRow.value) : null;
+  const requiredKeys = batch?.requiredKeys || getRequiredComplianceKeys(batch?.invoiceType);
+  if (requiredKeys.length === 0) {
+    // Fallback to all 6 if no batch/config
+    requiredKeys.push('388:01', '381:01', '383:01', '388:02', '381:02', '383:02');
+  }
+  
   const checks = JSON.parse(db.prepare("SELECT value FROM compliance_state WHERE key='onboarding_checks'").get()?.value || '{}');
-  if (!['388:01', '381:01', '383:01', '388:02', '381:02', '383:02'].every(k => checks[k]?.requestID === credentials.requestID && checks[k]?.passed === true)) {
-    throw new Error('أكمل فحوصات الامتثال الستة أولاً');
+  if (!requiredKeys.every(k => checks[k]?.requestID === credentials.requestID && checks[k]?.passed === true)) {
+    throw new Error('أكمل فحوصات الامتثال المطلوبة أولاً');
   }
 
   // Acceptance is a separate activation gate. The current acceptance catalog

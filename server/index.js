@@ -1291,12 +1291,18 @@ route('POST','/api/compliance/certificate/migrate',async()=>{
     if(!stored.has_private_key)throw new HttpError(409, 'لم يُولّد مفتاح الوحدة بعد؛ وّلده أولاً عبر /api/compliance/key/generate');
     const company=getSetting(db,'company');
     const config=buildCsrConfig(company, profile, body);
+    // Only write csr_config if invoiceType is explicitly provided in request, or if config doesn't exist yet
+    const existingConfigRow = db.prepare("SELECT value FROM compliance_state WHERE key='csr_config'").get();
+    const shouldWriteConfig = !existingConfigRow || (body && typeof body.invoiceType === 'string' && body.invoiceType.length === 4);
     const keyPem = (await complianceSecretStore.load()).private_key_pem;
     const { createZatcaCsr } = await import('./zatca/csr.js');
     const result = createZatcaCsr({ privateKeyPem: keyPem, config });
     tx(db,()=>{
       db.prepare("INSERT INTO compliance_state(key,value) VALUES('csr_pem',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value").run(result.csrPem);
       db.prepare("INSERT INTO compliance_state(key,value) VALUES('csr_fingerprint',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value").run(result.fingerprint);
+      if (shouldWriteConfig) {
+        db.prepare("INSERT INTO compliance_state(key,value) VALUES('csr_config',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value").run(JSON.stringify(config));
+      }
     });
     for (const [uid, otp] of otpMemoryStore) {
       if (otp.profileLocalId === profile.local_id) otpMemoryStore.delete(uid);
