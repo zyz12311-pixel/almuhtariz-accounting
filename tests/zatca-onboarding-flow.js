@@ -135,6 +135,7 @@ await requestOnboarding({
   credentials: {
     environment: 'production',
     binarySecurityToken: 'current-csid-token',
+    secret: 'current-csid-secret',
   },
   fetchImpl: makeFetch(
     'https://gw-fatoora.zatca.gov.sa/e-invoicing/core/production/csids',
@@ -146,6 +147,7 @@ await requestOnboarding({
       'Accept-Language': 'en',
       'OTP': '123456',
       'currentCSID': 'current-csid-token',
+      'Authorization': 'Basic ' + Buffer.from('current-csid-token:current-csid-secret').toString('base64'),
     },
     { csr: Buffer.from(csrPem, 'utf8').toString('base64') },
     new Response(JSON.stringify({

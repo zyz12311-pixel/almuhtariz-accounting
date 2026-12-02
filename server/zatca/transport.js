@@ -187,14 +187,18 @@ export async function requestOnboarding({environment, stage, otp, csr, requestId
   if (stage === 'compliance' || stage === 'renewal') {
     if (!/^\d{6}$/.test(otp) || !csr) throw Error('OTP وCSR مطلوبان');
     if (stage === 'renewal') {
-      // Renewal authentication contract (per ZATCA Fatoora API spec):
+      // Renewal authentication contract (per ZATCA Fatoora API spec / Developer Portal Manual v3 §Security Requirements):
       // - Uses PATCH /production/csids (not POST)
-      // - Authenticates via currentCSID header (existing production certificate)
+      // - Authenticates via Basic Auth with current production CSID: binarySecurityToken as username, secret as password
       // - Requires OTP header (6-digit from Fatoora portal)
-      // - Does NOT use Authorization Basic (unlike compliance/production/check stages)
+      // - Requires Accept-Version: V2
+      // - Requires currentCSID header (existing production certificate)
       // - Body contains new CSR from NEW key pair
-      if (credentials?.environment !== environment || !credentials.binarySecurityToken) throw Error('شهادة التشغيل الحالية لا تطابق البيئة');
+      if (credentials?.environment !== environment || !credentials.binarySecurityToken || !credentials.secret) {
+        throw Error('شهادة التشغيل الحالية لا تطابق البيئة أو بياناتها غير مكتملة');
+      }
       headers.currentCSID = credentials.binarySecurityToken;
+      headers.Authorization = 'Basic ' + Buffer.from(credentials.binarySecurityToken + ':' + credentials.secret).toString('base64');
     }
     headers.OTP = otp; body = {csr: Buffer.from(csr, 'utf8').toString('base64')};
   } else {
