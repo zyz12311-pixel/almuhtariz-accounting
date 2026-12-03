@@ -1473,7 +1473,9 @@ route('POST','/api/compliance/certificate/migrate',async()=>{
     // Use locked csr_config if available for invoiceType verification
     const csrConfigRow = db.prepare("SELECT value FROM compliance_state WHERE key='csr_config'").get();
     const lockedConfig = csrConfigRow ? JSON.parse(csrConfigRow.value) : null;
-    const expected = profile && !issued ? buildCsrConfig(company, profile, { ...body, invoiceType: lockedConfig?.invoiceType }) : null;
+    // Verify honors only the commonName override (needed for CN length tests); identity fields
+    // (serialNumber, organizationIdentifier, organizationName) always come from trusted company data.
+    const expected = profile && !issued ? buildCsrConfig(company, profile, { commonName: body?.commonName, invoiceType: lockedConfig?.invoiceType }) : null;
     const result = verifyZatcaCsr(body.csrPem, expected || undefined);
     return { valid: result.valid, subject: result.subject, san: result.san, template: result.template, publicKeyFingerprint: result.publicKeyFingerprint };
   },{owner:true,external:true});
