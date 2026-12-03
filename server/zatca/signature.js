@@ -16,6 +16,7 @@ import {
   canonicalizeZatcaSignedProperties,
   canonicalizeZatcaSignedInfoDocument,
   canonicalizeZatcaSignedPropertiesDocument,
+  serializeZatcaSignedPropertiesDom4j,
   canonicalizeZatcaXmlSubtree,
 } from './c14n.js';
 
@@ -397,7 +398,7 @@ export async function signInvoiceXml({ invoiceXml, privateKeyPem, certificatePem
   const signatureElement = workingDocument.getElementsByTagNameNS(DS, 'Signature').item(0);
   if (!signedProperties || !signatureElement) throw new Error('تعذر إعادة ربط خصائص XAdES النهائية');
 
-  const signedPropertiesCanonical = canonicalizeZatcaSignedPropertiesDocument(fullXml);
+  const signedPropertiesCanonical = serializeZatcaSignedPropertiesDom4j(fullXml);
   const signedPropertiesDigest = createHash('sha256').update(signedPropertiesCanonical).digest('base64');
   const signedPropertiesReference = [...signatureElement.getElementsByTagNameNS(DS, 'Reference')]
     .find(reference => reference.getAttribute('URI') === '#xadesSignedProperties');
@@ -449,7 +450,7 @@ export async function signInvoiceXmlWithKsp(options) {
   const signatureElement = workingDocument.getElementsByTagNameNS(DS, 'Signature').item(0);
   if (!signedProperties || !signatureElement) throw new Error('تعذر إعادة ربط خصائص XAdES النهائية');
 
-  const signedPropertiesCanonical = canonicalizeZatcaSignedPropertiesDocument(fullXml);
+  const signedPropertiesCanonical = serializeZatcaSignedPropertiesDom4j(fullXml);
   const signedPropertiesDigest = createHash('sha256').update(signedPropertiesCanonical).digest('base64');
   const signedPropertiesReference = [...signatureElement.getElementsByTagNameNS(DS, 'Reference')]
     .find(reference => reference.getAttribute('URI') === '#xadesSignedProperties');

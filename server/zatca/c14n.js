@@ -92,6 +92,21 @@ export function canonicalizeZatcaSignedProperties(signedPropertiesXml, options =
   return result.stdout;
 }
 
+// ZATCA SDK R3.4.8 parity: SignedProperties digest uses dom4j Node.asXML() (NOT C14N).
+// Input: a FULL signed UBL invoice XML string. Output: dom4j asXML bytes of xades:SignedProperties.
+export function serializeZatcaSignedPropertiesDom4j(fullInvoiceXml, options = {}) {
+  if (typeof fullInvoiceXml !== 'string' || !fullInvoiceXml.trim()) throw new TypeError('XML المستند الموقّع مطلوب');
+  const { java, classpath } = runtimeOptions(options);
+  const result = spawnSync(java, ['-cp', classpath, 'SignedPropsAsXml'], {
+    input: Buffer.from(fullInvoiceXml, 'utf8'), windowsHide: true, shell: false,
+    timeout: options.timeout ?? 30000, maxBuffer: options.maxBuffer ?? 16 * 1024 * 1024,
+  });
+  if (result.error) throw new Error(`تعذر تسلسل SignedProperties (dom4j): ${result.error.message}`, { cause: result.error });
+  if (result.status !== 0) throw new Error(`فشل تسلسل SignedProperties (dom4j): ${result.stderr?.toString('utf8').trim() || ''}`);
+  if (!result.stdout?.length) throw new Error('أعاد محرك dom4j SignedProperties فارغًا');
+  return result.stdout;
+}
+
 export function canonicalizeZatcaSignedInfoDocument(documentXml, options = {}) {
   if (typeof documentXml !== 'string' || !documentXml.trim()) throw new TypeError('XML المستند مطلوب');
   const { java, classpath } = runtimeOptions(options);
