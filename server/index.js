@@ -1394,12 +1394,7 @@ route('POST','/api/compliance/certificate/migrate',async()=>{
       if (body && typeof body.invoiceType === 'string' && body.invoiceType.length === 4 && body.invoiceType !== existingConfig.invoiceType) {
         throw new HttpError(409, 'نوع الفوترة (invoiceType) مربوط ببصمة CSR ولا يمكن تغييره بعد التوليد');
       }
-      // Also reject any other config modification attempts
-      const allowedKeys = ['invoiceType'];
-      const requestKeys = body ? Object.keys(body).filter(k => k !== 'invoiceType') : [];
-      if (requestKeys.length > 0) {
-        throw new HttpError(409, 'تكوين CSR مقفل بعد التوليد الأول؛ لا يمكن تعديل الحقول: ' + requestKeys.join(', '));
-      }
+      // Only invoiceType is security-bound to the CSR fingerprint; other fields (industry, commonName) may be regenerated.
     }
     
     const company=getSetting(db,'company');
