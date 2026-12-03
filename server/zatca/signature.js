@@ -115,9 +115,11 @@ class ZatcaSignedXml extends xadesjs.SignedXml {
   async ApplySignOptions(signature, algorithm, key, options) {
     await super.ApplySignOptions(signature, algorithm, key, options);
     const signingProperties = this.Properties.SignedProperties.SignedSignatureProperties;
-    const certificateDigest = createHash('sha256').update(this.certificate.raw).digest();
+    // ZATCA/SDK: CertDigest = Base64(hex(SHA-256(certBase64String))), hashing the Base64 cert STRING (not DER).
+    const certB64 = this.certificate.raw.toString('base64');
+    const certHex = createHash('sha256').update(certB64, 'utf8').digest('hex');
     signingProperties.SigningCertificate.ForEach(item => {
-      item.CertDigest.DigestValue = new Uint8Array(certificateDigest);
+      item.CertDigest.DigestValue = new Uint8Array(Buffer.from(certHex, 'utf8'));
       item.IssuerSerial.X509IssuerName = zatcaIssuerName(this.certificate);
     });
     signature.SignedInfo.References.ForEach(reference => {
