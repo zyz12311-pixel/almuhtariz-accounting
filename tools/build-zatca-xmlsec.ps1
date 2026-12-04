@@ -29,6 +29,10 @@ $libDir = Join-Path $PSScriptRoot 'zatca-lib'
 if (!(Test-Path -LiteralPath $libDir)) { throw "Missing $libDir - run tools/fetch-zatca-deps.ps1 first" }
 
 $localJars = Get-ChildItem -LiteralPath $libDir -Filter '*.jar' -File | ForEach-Object { $_.FullName }
+$dom4jJar = Join-Path $PSScriptRoot 'lib\dom4j-bundled.jar'
+if (Test-Path -LiteralPath $dom4jJar) { $localJars = $localJars + @($dom4jJar) }
+$jaxenJar = Join-Path $PSScriptRoot 'lib\jaxen-bundled.jar'
+if (Test-Path -LiteralPath $jaxenJar) { $localJars = $localJars + @($jaxenJar) }
 if ($localJars.Count -eq 0) { throw "No JARs found in $libDir - run tools/fetch-zatca-deps.ps1 first" }
 
 # ZATCA SDK (non-redistributable) - optional, only needed for official SDK comparison tests
@@ -50,6 +54,7 @@ if (-not $SdkJar) {
 
 $javaSources = @(
   (Join-Path $PSScriptRoot '..\server\zatca\java\C14n11.java'),
+  (Join-Path $PSScriptRoot '..\server\zatca\java\SignedPropsAsXml.java'),
   (Join-Path $PSScriptRoot '..\server\zatca\java\VerifyXades.java')
 ) | ForEach-Object { (Resolve-Path -LiteralPath $_).Path }
 

@@ -235,7 +235,7 @@ async function main() {
   });
   ok('تخزين مفتاح ECDSA secp256k1 في مخزن الأسرار');
 
-  const csrGen = await call('POST', '/api/compliance/csr/generate', {}, cookie);
+  const csrGen = await call('POST', '/api/compliance/csr/generate', { invoiceType: '1100' }, cookie);
   assert.equal(csrGen.st, 200, JSON.stringify(csrGen.j));
   const csrPem = csrGen.j.csrPem;
   ok('إنشاء CSR لوحدة الإصدار');

@@ -111,6 +111,8 @@ export class OnboardingGatewayError extends Error {
     this.status = status;
     this.httpStatus = httpStatus;
     this.details = details; // Contains ZATCA error details: errorCode, errorMessage, stage, timestamp, etc.
+    this.isLocalConflict = details.isLocalConflict === true;
+    this.isExternalConflict = details.isExternalConflict === true;
   }
 }
 
@@ -129,6 +131,29 @@ function onboardingRejection(stage, status, zatcaDetails = {}) {
   };
 
   if ([400, 401, 403, 409, 422].includes(status)) {
+    // Classify 409 based on ZATCA error code (primary) and message (fallback)
+    // ZATCA error codes for external conflicts (duplicate CSID/certificate):
+    // - DUPLICATE_CSR, DUPLICATE_CERTIFICATE, CSID_ALREADY_EXISTS, etc.
+    // Local conflicts (credential mismatch, missing data) don't have specific ZATCA codes
+    const zatcaErrorCode = zatcaDetails.zatcaErrorCode || zatcaDetails.errorCode || '';
+    const isExternalConflictCode = /DUPLICATE|ALREADY_EXISTS|CSID.*EXIST|CERTIFICATE.*EXIST/i.test(zatcaErrorCode);
+    
+    const errorMessage = zatcaDetails.errorMessage || '';
+    const isExternalConflictText = /CSID.*already exists|certificate.*already exists|duplicate.*CSID|duplicate.*certificate/i.test(errorMessage);
+    
+    const isExternalConflict = status === 409 && (isExternalConflictCode || isExternalConflictText);
+    
+    // Local conflicts: credential store mismatch, missing requestID, etc.
+    // These are typically 409 from our own validation before calling ZATCA
+    const isLocalConflict = status === 409 && !isExternalConflict && (
+      errorMessage.includes('هوية مخزن الاعتماد غير مطابقة') ||
+      errorMessage.includes('معرف طلب الامتثال مفقود') ||
+      errorMessage.includes('issuer_id') ||
+      errorMessage.includes('requestID') ||
+      errorMessage.includes('credential store') ||
+      errorMessage.includes('compliance_request_id')
+    );
+
     const reason = stage === 'compliance' || stage === 'renewal'
       ? 'رفضت الهيئة طلب الشهادة. تحقق من رمز بوابة فاتورة للبيئة المختارة ومن طلب CSR'
       : 'رفضت الهيئة الطلب. تحقق من بيانات اعتماد الامتثال وبيانات الطلب';
@@ -138,12 +163,22 @@ function onboardingRejection(stage, status, zatcaDetails = {}) {
       .filter(value => typeof value === 'string' && value.trim())
       .map(value => value.trim().slice(0, 500))
       .slice(0, 3).join('؛ ').slice(0, 1200);
-    return new OnboardingGatewayError(reason + code + (detail ? ': ' + detail : ''), 422, status, baseDetails);
+    return new OnboardingGatewayError(reason + code + (detail ? ': ' + detail : ''), 422, status, {
+      ...baseDetails,
+      isLocalConflict,
+      isExternalConflict,
+    });
   }
   return new OnboardingGatewayError('تعذر إكمال طلب الربط لدى الهيئة' + code, 502, status, baseDetails);
 }
 
 export async function requestOnboarding({environment, stage, otp, csr, requestId, credentials, invoice, fetchImpl = globalThis.fetch}) {
+  // NOTE: Certificate operations (compliance, check, production, renewal) do NOT use automatic retry.
+  // Unlike invoice submit() which retries on 429/5xx, certificate requests throw OnboardingGatewayError
+  // for all non-200 responses. The caller must decide whether to retry based on:
+  // - 400/401/403/409/422: Definitive rejection - do NOT retry
+  // - 504/5xx/timeout: Unknown result - MUST manually verify via ZATCA portal before retry
+  // This prevents duplicate certificate issuance when ZATCA processes request but response is lost.
   if (!['simulation', 'production'].includes(environment)) throw Error('اختر بيئة الربط');
   const paths = {compliance: '/compliance', check: '/compliance/invoices', production: '/production/csids', renewal: '/production/csids'};
   if (!Object.hasOwn(paths, stage)) throw Error('مرحلة الربط غير صالحة');
@@ -152,8 +187,18 @@ export async function requestOnboarding({environment, stage, otp, csr, requestId
   if (stage === 'compliance' || stage === 'renewal') {
     if (!/^\d{6}$/.test(otp) || !csr) throw Error('OTP وCSR مطلوبان');
     if (stage === 'renewal') {
-      if (credentials?.environment !== environment || !credentials.binarySecurityToken) throw Error('شهادة التشغيل الحالية لا تطابق البيئة');
+      // Renewal authentication contract (per ZATCA Fatoora API spec / Developer Portal Manual v3 §Security Requirements):
+      // - Uses PATCH /production/csids (not POST)
+      // - Authenticates via Basic Auth with current production CSID: binarySecurityToken as username, secret as password
+      // - Requires OTP header (6-digit from Fatoora portal)
+      // - Requires Accept-Version: V2
+      // - Requires currentCSID header (existing production certificate)
+      // - Body contains new CSR from NEW key pair
+      if (credentials?.environment !== environment || !credentials.binarySecurityToken || !credentials.secret) {
+        throw Error('شهادة التشغيل الحالية لا تطابق البيئة أو بياناتها غير مكتملة');
+      }
       headers.currentCSID = credentials.binarySecurityToken;
+      headers.Authorization = 'Basic ' + Buffer.from(credentials.binarySecurityToken + ':' + credentials.secret).toString('base64');
     }
     headers.OTP = otp; body = {csr: Buffer.from(csr, 'utf8').toString('base64')};
   } else {

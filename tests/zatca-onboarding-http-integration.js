@@ -62,16 +62,38 @@ async function setup() {
   };
   db.prepare("INSERT INTO compliance_state(key,value) VALUES('issuer_profile',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value").run(JSON.stringify(profile));
 
-  // Generate issuer key
-  await generateAndStoreIssuerKey(complianceSecretStore, profile.local_id);
+  // Generate issuer key using software (for testing, we need exportable private key)
+  const { createHash, createPublicKey, generateKeyPairSync } = await import('node:crypto');
+  const { loadEcdsaPrivateKey } = await import('../server/zatca/node-crypto.js');
+  const pair = generateKeyPairSync('ec', {
+    namedCurve: 'secp256k1',
+    privateKeyEncoding: { type: 'pkcs8', format: 'pem' },
+    publicKeyEncoding: { type: 'spki', format: 'der' },
+  });
+  const generatedAt = new Date().toISOString();
+  const privateKeyObj = loadEcdsaPrivateKey(pair.privateKey).nodeKey;
+  const publicKeyDer = createPublicKey(privateKeyObj).export({ format: 'der', type: 'spki' });
+  const fingerprint = createHash('sha256').update(publicKeyDer).digest('hex');
+  const publicKeyPem = `-----BEGIN PUBLIC KEY-----\n${publicKeyDer.toString('base64').match(/.{1,64}/g).join('\n')}\n-----END PUBLIC KEY-----\n`;
+  await complianceSecretStore.save({
+    issuer_id: profile.local_id,
+    private_key_pem: pair.privateKey,
+    key_fingerprint: fingerprint,
+    key_provider: 'Software (test)',
+    key_algorithm: 'ECDSA',
+    key_curve: 'secp256k1',
+    public_key_pem: publicKeyPem,
+    key_generated_at: generatedAt,
+  });
   const keyResult = await complianceSecretStore.load();
+  const testPrivateKeyPem = keyResult.private_key_pem;
 
-  // Generate a real CSR using the stored private key
-  const privateKey = loadEcdsaPrivateKey(keyResult.private_key_pem);
+  // Generate a real CSR using the stored/test private key
+  const privateKey = loadEcdsaPrivateKey(testPrivateKeyPem);
   const csrPem = await generateRealCsr(privateKey, company, profile.local_id);
 
   // Generate a self-signed certificate matching the issuer key for mock ZATCA responses
-  const testCertPem = await generateSelfSignedCert(keyResult.private_key_pem, company, profile.local_id);
+  const testCertPem = await generateSelfSignedCert(testPrivateKeyPem, company, profile.local_id);
 
   // Create owner user
   db.prepare("INSERT INTO users(username,pass,role) VALUES('owner',?,'owner')").run(hashPass('password123'));
@@ -102,10 +124,12 @@ async function setup() {
 
   // Now store CSR in DB for testing (after environment is set)
   db.prepare("INSERT INTO compliance_state(key,value) VALUES('csr_pem',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value").run(csrPem);
-  const fingerprint = crypto.createHash('sha256').update(keyResult.private_key_pem).digest('hex').slice(0, 32);
-  db.prepare("INSERT INTO compliance_state(key,value) VALUES('csr_fingerprint',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value").run(fingerprint);
+  const csrFingerprint = crypto.createHash('sha256').update(testPrivateKeyPem).digest('hex').slice(0, 32);
+  db.prepare("INSERT INTO compliance_state(key,value) VALUES('csr_fingerprint',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value").run(csrFingerprint);
+  // Store CSR config with invoiceType '1100' for both standard and simplified (6 document types)
+  db.prepare("INSERT INTO compliance_state(key,value) VALUES('csr_config',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value").run(JSON.stringify({ invoiceType: '1100' }));
 
-  return { db, complianceSecretStore, profile, csrPem, fingerprint, privateKey, testCertPem };
+  return { db, complianceSecretStore, profile, csrPem, fingerprint: csrFingerprint, privateKey, testCertPem };
 }
 
 async function generateRealCsr(privateKey, company, issuerId) {

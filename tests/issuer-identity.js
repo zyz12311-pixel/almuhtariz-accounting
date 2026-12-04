@@ -80,7 +80,8 @@ try{
   assert.ok(generated.json.fingerprint);
   assert.equal(Object.hasOwn(generated.json,'private_key_pem'),false);
   assert.equal(storedCredentials.issuer_id,created.json.profile.local_id);
-  assert.ok(storedCredentials.private_key_pem);
+  // KSP format stores key_id, legacy format stores private_key_pem
+  assert.ok(storedCredentials.key_id || storedCredentials.private_key_pem);
   const keyStatus=await call('GET','/api/compliance/issuer/key',undefined,ownerCookie);
   assert.equal(keyStatus.json.configured,true);
   assert.equal(keyStatus.json.fingerprint,generated.json.fingerprint);

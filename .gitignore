@@ -21,6 +21,15 @@ backups/
 *.pfx
 *.cer
 *.crt
+
+# ZATCA keys and credentials
+zatca-keys/
+zatca/*.pem
+zatca/*.key
+zatca/csr.b64
+zatca/*secret*
+zatca/*token*
+zatca/*otp*
 *.bak
 *.mdf
 *.ldf

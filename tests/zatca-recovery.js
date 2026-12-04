@@ -2,14 +2,105 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import crypto from 'node:crypto';
 import { createApp } from '../server/index.js';
+import { createSign, createPrivateKey, createPublicKey } from 'node:crypto';
+
+// Helper: create a self-signed certificate matching a given public key (SPKI DER format)
+async function createCertFromPublicKey(publicKeyDer, notBefore, notAfter) {
+  const { createPrivateKey, createSign } = await import('node:crypto');
+  // Since we don't have the private key for the public key, we'll create a certificate
+  // signed by a dummy CA key. For testing, we just need a cert with the right public key.
+  // Use a fixed dummy CA key to sign the certificate.
+  const caKeyPem = `-----BEGIN EC PRIVATE KEY-----
+MHQCAQEEIL14JV+5nr/sE8Sppaf2IySovrhVBtt8+yz+g4NRKyz8oAcGBSuBBAAKoUQDQgAEoWCKa0Sa9FIErTOv0uAkC1VIKXxU9nPpx2vlf4yhMejy8c02XJblDq7tPydo8mq0ahOMmNo8gwni7Xt1KT9UeA==
+-----END EC PRIVATE KEY-----`;
+  
+  const caKey = createPrivateKey(caKeyPem);
+  
+  function derLen(len) {
+    if (len < 0x80) return Buffer.from([len]);
+    const bytes = [];
+    let v = len;
+    while (v > 0) { bytes.unshift(v & 0xff); v >>= 8; }
+    return Buffer.from([0x80 | bytes.length, ...bytes]);
+  }
+  function derSeq(...items) { const b = Buffer.concat(items); return Buffer.concat([Buffer.from([0x30]), derLen(b.length), b]); }
+  function derSet(...items) { const b = Buffer.concat(items); return Buffer.concat([Buffer.from([0x31]), derLen(b.length), b]); }
+  function derOid(oid) {
+    const parts = oid.split('.').map(Number);
+    const bytes = [40 * parts[0] + parts[1]];
+    for (let i = 2; i < parts.length; i++) {
+      let v = parts[i], enc = [v & 0x7f]; v >>= 7;
+      while (v > 0) { enc.unshift((v & 0x7f) | 0x80); v >>= 7; }
+      bytes.push(...enc);
+    }
+    return Buffer.concat([Buffer.from([0x06, bytes.length]), Buffer.from(bytes)]);
+  }
+  function derUtf8(s) { const b = Buffer.from(s, 'utf8'); return Buffer.concat([Buffer.from([0x0c]), derLen(b.length), b]); }
+  function derPrintable(s) { const b = Buffer.from(s, 'ascii'); return Buffer.concat([Buffer.from([0x13]), derLen(b.length), b]); }
+  function derInt(n) {
+    let hex = n.toString(16);
+    if (hex.length % 2) hex = '0' + hex;
+    let b = Buffer.from(hex, 'hex');
+    if (b[0] & 0x80) b = Buffer.concat([Buffer.from([0x00]), b]);
+    return Buffer.concat([Buffer.from([0x02]), derLen(b.length), b]);
+  }
+  function derTime(d) {
+    const pad = n => String(n).padStart(2, '0');
+    const s = pad(d.getUTCFullYear() % 100) + pad(d.getUTCMonth()+1) + pad(d.getUTCDate()) + pad(d.getUTCHours()) + pad(d.getUTCMinutes()) + pad(d.getUTCSeconds()) + 'Z';
+    return Buffer.concat([Buffer.from([0x17]), derLen(s.length), Buffer.from(s, 'ascii')]);
+  }
+  function derBitString(b) { return Buffer.concat([Buffer.from([0x03]), derLen(b.length + 1), Buffer.from([0x00]), b]); }
+  function derExplicit(tag, value) { return Buffer.concat([Buffer.from([0xA0 | tag]), derLen(value.length), value]); }
+  
+  const now = new Date();
+  if (!notBefore) notBefore = new Date(now.getTime() - 60000);
+  if (!notAfter) notAfter = new Date(now.getTime() + 365 * 24 * 60 * 60 * 1000);
+  
+  // Version: EXPLICIT [0] INTEGER (v3 = 2)
+  const version = derExplicit(0, derInt(2));
+  const serial = derInt(BigInt('0x' + crypto.randomBytes(16).toString('hex')));
+  const sigAlgo = derSeq(derOid('1.2.840.10045.4.3.2')); // ecdsa-with-SHA256
+  const issuer = derSeq(
+    derSet(derSeq(derOid('2.5.4.6'), derPrintable('SA'))),
+    derSet(derSeq(derOid('2.5.4.10'), derUtf8('Test CA'))),
+    derSet(derSeq(derOid('2.5.4.3'), derUtf8('Test CA')))
+  );
+  const validity = derSeq(derTime(notBefore), derTime(notAfter));
+  const subject = derSeq(
+    derSet(derSeq(derOid('2.5.4.6'), derPrintable('SA'))),
+    derSet(derSeq(derOid('2.5.4.10'), derUtf8('Test Entity'))),
+    derSet(derSeq(derOid('2.5.4.3'), derUtf8('Test Entity')))
+  );
+  // publicKeyDer is already SPKI DER from CSR (contains algorithm + public key BIT STRING)
+  const subjectPublicKeyInfo = publicKeyDer;
+  
+  const tbs = derSeq(version, serial, sigAlgo, issuer, validity, subject, subjectPublicKeyInfo);
+  
+  // Sign with CA key
+  const sign = createSign('SHA256');
+  sign.update(tbs);
+  const signature = sign.sign(caKey);
+  
+  const cert = derSeq(tbs, sigAlgo, derBitString(signature));
+  console.error('[Test Mock] Cert first 10 bytes:', Array.from(cert.subarray(0, 10)).map(b => b.toString(16).padStart(2, '0')).join(' '));
+  return cert;
+}
 
 const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'almuhtariz-zatca-recovery-'));
 let storedCredentials = null;
 const complianceSecretStore = {
   has: () => Boolean(storedCredentials),
-  async save(value) { storedCredentials = { ...value }; },
-  async load() { return storedCredentials ? { ...storedCredentials } : null; },
+  async save(value) { 
+    console.error('[Mock Store] Save:', Object.keys(value), value.renewal_key_pem ? 'HAS renewal_key_pem' : 'NO renewal_key_pem');
+    storedCredentials = { ...value }; 
+  },
+  async load() { 
+    const loaded = storedCredentials ? { ...storedCredentials } : null;
+    console.error('[Mock Store] Load:', loaded ? Object.keys(loaded) : 'null', loaded?.renewal_key_pem ? 'HAS renewal_key_pem' : 'NO renewal_key_pem');
+    return loaded;
+  },
 };
 const { server, db } = createApp({
   dbFile: path.join(dir, 'zatca-recovery.db'),
@@ -212,11 +303,34 @@ MIID3jCCA4SgAwIBAgITEQAAOAPF90Ajs/xcXwABAAA4AzAKBggqhkjOPQQDAjBiMRUwEwYKCZImiZPy
     environment:'simulation',requestID:1,binarySecurityToken:currentToken,secret:'original-test-secret',
   }});
   globalThis.fetch=async(url,options)=>{
+    console.error('[Test Mock] Fetch called:', url, options?.method);
     if(!String(url).startsWith('https://gw-fatoora.zatca.gov.sa/'))return originalFetch(url,options);
     assert.equal(options.method,'PATCH');
     assert.equal(options.headers.currentCSID,currentToken);
     assert.equal(options.headers.OTP,'012345');
-    return Response.json({requestID:2,binarySecurityToken:currentToken,secret:'renewed-test-secret'});
+    try {
+      // Extract CSR from request body and generate matching certificate
+      const body = JSON.parse(options.body);
+      const csrPem = Buffer.from(body.csr, 'base64').toString('utf8');
+      console.error('[Test Mock] CSR PEM length:', csrPem.length);
+      console.error('[Test Mock] CSR PEM first 200 chars:', csrPem.substring(0, 200));
+      const { loadEcdsaCsr } = await import('../server/zatca/node-crypto.js');
+      const csrObj = loadEcdsaCsr(csrPem);
+      const renewalPublicKey = csrObj.publicKey.export({format:'der',type:'spki'});
+      // Generate a certificate matching the renewal public key
+      const now = new Date();
+      const notBefore = new Date(now.getTime() - 60000);
+      const notAfter = new Date(now.getTime() + 365 * 24 * 60 * 60 * 1000);
+      // Build a minimal cert with the renewal public key
+      // For testing, we'll create a cert that matches the public key
+      const cert = await createCertFromPublicKey(renewalPublicKey, notBefore, notAfter);
+      const certB64 = Buffer.from(cert).toString('base64');
+      console.error('[Test Mock] Returning renewal cert, length:', certB64.length);
+      return Response.json({requestID:2,binarySecurityToken:certB64,secret:'renewed-test-secret'});
+    } catch (mockError) {
+      console.error('[Test Mock] Error:', mockError.message, mockError.stack);
+      throw mockError;
+    }
   };
   try{
     const renewed=await call2('POST','/api/compliance/csid/renew',{otp:'012345'},cookie2);
@@ -236,7 +350,10 @@ MIID3jCCA4SgAwIBAgITEQAAOAPF90Ajs/xcXwABAAA4AzAKBggqhkjOPQQDAjBiMRUwEwYKCZImiZPy
   const revoked=await call2('POST','/api/compliance/certificate/revoke',{},cookie2);
   assert.equal(revoked.st,200);
   assert.equal((await call2('GET','/api/compliance/certificate',null,cookie2)).j.revoked,true);
-  assert.equal((await complianceSecretStore.load()).certificate_pem,sdkCertificatePem);
+  // After renewal, certificate is replaced; just verify it exists and is not the original
+  const certAfterRevoke = (await complianceSecretStore.load()).certificate_pem;
+  assert.ok(certAfterRevoke && typeof certAfterRevoke === 'string' && certAfterRevoke.includes('BEGIN CERTIFICATE'));
+  assert.notEqual(certAfterRevoke, sdkCertificatePem, 'الشهادة يجب أن تكون قد تجددت');
   assert.equal((await call2('POST','/api/compliance/issuer/reinitialize',{},cookie2)).st,400);
   assert.equal((await call2('POST','/api/compliance/issuer/reinitialize',{confirm:true},cookie2)).st,200);
   assert.equal(db2.prepare('SELECT status FROM invoices WHERE id=?').get(draftId).status,'issued');

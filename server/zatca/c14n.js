@@ -1,10 +1,14 @@
 import { createHash } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
-import { existsSync } from 'node:fs';
+import { existsSync, writeFileSync, unlinkSync } from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-const helperDirectory = path.join(path.dirname(fileURLToPath(import.meta.url)), 'java', 'build');
+const sourceHelperDirectory = path.join(path.dirname(fileURLToPath(import.meta.url)), 'java', 'build');
+// In the packaged app, extraResources places the compiled helpers in <resources>/zatca-java.
+const packagedHelperDirectory = process.resourcesPath ? path.join(process.resourcesPath, 'zatca-java') : null;
+const helperDirectory = packagedHelperDirectory && existsSync(packagedHelperDirectory) ? packagedHelperDirectory : sourceHelperDirectory;
 
 function runtimeOptions(options) {
   const java = options.javaExecutable || process.env.ZATCA_JAVA || 'java';
@@ -47,9 +51,18 @@ export function canonicalizeZatcaInvoiceXml(invoiceXml, options = {}) {
 
 export function canonicalizeZatcaXmlSubtree(xml, options = {}) {
   if (typeof xml !== 'string' || !xml.trim()) throw new TypeError('XML للعقدة مطلوب');
+  // A standalone SignedProperties fragment inherits xmlns:xades from ancestors; inject it so the
+  // namespace-aware parser can resolve the prefix (C14N 1.1 requires the in-scope declaration).
+  let input = xml;
+  if (/<xades:[A-Za-z]/.test(xml) && !/xmlns:xades\s*=/.test(xml)) {
+    input = input.replace(/<xades:([A-Za-z][\w.-]*)/, '<xades:$1 xmlns:xades="http://uri.etsi.org/01903/v1.3.2#"');
+  }
+  if (/<ds:[A-Za-z]/.test(input) && !/xmlns:ds\s*=/.test(input)) {
+    input = input.replace(/<ds:([A-Za-z][\w.-]*)/, '<ds:$1 xmlns:ds="http://www.w3.org/2000/09/xmldsig#"');
+  }
   const { java, classpath } = runtimeOptions(options);
   const result = spawnSync(java, ['-cp', classpath, 'C14n11', 'subtree'], {
-    input: Buffer.from(xml, 'utf8'),
+    input: Buffer.from(input, 'utf8'),
     windowsHide: true,
     shell: false,
     timeout: options.timeout ?? 30000,
@@ -90,6 +103,28 @@ export function canonicalizeZatcaSignedProperties(signedPropertiesXml, options =
   if (result.status !== 0) throw new Error(`فشل canonicalize SignedProperties: ${result.stderr?.toString('utf8').trim() || ''}`);
   if (!result.stdout?.length) throw new Error('أعاد محرك C14N SignedProperties فارغًا');
   return result.stdout;
+}
+
+// ZATCA SDK R3.4.8 parity: SignedProperties digest uses dom4j Node.asXML() (NOT C14N).
+// Input: a FULL signed UBL invoice XML string. Output: dom4j asXML bytes of xades:SignedProperties.
+export function serializeZatcaSignedPropertiesDom4j(fullInvoiceXml, options = {}) {
+  if (typeof fullInvoiceXml !== 'string' || !fullInvoiceXml.trim()) throw new TypeError('XML المستند الموقّع مطلوب');
+  const { java, classpath } = runtimeOptions(options);
+  // dom4j asXML is byte-exact only when reading from a File (SAXReader file input), not stdin.
+  const tmp = path.join(os.tmpdir(), `sp_${Date.now()}_${Math.random().toString(36).slice(2)}.xml`);
+  writeFileSync(tmp, fullInvoiceXml, 'utf8');
+  try {
+    const result = spawnSync(java, ['-cp', classpath, 'SignedPropsAsXml', tmp], {
+      windowsHide: true, shell: false,
+      timeout: options.timeout ?? 30000, maxBuffer: options.maxBuffer ?? 16 * 1024 * 1024,
+    });
+    if (result.error) throw new Error(`تعذر تسلسل SignedProperties (dom4j): ${result.error.message}`, { cause: result.error });
+    if (result.status !== 0) throw new Error(`فشل تسلسل SignedProperties (dom4j): ${result.stderr?.toString('utf8').trim() || ''}`);
+    if (!result.stdout?.length) throw new Error('أعاد محرك dom4j SignedProperties فارغًا');
+    return result.stdout;
+  } finally {
+    try { unlinkSync(tmp); } catch {}
+  }
 }
 
 export function canonicalizeZatcaSignedInfoDocument(documentXml, options = {}) {

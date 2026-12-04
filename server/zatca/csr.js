@@ -1,5 +1,6 @@
 import { createHash, createPrivateKey, createPublicKey, sign, verify } from 'node:crypto';
 import * as asn1js from 'asn1js';
+import { sign as kspSign, getPublicKeySpki as kspGetPublicKeySpki, WindowsKspError } from './windows-ksp.js';
 
 const OID = {
   country: '2.5.4.6',
@@ -278,6 +279,70 @@ export function createZatcaCsr({ privateKeyPem, config }) {
   return { csrPem, fingerprint: verified.publicKeyFingerprint, subject: fields };
 }
 
+export async function createZatcaCsrWithKsp({ keyName, config }) {
+  const fields = normalizeConfig(config);
+  
+  let publicKeyDer;
+  try {
+    publicKeyDer = await kspGetPublicKeySpki(keyName);
+  } catch (error) {
+    if (error instanceof WindowsKspError) {
+      throw new Error(`فشل الحصول على المفتاح العام من الوحدة الأمنية: ${error.message}`);
+    }
+    throw error;
+  }
+  
+  const publicKey = createPublicKey({ key: publicKeyDer, format: 'der', type: 'spki' });
+  const curve = publicKey.asymmetricKeyDetails?.namedCurve;
+  if (publicKey.asymmetricKeyType !== 'ec' || (curve !== 'secp256k1' && curve !== 'P-256' && curve !== 'prime256v1')) {
+    throw new TypeError('مفتاح الوحدة الأمنية يجب أن يكون ECDSA secp256k1 أو P-256');
+  }
+  
+  const subject = x500Name([
+    [OID.country, fields.countryName, true],
+    [OID.organizationalUnit, fields.organizationUnitName],
+    [OID.organization, fields.organizationName],
+    [OID.commonName, fields.commonName],
+  ]);
+  const requestInfo = new asn1js.Sequence({
+    value: [
+      new asn1js.Integer({ value: 0 }),
+      subject,
+      decodeDer(publicKeyDer, 'SubjectPublicKeyInfo'),
+      new asn1js.Constructed({
+        idBlock: { tagClass: 3, tagNumber: 0, isConstructed: true },
+        value: [extensionRequest(fields)],
+      }),
+    ],
+  });
+  const requestInfoDer = encode(requestInfo);
+  
+  let signatureDer;
+  try {
+    signatureDer = await kspSign(keyName, requestInfoDer);
+  } catch (error) {
+    if (error instanceof WindowsKspError) {
+      throw new Error(`فشل توقيع CSR في الوحدة الأمنية: ${error.message}`);
+    }
+    throw error;
+  }
+  
+  const request = new asn1js.Sequence({
+    value: [
+      requestInfo,
+      new asn1js.Sequence({ value: [objectIdentifier(OID.ecdsaWithSha256)] }),
+      new asn1js.BitString({ valueHex: signatureDer.buffer.slice(signatureDer.byteOffset, signatureDer.byteOffset + signatureDer.byteLength) }),
+    ],
+  });
+  const csrPem = pem('CERTIFICATE REQUEST', encode(request));
+  const verified = verifyZatcaCsr(csrPem, fields);
+  if (!verified.valid) throw new Error('فشل التحقق المحلي من توقيع CSR');
+  if (verified.publicKeyFingerprint !== createHash('sha256').update(publicKeyDer).digest('hex')) {
+    throw new Error('مفتاح CSR لا يطابق مفتاح وحدة الإصدار');
+  }
+  return { csrPem, fingerprint: verified.publicKeyFingerprint, subject: fields };
+}
+
 export function verifyZatcaCsr(csrPem, expectedConfig) {
   const der = decodePem(csrPem);
   const request = decodeDer(der, 'CertificationRequest');
@@ -303,8 +368,9 @@ export function verifyZatcaCsr(csrPem, expectedConfig) {
   if (signature.valueBlock.unusedBits !== 0) throw new Error('ترميز توقيع CSR غير صالح');
   const publicKeyDer = encode(publicKeyBlock);
   const publicKey = createPublicKey({ key: publicKeyDer, format: 'der', type: 'spki' });
-  if (publicKey.asymmetricKeyType !== 'ec' || publicKey.asymmetricKeyDetails?.namedCurve !== 'secp256k1') {
-    throw new Error('مفتاح CSR العام ليس ECDSA secp256k1');
+  const curve = publicKey.asymmetricKeyDetails?.namedCurve;
+  if (publicKey.asymmetricKeyType !== 'ec' || (curve !== 'secp256k1' && curve !== 'P-256' && curve !== 'prime256v1')) {
+    throw new Error('مفتاح CSR العام ليس ECDSA secp256k1 أو P-256');
   }
   const requestInfoDer = encode(requestInfo);
   const signatureBytes = signature.valueBlock.valueHexView;

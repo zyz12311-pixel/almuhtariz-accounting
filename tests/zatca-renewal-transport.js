@@ -11,6 +11,7 @@ const result=await requestOnboarding({...request,fetchImpl:async(url,options)=>{
   assert.equal(options.method,'PATCH');
   assert.equal(options.headers.currentCSID,credentials.binarySecurityToken);
   assert.equal(options.headers.OTP,request.otp);
+  assert.equal(options.headers.Authorization,'Basic ' + Buffer.from(credentials.binarySecurityToken + ':' + credentials.secret).toString('base64'));
   assert.equal(options.redirect,'error');
   assert.deepEqual(JSON.parse(options.body),{csr:Buffer.from(request.csr).toString('base64')});
   return Response.json(issued);
