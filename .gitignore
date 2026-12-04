@@ -43,3 +43,7 @@ csid*.json
 .vs/
 *.suo
 *.user
+
+# Local environment reference and vendor PDF (not for upload)
+ENVIRONMENT_REFERENCE.md
+compliance_csid@.pdf
