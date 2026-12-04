@@ -17,6 +17,9 @@ if (-not (Test-Path $libDir)) { New-Item -ItemType Directory -Path $libDir | Out
 # Apache Santuario xmlsec 1.5.8 + transitive dependencies (from SDK 3.4.8 manifest)
 # All under Apache License 2.0 / compatible licenses - redistributable
 $dependencies = @(
+    @{ url="https://repo.maven.apache.org/maven2/org/bouncycastle/bcprov-jdk18on/1.87/bcprov-jdk18on-1.87.jar";
+       sha256="12d2d3dd82a9ec15e92ec7c7943ee64f6097c6dc12c07e984f1693b77565b9aa";
+       file="bcprov-jdk18on-1.87.jar" },
     @{ url="https://repo1.maven.org/maven2/org/apache/santuario/xmlsec/1.5.8/xmlsec-1.5.8.jar"; 
        sha256="f5965da6ba78949bc17724c56de70c4aeb2598663f6abb1ece63854ba21713ba"; 
        file="xmlsec-1.5.8.jar" },
