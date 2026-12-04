@@ -450,20 +450,13 @@ export async function signInvoiceXmlWithKsp(options) {
   const signatureElement = workingDocument.getElementsByTagNameNS(DS, 'Signature').item(0);
   if (!signedProperties || !signatureElement) throw new Error('تعذر إعادة ربط خصائص XAdES النهائية');
 
-  const signedPropertiesCanonical = serializeZatcaSignedPropertiesDom4j(fullXml);
-  const signedPropertiesDigest = createHash('sha256').update(signedPropertiesCanonical).digest('base64');
   const signedPropertiesReference = [...signatureElement.getElementsByTagNameNS(DS, 'Reference')]
     .find(reference => reference.getAttribute('URI') === '#xadesSignedProperties');
   const signedPropertiesDigestNode = signedPropertiesReference?.getElementsByTagNameNS(DS, 'DigestValue').item(0);
   if (!signedPropertiesDigestNode) throw new Error('تعذر استخراج مرجع SignedProperties النهائي');
-  signedPropertiesDigestNode.textContent = signedPropertiesDigest;
 
-  fullXml = new XMLSerializer().serializeToString(workingDocument);
-  const signedInfoCanonical = canonicalizeZatcaSignedInfoDocument(fullXml);
-  
+  // SignatureValue first (over invoice-hash bytes; independent of SignedProperties digest)
   const { sign: kspSign } = await import('./windows-ksp.js');
-  // ZATCA/SDK R3.4.8: SignatureValue = ECDSA(SHA256withECDSA) over the Base64-decoded INVOICE HASH bytes
-  // (DigitalSignatureServiceImpl.getDigitalSignature), NOT the canonicalized SignedInfo.
   const finalSignatureDer = await kspSign(keyName, Buffer.from(result.invoiceHash, 'base64'));
   const finalSignatureValue = Buffer.from(finalSignatureDer).toString('base64');
   const signatureValueNode = signatureElement.getElementsByTagNameNS(DS, 'SignatureValue').item(0);
@@ -477,6 +470,14 @@ export async function signInvoiceXmlWithKsp(options) {
       if (qrText) qrText.textContent = qr;
     }
   }
+
+  // Compute SignedProperties digest over the FINAL serialization (byte-exact parity with the saved file)
+  fullXml = new XMLSerializer().serializeToString(workingDocument);
+  const signedPropertiesCanonical = serializeZatcaSignedPropertiesDom4j(fullXml);
+  // ZATCA/SDK: DigestValue = Base64(HEX(SHA-256)), i.e. Base64 of the hex STRING, not raw bytes.
+  const signedPropertiesHex = createHash('sha256').update(signedPropertiesCanonical).digest('hex');
+  const signedPropertiesDigest = Buffer.from(signedPropertiesHex, 'utf8').toString('base64');
+  signedPropertiesDigestNode.textContent = signedPropertiesDigest;
 
   fullXml = new XMLSerializer().serializeToString(workingDocument);
   const finalDocument = xadesjs.Parse(fullXml);
