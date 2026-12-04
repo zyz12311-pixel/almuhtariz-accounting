@@ -70,6 +70,7 @@ public final class C14n11 {
     if (args.length != 1 ||
         (!"invoice".equals(args[0]) && !"subtree".equals(args[0]) &&
         !"signedinfo".equals(args[0]) && !"signedproperties".equals(args[0]) &&
+        !"signedproperties-dom4j".equals(args[0]) &&
         !"signedinfo-document".equals(args[0]) && !"signedproperties-document".equals(args[0]))) {
       throw new IllegalArgumentException("Usage: C14n11 (invoice|subtree|signedinfo|signedproperties|signedinfo-document|signedproperties-document)");
     }
@@ -106,10 +107,30 @@ public final class C14n11 {
         target = (Element) nodes.item(0);
       }
       Canonicalizer canonicalizer = Canonicalizer.getInstance(Canonicalizer.ALGO_ID_C14N11_OMIT_COMMENTS);
-      canonicalizer.setSecureValidation(true);
-      byte[] canonicalXml = canonicalizer.canonicalizeSubtree(target);
+
+      java.io.ByteArrayOutputStream _b = new java.io.ByteArrayOutputStream(); canonicalizer.canonicalizeSubtree(target, _b); byte[] canonicalXml = _b.toByteArray();
       OutputStream output = System.out;
       output.write(canonicalXml);
+      output.flush();
+      return;
+    } else if ("signedproperties-dom4j".equals(args[0])) {
+      // Replicate ZATCA SDK R3.4.8 SigningServiceImpl: dom4j Node.asXML() on SignedProperties
+      org.dom4j.io.SAXReader reader = new org.dom4j.io.SAXReader();
+      org.dom4j.Document d = reader.read(new ByteArrayInputStream(xml));
+      java.util.Map<String,String> ns = new java.util.HashMap<>();
+      ns.put("ext","urn:oasis:names:specification:ubl:schema:xsd:CommonExtensionComponents-2");
+      ns.put("sig","urn:oasis:names:specification:ubl:schema:xsd:CommonSignatureComponents-2");
+      ns.put("sac","urn:oasis:names:specification:ubl:schema:xsd:SignatureAggregateComponents-2");
+      ns.put("ds","http://www.w3.org/2000/09/xmldsig#");
+      ns.put("xades","http://uri.etsi.org/01903/v1.3.2#");
+      String xp = "/Invoice/ext:UBLExtensions/ext:UBLExtension/ext:ExtensionContent/sig:UBLDocumentSignatures/sac:SignatureInformation/ds:Signature/ds:Object/xades:QualifyingProperties/xades:SignedProperties";
+      org.dom4j.XPath x = org.dom4j.DocumentHelper.createXPath(xp);
+      x.setNamespaceURIs(ns);
+      org.dom4j.Node node = x.selectSingleNode(d);
+      if (node == null) throw new IllegalArgumentException("SignedProperties not found");
+      byte[] out = node.asXML().getBytes(java.nio.charset.StandardCharsets.UTF_8);
+      OutputStream output = System.out;
+      output.write(out);
       output.flush();
       return;
     } else if ("signedinfo".equals(args[0]) || "signedproperties".equals(args[0])) {
@@ -135,8 +156,8 @@ public final class C14n11 {
         target = (Element) nodes.item(0);
       }
       Canonicalizer canonicalizer = Canonicalizer.getInstance(Canonicalizer.ALGO_ID_C14N11_OMIT_COMMENTS);
-      canonicalizer.setSecureValidation(true);
-      byte[] canonicalXml = canonicalizer.canonicalizeSubtree(target);
+
+      java.io.ByteArrayOutputStream _b = new java.io.ByteArrayOutputStream(); canonicalizer.canonicalizeSubtree(target, _b); byte[] canonicalXml = _b.toByteArray();
       OutputStream output = System.out;
       output.write(canonicalXml);
       output.flush();
@@ -156,8 +177,8 @@ public final class C14n11 {
     }
 
     Canonicalizer canonicalizer = Canonicalizer.getInstance(Canonicalizer.ALGO_ID_C14N11_OMIT_COMMENTS);
-    canonicalizer.setSecureValidation(true);
-    byte[] canonicalXml = canonicalizer.canonicalizeSubtree(document);
+
+    java.io.ByteArrayOutputStream _b = new java.io.ByteArrayOutputStream(); canonicalizer.canonicalizeSubtree(document, _b); byte[] canonicalXml = _b.toByteArray();
     OutputStream output = System.out;
     output.write(canonicalXml);
     output.flush();
