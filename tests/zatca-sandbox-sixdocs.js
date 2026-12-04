@@ -13,7 +13,8 @@ function setupJavaEnv() {
   const libDir = path.resolve('tools/zatca-lib');
   const jars = fs.readdirSync(libDir).filter(f => f.endsWith('.jar')).map(f => path.join(libDir, f));
   process.env.ZATCA_XMLSEC_CLASSPATH = jars.join(path.delimiter);
-  const jdk = process.env.ZATCA_JDK11 || 'C:\\Users\\HP\\AppData\\Local\\Temp\\kilo\\jdk11\\jdk-11.0.33.1+1';
+  const jdk = process.env.ZATCA_JDK11;
+  if (!jdk) throw new Error('اضبط ZATCA_JDK11 على مسار JDK 11 (أو ZATCA_JAVA مباشرة)');
   process.env.ZATCA_JAVA = path.join(jdk, 'bin', 'java.exe');
 }
 

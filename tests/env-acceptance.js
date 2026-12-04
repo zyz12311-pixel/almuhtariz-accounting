@@ -6,8 +6,9 @@ import crypto from 'node:crypto';
 const isDirect = process.argv[1] && pathToFileURL(process.argv[1]).href === import.meta.url;
 
 const SDK_HOME = 'C:\\Users\\HP\\Documents\\Codex\\2026-11-06\\c-users-hp-desktop-z-smartz\\work\\zatca-sdk-java\\zatca-einvoicing-sdk-Java-238-R3.4.8';
-const JDK11 = process.env.ZATCA_JDK11 || 'C:\\Users\\HP\\AppData\\Local\\Temp\\kilo\\jdk11\\jdk-11.0.33.1+1';
-const SDK_TEST_DIR = 'C:\\Temp\\zatca-sdk-test';
+const JDK11 = process.env.ZATCA_JDK11;
+if (!JDK11) { console.error('FAIL env-acceptance: اضبط ZATCA_JDK11 على مسار JDK 11'); process.exit(1); }
+const SDK_TEST_DIR = process.env.ZATCA_SDK_TEST_DIR || 'C:\\Temp\\zatca-sdk-test';
 
 function setupEnv() {
   const libDir = path.resolve('tools/zatca-lib');
