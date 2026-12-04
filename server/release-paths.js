@@ -1,6 +1,6 @@
 import path from 'node:path';
 
-const environments = ['development', 'simulation', 'production'];
+const environments = ['development', 'simulation', 'production', 'sandbox'];
 
 export function releasePaths(root, environment) {
   if (environment === undefined) return { data: root };

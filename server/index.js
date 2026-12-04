@@ -245,7 +245,7 @@ export function createApp({ dbFile, licensePath, tls, complianceIssuance = null,
       const profile=issuerProfile();
       const stored=await complianceSecretStore.load();
       const credentials=stored.production_credential;
-      if(stored.certificate_revoked||stored.renewal?.status==='pending_confirmation'||!profile?.company_vat_matches||stored.issuer_id!==profile.local_id||!['simulation','production'].includes(environment)||credentials?.environment!==environment||!credentials.binarySecurityToken||!credentials.secret){
+      if(stored.certificate_revoked||stored.renewal?.status==='pending_confirmation'||!profile?.company_vat_matches||stored.issuer_id!==profile.local_id||!['simulation','production','sandbox'].includes(environment)||credentials?.environment!==environment||!credentials.binarySecurityToken||!credentials.secret){
         return {state:'blocked',reason:'شهادة التشغيل وبيانات المصادقة المطابقة للبيئة غير مهيأة'};
       }
       return createTransport({environment,binarySecurityToken:credentials.binarySecurityToken,secret:credentials.secret}).submit(request);
@@ -597,7 +597,7 @@ export function createApp({ dbFile, licensePath, tls, complianceIssuance = null,
     if(params.g==='compliance'&&legacyComplianceCredentialsExist())throw new HttpError(409,'انقل بيانات الاعتماد القديمة إلى مخزن DPAPI قبل تعديل إعدادات الامتثال');
     if(params.g==='compliance'){
       const current=getSetting(db,'compliance').mode;
-      if(!['development','simulation','production'].includes(body.mode))throw new HttpError(400,'بيئة الإصدار غير صالحة');
+      if(!['development','simulation','production','sandbox'].includes(body.mode))throw new HttpError(400,'بيئة الإصدار غير صالحة');
       if(body.mode!==current){
         if(releaseEnvironment && body.mode!==releaseEnvironment)throw new HttpError(409,'بيئة الإصدار لا تطابق مسار البيانات المحدد');
         if(current!=='development')throw new HttpError(409,'لا يمكن تبديل بيئة إصدار مفعلة');
@@ -1030,7 +1030,7 @@ route('POST','/api/compliance/certificate/migrate',async()=>{
   },{owner:true,external:true});
 
   // Onboarding credentials remain in the issuer-bound DPAPI store.
-  const onboardingEnvironment=()=>['simulation','production'].includes(releaseEnvironment)?releaseEnvironment:complianceValue('onboarding_environment')||'simulation';
+  const onboardingEnvironment=()=>['simulation','production','sandbox'].includes(releaseEnvironment)?releaseEnvironment:complianceValue('onboarding_environment')||'simulation';
   const onboardingKey=path.resolve(dbFile);
   const onboardingBusy=()=>onboardingOperations.has(onboardingKey);
   async function onboardingExclusive(fn){
@@ -1335,7 +1335,7 @@ route('POST','/api/compliance/certificate/migrate',async()=>{
     const environment=getSetting(db,'compliance').mode;
     const credentials=stored.production_credential;
     if(!profile.company_vat_matches||stored.certificate_revoked||!credentials||
-      !['simulation','production'].includes(environment)||credentials.environment!==environment||
+      !['simulation','production','sandbox'].includes(environment)||credentials.environment!==environment||
       !credentials.binarySecurityToken||!credentials.secret)throw new HttpError(409,'شهادة تشغيل الوحدة غير مهيأة للبيئة الحالية');
     if(!/^\d{6}$/.test(body.otp||''))throw new HttpError(400,'أدخل رمز التجديد من بوابة فاتورة');
     if(stored.renewal?.status==='pending_confirmation')throw new HttpError(409,'نتيجة المحاولة السابقة غير مؤكدة؛ راجع حالة الوحدة في بوابة فاتورة');
