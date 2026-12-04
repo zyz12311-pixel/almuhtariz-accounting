@@ -179,7 +179,7 @@ export async function requestOnboarding({environment, stage, otp, csr, requestId
   // - 400/401/403/409/422: Definitive rejection - do NOT retry
   // - 504/5xx/timeout: Unknown result - MUST manually verify via ZATCA portal before retry
   // This prevents duplicate certificate issuance when ZATCA processes request but response is lost.
-  if (!['simulation', 'production'].includes(environment)) throw Error('اختر بيئة الربط');
+  if (!['simulation', 'production', 'sandbox'].includes(environment)) throw Error('اختر بيئة الربط');
   const paths = {compliance: '/compliance', check: '/compliance/invoices', production: '/production/csids', renewal: '/production/csids'};
   if (!Object.hasOwn(paths, stage)) throw Error('مرحلة الربط غير صالحة');
   const headers = {'Content-Type': 'application/json', 'Accept': 'application/json', 'Accept-Version': 'V2', 'Accept-Language': 'en'};

@@ -10,7 +10,7 @@ import { getOfficialSdkRuntime, checkOfficialSdkConfiguration } from './runtime-
 import { decodeZatcaCertificate, computeCsrFingerprint } from './node-crypto.js';
 
 export async function getOnboardingEnvironment(db, releaseEnvironment) {
-  return ['simulation', 'production'].includes(releaseEnvironment)
+  return ['simulation', 'production', 'sandbox'].includes(releaseEnvironment)
     ? releaseEnvironment
     : (db.prepare("SELECT value FROM compliance_state WHERE key='onboarding_environment'").get()?.value || 'simulation');
 }
