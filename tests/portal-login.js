@@ -85,6 +85,24 @@ async function mkApp(prefix) {
     assert.equal((await call('GET','/api/dashboard', null, staffCookie)).st, 403);
     assert.equal((await call('GET','/api/users', null, staffCookie)).st, 403);
     assert.equal((await call('GET','/api/settings/company', null, staffCookie)).st, 403);
+
+    const accounts = (await call('GET','/api/users',null,owner)).j;
+    const staffUrl = '/api/users/'+accounts.find(user=>user.username==='cash').id;
+    const ownerUrl = '/api/users/'+accounts.find(user=>user.username==='owner').id;
+    assert.equal((await call('PUT',staffUrl,{username:'cash2'},staffCookie)).st,403);
+    assert.equal((await call('DELETE',staffUrl,{},staffCookie)).st,403);
+    assert.equal((await call('DELETE',ownerUrl,{},owner)).st,403);
+    assert.equal((await call('PUT',staffUrl,{username:'owner'},owner)).st,409);
+    assert.equal((await call('PUT',staffUrl,{username:'cash2'},owner)).st,200);
+    assert.equal((await call('GET','/api/pos/points',null,staffCookie)).st,200);
+    assert.equal((await call('PUT',staffUrl,{username:'cash2',password:'password456'},owner)).st,200);
+    assert.equal((await call('GET','/api/pos/points',null,staffCookie)).st,401);
+    const renamed = await call('POST','/api/login',{username:'cash2',password:'password456',portal:'staff'});
+    assert.equal(renamed.st,200);
+    assert.equal((await call('DELETE',staffUrl,{},owner)).st,200);
+    assert.equal((await call('GET','/api/pos/points',null,renamed.cookie)).st,401);
+    assert.notEqual((await call('POST','/api/login',{username:'cash2',password:'password456',portal:'staff'})).st,200);
+    assert.equal((await call('GET','/api/users',null,owner)).j.some(user=>user.username==='cash2'),false);
   } finally { close(); }
 }
 

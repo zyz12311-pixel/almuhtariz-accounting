@@ -725,16 +725,43 @@ const tabs = {
     const [users,points]=await Promise.all([api('users'),api('pos')]);const options=points.filter(p=>p.active).map(p=>'<option value="'+p.id+'">'+esc(p.name)+'</option>').join('');
     $('#tab').innerHTML='<div class="card"><h3>المستخدمون وصلاحيات نقطة البيع</h3><div class="row"><label>اسم المستخدم<input id="n"></label><label>كلمة المرور (8+)<input id="p" type="password" autocomplete="new-password"></label><label>الدور<select id="r"><option value="staff">عامل نقطة بيع فقط</option><option value="accountant">محاسب</option><option value="owner">مالك</option></select></label><label>نقطة بيع العامل<select id="user-pos">'+options+'</select></label><button class="p" id="add">إضافة المستخدم</button></div><p class="hint">عامل نقطة البيع لا يدخل المحاسبة أو الإعدادات أو إدارة الأصناف. يُصدر مبيعات الأصناف بالأسعار المسجلة ويطبع مبيعاته فقط.</p></div><div class="card"><table><thead><tr><th>المستخدم</th><th>الدور</th><th>نقطة البيع المسموحة</th></tr></thead><tbody>'+users.map(u=>'<tr><td>'+esc(u.username)+'</td><td>'+({owner:'مالك',accountant:'محاسب',staff:'عامل نقطة بيع'}[u.role])+'</td><td>'+(u.role==='staff'?'<select data-user-point="'+u.id+'">'+points.filter(p=>p.active).map(p=>'<option value="'+p.id+'" '+(u.pos_ids.includes(p.id)?'selected':'')+'>'+esc(p.name)+'</option>').join('')+'</select><button data-save-access="'+u.id+'">حفظ الصلاحية</button>':'—')+'</td></tr>').join('')+'</tbody></table></div>';
     $('#add').onclick=guard(async()=>{await api('users',{method:'POST',body:{username:$('#n').value,password:$('#p').value,role:$('#r').value,pos_id:Number($('#user-pos').value)}});await tabs.users();msg('تم إنشاء المستخدم وصلاحياته',true);});
+    $('#tab thead tr').insertAdjacentHTML('beforeend','<th scope="col">إدارة الحساب</th>');
+    $$('#tab tbody tr').forEach((row,index)=>{
+      const user=users[index];
+      const actions=row.insertCell();
+      if(user.role==='owner'){
+        actions.textContent='حساب محمي';
+        return;
+      }
+      actions.innerHTML=`<details><summary>تعديل</summary>
+        <form class="row">
+          <label>اسم المستخدم<input name="username" value="${esc(user.username)}" required></label>
+          <label>كلمة مرور جديدة (اختياري)<input name="password" type="password" minlength="8" autocomplete="new-password"></label>
+          <button class="p" type="submit">حفظ التعديل</button>
+        </form>
+      </details><button type="button" data-delete-user>حذف</button>`;
+      const form=$('form',actions);
+      form.onsubmit=guard(async event=>{
+        event.preventDefault();
+        await api('users/'+user.id,{method:'PUT',body:Object.fromEntries(new FormData(form))});
+        await tabs.users();
+        msg('تم حفظ تعديل المستخدم',true);
+      });
+      $('[data-delete-user]',actions).onclick=guard(async()=>{
+        if(!window.confirm(`حذف حساب «${user.username}»؟ سيتوقف دخوله وسيبقى سجل عملياته محفوظًا.`))return;
+        await api('users/'+user.id,{method:'DELETE',body:{}});
+        await tabs.users();
+        msg('تم حذف حساب المستخدم',true);
+      });
+    });
     $$('[data-save-access]').forEach(button=>button.onclick=guard(async()=>{await api('users/'+button.dataset.saveAccess+'/pos-access',{method:'PUT',body:{pos_ids:[Number($('[data-user-point="'+button.dataset.saveAccess+'"]').value)]}});msg('تم تحديث نقطة البيع المسموحة',true);}));
     const workers=users.filter(user=>user.role==='staff');
     if(workers.length)$('#tab').insertAdjacentHTML('beforeend',`<div class="card"><h3>الأسعار والخصم للعامل</h3><p class="hint">التعديل اليدوي للسعر متاح للمالك والمحاسب.</p>${workers.map(user=>`<div class="row" data-pos-pricing="${user.id}"><b>${esc(user.username)}</b><label>حد خصم البند %<input data-limit type="number" min="0" max="100" step="0.01" required value="${user.pos_discount_limit/100}"></label><label><input data-wholesale type="checkbox" ${user.pos_wholesale?'checked':''}> السماح بسعر الجملة</label><button data-save-pricing>حفظ صلاحيات السعر</button></div>`).join('')}</div>`);
     $$('[data-pos-pricing]').forEach(row=>{
-      const manual=$('[data-manual]',row),cap=$('[data-cap]',row);
-      manual.onchange=()=>{cap.disabled=!manual.checked;if(!manual.checked)cap.value='0';};
       $('[data-save-pricing]',row).onclick=guard(async()=>{
         const limit=$('[data-limit]',row);
-        if(!limit.reportValidity()||!cap.reportValidity())return;
-        await api('users/'+row.dataset.posPricing+'/pos-pricing',{method:'PUT',body:{discount_limit:limit.value,wholesale:$('[data-wholesale]',row).checked,manual_price:manual.checked,manual_price_cap:cap.value||'0'}});
+        if(!limit.reportValidity())return;
+        await api('users/'+row.dataset.posPricing+'/pos-pricing',{method:'PUT',body:{discount_limit:limit.value,wholesale:$('[data-wholesale]',row).checked}});
         msg('تم حفظ صلاحيات السعر والخصم',true);
       });
     });
