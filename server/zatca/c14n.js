@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
-import { existsSync } from 'node:fs';
+import { existsSync, writeFileSync, unlinkSync } from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -106,14 +107,21 @@ export function canonicalizeZatcaSignedProperties(signedPropertiesXml, options =
 export function serializeZatcaSignedPropertiesDom4j(fullInvoiceXml, options = {}) {
   if (typeof fullInvoiceXml !== 'string' || !fullInvoiceXml.trim()) throw new TypeError('XML المستند الموقّع مطلوب');
   const { java, classpath } = runtimeOptions(options);
-  const result = spawnSync(java, ['-cp', classpath, 'SignedPropsAsXml'], {
-    input: Buffer.from(fullInvoiceXml, 'utf8'), windowsHide: true, shell: false,
-    timeout: options.timeout ?? 30000, maxBuffer: options.maxBuffer ?? 16 * 1024 * 1024,
-  });
-  if (result.error) throw new Error(`تعذر تسلسل SignedProperties (dom4j): ${result.error.message}`, { cause: result.error });
-  if (result.status !== 0) throw new Error(`فشل تسلسل SignedProperties (dom4j): ${result.stderr?.toString('utf8').trim() || ''}`);
-  if (!result.stdout?.length) throw new Error('أعاد محرك dom4j SignedProperties فارغًا');
-  return result.stdout;
+  // dom4j asXML is byte-exact only when reading from a File (SAXReader file input), not stdin.
+  const tmp = path.join(os.tmpdir(), `sp_${Date.now()}_${Math.random().toString(36).slice(2)}.xml`);
+  writeFileSync(tmp, fullInvoiceXml, 'utf8');
+  try {
+    const result = spawnSync(java, ['-cp', classpath, 'SignedPropsAsXml', tmp], {
+      windowsHide: true, shell: false,
+      timeout: options.timeout ?? 30000, maxBuffer: options.maxBuffer ?? 16 * 1024 * 1024,
+    });
+    if (result.error) throw new Error(`تعذر تسلسل SignedProperties (dom4j): ${result.error.message}`, { cause: result.error });
+    if (result.status !== 0) throw new Error(`فشل تسلسل SignedProperties (dom4j): ${result.stderr?.toString('utf8').trim() || ''}`);
+    if (!result.stdout?.length) throw new Error('أعاد محرك dom4j SignedProperties فارغًا');
+    return result.stdout;
+  } finally {
+    try { unlinkSync(tmp); } catch {}
+  }
 }
 
 export function canonicalizeZatcaSignedInfoDocument(documentXml, options = {}) {
