@@ -5,7 +5,10 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-const helperDirectory = path.join(path.dirname(fileURLToPath(import.meta.url)), 'java', 'build');
+const sourceHelperDirectory = path.join(path.dirname(fileURLToPath(import.meta.url)), 'java', 'build');
+// In the packaged app, extraResources places the compiled helpers in <resources>/zatca-java.
+const packagedHelperDirectory = process.resourcesPath ? path.join(process.resourcesPath, 'zatca-java') : null;
+const helperDirectory = packagedHelperDirectory && existsSync(packagedHelperDirectory) ? packagedHelperDirectory : sourceHelperDirectory;
 
 function runtimeOptions(options) {
   const java = options.javaExecutable || process.env.ZATCA_JAVA || 'java';
