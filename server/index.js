@@ -1034,7 +1034,7 @@ route('POST','/api/compliance/certificate/migrate',async()=>{
   const onboardingKey=path.resolve(dbFile);
   const onboardingBusy=()=>onboardingOperations.has(onboardingKey);
   async function onboardingExclusive(fn){
-    if(releaseEnvironment==='development')throw new HttpError(409,'الربط متاح في بيئة المحاكاة أو الإنتاج');
+    if(releaseEnvironment==='development')throw new HttpError(409,'الربط متاح في بيئة المحاكاة أو الإنتاج أو مطوّرون (Sandbox)');
     if(onboardingBusy())throw new HttpError(409,'يوجد طلب ربط قيد التنفيذ');
     onboardingOperations.add(onboardingKey);try{return await fn();}finally{onboardingOperations.delete(onboardingKey);}
   }

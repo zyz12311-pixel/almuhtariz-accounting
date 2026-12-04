@@ -5,7 +5,7 @@ const issuerKeyStateLabels={generated:'مولد ومحفوظ داخل DPAPI',mis
 const csidTypeLabels={compliance:'CSID الامتثال',production:'CSID الإنتاج'};
 const csidStatusLabels={active:'نشط',pending_csr:'في انتظار CSR',expired:'منتهي',revoked:'ملغى'};
 const acceptanceStatusLabels={passed:'مجتاز',pending:'قيد التنفيذ',failed:'فاشل',not_started:'لم يبدأ'};
-const modeLabels={development:'تطوير',simulation:'محاكاة',production:'إنتاج'};
+const modeLabels={development:'تطوير',simulation:'محاكاة',production:'إنتاج',sandbox:'مطوّرون (Sandbox)'};
 const dateLabel=value=>value?new Date(value).toLocaleString('ar-SA-u-nu-latn'):'—';
 
 export async function renderCompliance({api,shell,esc,loadSignal}){
@@ -173,7 +173,7 @@ export async function renderCompliance({api,shell,esc,loadSignal}){
   const envResult = document.querySelector('#flow-env-result');
   if (envSave) {
     envSave.onclick = async () => {
-      if (!['simulation', 'production'].includes(envSelect.value)) {
+      if (!['simulation', 'production', 'sandbox'].includes(envSelect.value)) {
         envResult.textContent = 'اختر بيئة محاكاة أو إنتاج.';
         envResult.className = 'hint error';
         return;

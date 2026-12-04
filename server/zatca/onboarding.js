@@ -850,8 +850,8 @@ export async function checkReadiness({ profile, db, complianceSecretStore, relea
 
   checksList.push({
     name: 'بيئة التسجيل',
-    passed: environment === 'production' || environment === 'simulation',
-    message: environment === 'production' ? 'إنتاج' : environment === 'simulation' ? 'محاكاة' : 'غير محددة',
+    passed: environment === 'production' || environment === 'simulation' || environment === 'sandbox',
+    message: environment === 'production' ? 'إنتاج' : environment === 'simulation' ? 'محاكاة' : environment === 'sandbox' ? 'مطوّرون (Sandbox)' : 'غير محددة',
     required: true
   });
 
