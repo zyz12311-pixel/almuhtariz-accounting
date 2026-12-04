@@ -744,7 +744,7 @@ export function createApp({ dbFile, licensePath, tls, complianceIssuance = null,
   },{owner:true});
 
   // ---------- المستخدمون ----------
-  route('GET', '/api/users', () => db.prepare('SELECT id,username,role,active,pos_discount_limit,pos_wholesale,pos_manual_price,pos_manual_price_cap,allowed_price_levels FROM users').all().map(u=>({...u,allowed_price_levels:(()=>{try{return JSON.parse(u.allowed_price_levels||'[]');}catch{return [];}})(),pos_ids:db.prepare('SELECT pos_id FROM pos_user_access WHERE user_id=? ORDER BY pos_id').all(u.id).map(a=>a.pos_id)})), { owner: true });
+  route('GET', '/api/users', () => db.prepare('SELECT id,username,role,active,pos_discount_limit,pos_wholesale,pos_manual_price,pos_manual_price_cap,allowed_price_levels FROM users WHERE active=1').all().map(u=>({...u,allowed_price_levels:(()=>{try{return JSON.parse(u.allowed_price_levels||'[]');}catch{return [];}})(),pos_ids:db.prepare('SELECT pos_id FROM pos_user_access WHERE user_id=? ORDER BY pos_id').all(u.id).map(a=>a.pos_id)})), { owner: true });
   route('POST', '/api/users', ({ body }) => {
     // User accounts are independent of POS licensing.
 
@@ -757,9 +757,43 @@ export function createApp({ dbFile, licensePath, tls, complianceIssuance = null,
     });
   }, { owner: true });
 
+  function managedUser(id) {
+    const account = db.prepare('SELECT id,username,role FROM users WHERE id=? AND active=1').get(id);
+    if (!account) throw new HttpError(404, 'المستخدم غير موجود');
+    if (account.role === 'owner') throw new HttpError(403, 'حساب المالك محمي');
+    return account;
+  }
+
+  route('PUT', '/api/users/:id', ({params,body,user}) => tx(db,()=>{
+    const account = managedUser(params.id);
+    const username = typeof body.username === 'string' ? body.username.trim() : '';
+    const password = body.password ?? '';
+    need(username && typeof password === 'string' && (!password || password.length >= 8), 'أدخل اسم المستخدم وكلمة مرور من 8 أحرف على الأقل عند تغييرها');
+    if (db.prepare('SELECT 1 FROM users WHERE username=? AND id<>?').get(username,account.id)) {
+      throw new HttpError(409, 'اسم المستخدم مستخدم بالفعل');
+    }
+    db.prepare('UPDATE users SET username=? WHERE id=?').run(username,account.id);
+    if (password) {
+      db.prepare('UPDATE users SET pass=? WHERE id=?').run(hashPass(password),account.id);
+      db.prepare('DELETE FROM sessions WHERE user_id=?').run(account.id);
+    }
+    appendAudit(db,{actor:user.id,event:'user.updated',entity_type:'user',entity_id:account.id,details:{username,password_changed:Boolean(password)}});
+    return {ok:true};
+  }), { owner: true });
+
+  route('DELETE', '/api/users/:id', ({params,user}) => tx(db,()=>{
+    const account = managedUser(params.id);
+    if (db.prepare('SELECT 1 FROM pos_shifts WHERE user_id=? AND closed_at IS NULL').get(account.id)) {
+      throw new HttpError(409, 'أغلق وردية المستخدم المفتوحة قبل حذف الحساب');
+    }
+    db.prepare('UPDATE users SET active=0 WHERE id=?').run(account.id);
+    db.prepare('DELETE FROM sessions WHERE user_id=?').run(account.id);
+    appendAudit(db,{actor:user.id,event:'user.deleted',entity_type:'user',entity_id:account.id,details:{username:account.username}});
+    return {ok:true};
+  }), { owner: true });
 
   route('PUT','/api/users/:id/pos-access',({params,body})=>tx(db,()=>{
-    need(db.prepare("SELECT 1 FROM users WHERE id=? AND role='staff'").get(params.id),'اختر مستخدم نقطة بيع');
+    need(db.prepare("SELECT 1 FROM users WHERE id=? AND role='staff' AND active=1").get(params.id),'اختر مستخدم نقطة بيع');
     need(Array.isArray(body.pos_ids)&&body.pos_ids.length>0,'اختر نقطة بيع واحدة على الأقل');
     const ids=[...new Set(body.pos_ids.map(Number))];for(const id of ids)need(Number.isSafeInteger(id)&&db.prepare('SELECT 1 FROM pos_points WHERE id=? AND active=1').get(id),'نقطة بيع غير صالحة');
     db.prepare('DELETE FROM pos_user_access WHERE user_id=?').run(params.id);for(const id of ids)db.prepare('INSERT INTO pos_user_access VALUES(?,?)').run(params.id,id);return {ok:true};
@@ -768,7 +802,7 @@ export function createApp({ dbFile, licensePath, tls, complianceIssuance = null,
   route('PUT','/api/users/:id/pos-pricing',({params,body})=>{
     const limit=Number(scaledInteger(body.discount_limit,2,'حد الخصم'));
     need(limit<=10000&&typeof body.wholesale==='boolean','أدخل حد خصم من 0 إلى 100% وحدد صلاحية سعر الجملة');
-    const existing=db.prepare("SELECT pos_manual_price,pos_manual_price_cap FROM users WHERE id=? AND role='staff'").get(params.id);
+    const existing=db.prepare("SELECT pos_manual_price,pos_manual_price_cap FROM users WHERE id=? AND role='staff' AND active=1").get(params.id);
     need(existing,'اختر مستخدم نقطة بيع');
     const manualProvided=Object.hasOwn(body,'manual_price');
     if(manualProvided)need(typeof body.manual_price==='boolean','حدد تفويض السعر اليدوي بشكل صريح');
