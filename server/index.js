@@ -1126,7 +1126,7 @@ route('POST','/api/compliance/certificate/migrate',async()=>{
     return {ok:true,csid:{csid:String(result.requestID),status:'active',requested_at:new Date().toISOString(),environment}};
   }
   route('PUT','/api/compliance/onboarding/environment',({body})=>{
-    if(!['simulation','production'].includes(body.environment))throw new HttpError(400,'بيئة الربط غير صالحة');
+    if(!['simulation','production','sandbox'].includes(body.environment))throw new HttpError(400,'بيئة الربط غير صالحة');
     if(releaseEnvironment&&body.environment!==releaseEnvironment)throw new HttpError(409,'بيئة الربط لا تطابق مسار البيانات المحدد');
     if(onboardingBusy()||complianceValue('csid_compliance')||complianceValue('csr_pem'))throw new HttpError(409,'اختر البيئة قبل إنشاء CSR');
     db.prepare("INSERT INTO compliance_state(key,value) VALUES('onboarding_environment',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value").run(body.environment);
@@ -1694,7 +1694,7 @@ route('POST','/api/compliance/certificate/migrate',async()=>{
   route('POST','/api/compliance/flow/environment',async({body,user})=>{
     if(user.role!=='owner')throw new HttpError(403,'للمالك فقط');
     const environment = body.mode;
-    if(!['simulation','production'].includes(environment))throw new HttpError(400,'بيئة الربط غير صالحة');
+    if(!['simulation','production','sandbox'].includes(environment))throw new HttpError(400,'بيئة الربط غير صالحة');
     if(releaseEnvironment && environment !== releaseEnvironment)throw new HttpError(409,'بيئة الربط لا تطابق مسار البيانات المحدد');
     if(onboardingBusy() || db.prepare("SELECT value FROM compliance_state WHERE key='csid_compliance'").get()?.value || db.prepare("SELECT value FROM compliance_state WHERE key='csr_pem'").get()?.value)throw new HttpError(409,'اختر البيئة قبل إنشاء CSR');
     const currentEnv = db.prepare("SELECT value FROM compliance_state WHERE key='onboarding_environment'").get()?.value;
