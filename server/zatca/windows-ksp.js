@@ -71,9 +71,43 @@ try {
   $algorithm = '${algorithm}'
 
   if ($operation -eq 'create') {
-    $key = [System.Security.Cryptography.CngKey]::Create($algorithm, $keyName, $keyParams)
-    $publicKey = $key.Export([System.Security.Cryptography.CngKeyBlobFormat]::EccPublicBlob)
-    [Console]::Out.Write([Convert]::ToBase64String($publicKey))
+    if ($algorithm -eq 'ECDSA') {
+      # secp256k1 via raw NCrypt (CngKey.Create has no secp256k1 named algorithm)
+      Add-Type -TypeDefinition @"
+using System;
+using System.Runtime.InteropServices;
+public class NcryptSecp {
+  [DllImport("ncrypt.dll", CharSet=CharSet.Unicode)]
+  public static extern int NCryptOpenStorageProvider(out IntPtr p, string n, uint f);
+  [DllImport("ncrypt.dll", CharSet=CharSet.Unicode)]
+  public static extern int NCryptCreatePersistedKey(IntPtr p, out IntPtr k, string a, string n, uint l, uint f);
+  [DllImport("ncrypt.dll", CharSet=CharSet.Unicode)]
+  public static extern int NCryptSetProperty(IntPtr h, string n, byte[] v, int c, uint f);
+  [DllImport("ncrypt.dll")] public static extern int NCryptFinalizeKey(IntPtr h, uint f);
+  [DllImport("ncrypt.dll")] public static extern int NCryptFreeObject(IntPtr h);
+}
+"@
+      $prov=[IntPtr]::Zero; $key=[IntPtr]::Zero
+      $r=[NcryptSecp]::NCryptOpenStorageProvider([ref]$prov, $providerName, 0)
+      if ($r -ne 0) { throw "NCryptOpenStorageProvider failed: 0x$($r.ToString('X8'))" }
+      $r=[NcryptSecp]::NCryptCreatePersistedKey($prov, [ref]$key, "ECDSA", $keyName, 0, 0x80)
+      if ($r -ne 0) { throw "NCryptCreatePersistedKey failed: 0x$($r.ToString('X8'))" }
+      $curve=[System.Text.Encoding]::Unicode.GetBytes("secP256k1" + [char]0)
+      $r=[NcryptSecp]::NCryptSetProperty($key, "ECCCurveName", $curve, $curve.Length, 0)
+      if ($r -ne 0) { throw "NCryptSetProperty(ECCCurveName) failed: 0x$($r.ToString('X8'))" }
+      $exp=[BitConverter]::GetBytes([uint32]0)
+      [void][NcryptSecp]::NCryptSetProperty($key, "Export Policy", $exp, $exp.Length, 0)
+      $r=[NcryptSecp]::NCryptFinalizeKey($key, 0)
+      if ($r -ne 0) { throw "NCryptFinalizeKey failed: 0x$($r.ToString('X8'))" }
+      $pubKey=[System.Security.Cryptography.CngKey]::Open($keyName, $provider)
+      $publicKey=$pubKey.Export([System.Security.Cryptography.CngKeyBlobFormat]::EccPublicBlob)
+      [void][NcryptSecp]::NCryptFreeObject($key); [void][NcryptSecp]::NCryptFreeObject($prov)
+      [Console]::Out.Write([Convert]::ToBase64String($publicKey))
+    } else {
+      $key = [System.Security.Cryptography.CngKey]::Create($algorithm, $keyName, $keyParams)
+      $publicKey = $key.Export([System.Security.Cryptography.CngKeyBlobFormat]::EccPublicBlob)
+      [Console]::Out.Write([Convert]::ToBase64String($publicKey))
+    }
   } elseif ($operation -eq 'open') {
     $key = [System.Security.Cryptography.CngKey]::Open($keyName, $provider)
     $publicKey = $key.Export([System.Security.Cryptography.CngKeyBlobFormat]::EccPublicBlob)
@@ -198,7 +232,7 @@ function publicKeyToSpki(eccPublicBlob) {
   const magic = view.getUint32(0, true);
   const cbKey = view.getUint32(4, true);
   
-  if (magic !== 0x314B4345 && magic !== 0x31534345) {
+  if (magic !== 0x314B4345 && magic !== 0x31534345 && magic !== 0x50444345) {
     throw new Error(`Unexpected magic: 0x${magic.toString(16)}`);
   }
   
@@ -210,7 +244,7 @@ function publicKeyToSpki(eccPublicBlob) {
   const x = keyBytes.slice(0, 32);
   const y = keyBytes.slice(32, 64);
   
-  const isSecp256k1 = magic === 0x314B4345;
+  const isSecp256k1 = magic === 0x314B4345 || process.env.ZATCA_KSP_CURVE === 'secp256k1';
   const curveOid = isSecp256k1 
     ? Buffer.from([0x06, 0x05, 0x2B, 0x81, 0x04, 0x00, 0x0A])
     : Buffer.from([0x06, 0x08, 0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x03, 0x01, 0x07]);

@@ -8,7 +8,7 @@ import {
   verify as verifyBytes,
   X509Certificate,
 } from 'node:crypto';
-import { sign as kspSign, getPublicKey as kspGetPublicKey, WindowsKspError } from './windows-ksp.js';
+import { sign as kspSign, getPublicKeySpki as kspGetPublicKey, WindowsKspError } from './windows-ksp.js';
 
 const SHA256 = 'SHA-256';
 const CURVE = 'secp256k1';
