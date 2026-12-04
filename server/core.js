@@ -183,7 +183,7 @@ export function prepareComplianceIssue(db,id) { return tx(db,()=>{
   }
   if(inv.number||inv.icv||inv.hash)throw Error('بيانات تسلسل الفاتورة محجوزة دون سجل امتثال');
   const issuanceEnvironment=getSetting(db,'compliance').mode;
-  if(!['development','simulation','production'].includes(issuanceEnvironment))throw Error('بيئة الإصدار غير صالحة');
+  if(!['development','simulation','production','sandbox'].includes(issuanceEnvironment))throw Error('بيئة الإصدار غير صالحة');
   const company=getSetting(db,'company');
   if(!company.name_ar||!/^3\d{13}3$/.test(company.vat_number||''))throw Error('أكمل بيانات الشركة والرقم الضريبي قبل الإصدار');
   const pos=db.prepare('SELECT * FROM pos_points WHERE id=? AND active=1').get(inv.pos_id);

@@ -118,7 +118,8 @@ export async function renderCompliance({api,shell,esc,loadSignal}){
     <article class="card"><div class="section-heading"><h3>CSID — معرفات وحدة الإصدار</h3><span class="status draft">${csid.production?'CSID الإنتاج مسجل':csid.compliance?'CSID الامتثال مسجل':'CSID الامتثال مطلوب أولًا'}</span></div>
       <label for="onboarding-environment">بيئة التسجيل</label>
       <select id="onboarding-environment" ${state.csr_generated||csid.compliance?'disabled':''}>
-        <option value="simulation" ${csid.environment!=='production'?'selected':''}>المحاكاة</option>
+        <option value="simulation" ${csid.environment!=='production'&&csid.environment!=='sandbox'?'selected':''}>المحاكاة</option>
+        <option value="sandbox" ${csid.environment==='sandbox'?'selected':''}>مطوّرون (Sandbox)</option>
         <option value="production" ${csid.environment==='production'?'selected':''}>الإنتاج الرسمي</option>
       </select>
       <button type="button" id="onboarding-environment-save" ${state.csr_generated||csid.compliance?'disabled':''}>حفظ البيئة</button>
@@ -1054,6 +1055,7 @@ export async function renderCompliance({api,shell,esc,loadSignal}){
             <label>بيئة التسجيل
               <select id="flow-env-select" ${envLocked?'disabled':''}>
                 <option value="simulation" ${onboardingEnv==='simulation'?'selected':''}>محاكاة</option>
+                <option value="sandbox" ${onboardingEnv==='sandbox'?'selected':''}>مطوّرون (Sandbox)</option>
                 <option value="production" ${onboardingEnv==='production'?'selected':''}>إنتاج</option>
               </select>
             </label>
