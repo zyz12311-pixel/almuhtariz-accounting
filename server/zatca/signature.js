@@ -462,7 +462,9 @@ export async function signInvoiceXmlWithKsp(options) {
   const signedInfoCanonical = canonicalizeZatcaSignedInfoDocument(fullXml);
   
   const { sign: kspSign } = await import('./windows-ksp.js');
-  const finalSignatureDer = await kspSign(keyName, Buffer.from(signedInfoCanonical, 'utf8'));
+  // ZATCA/SDK R3.4.8: SignatureValue = ECDSA(SHA256withECDSA) over the Base64-decoded INVOICE HASH bytes
+  // (DigitalSignatureServiceImpl.getDigitalSignature), NOT the canonicalized SignedInfo.
+  const finalSignatureDer = await kspSign(keyName, Buffer.from(result.invoiceHash, 'base64'));
   const finalSignatureValue = Buffer.from(finalSignatureDer).toString('base64');
   const signatureValueNode = signatureElement.getElementsByTagNameNS(DS, 'SignatureValue').item(0);
   if (!signatureValueNode) throw new Error('تعذر تحديث SignatureValue النهائي');
