@@ -1,6 +1,6 @@
 import { createHash, createPublicKey, generateKeyPairSync } from 'node:crypto';
 import { loadEcdsaPrivateKey } from './node-crypto.js';
-import { generateKey, getPublicKey, getKeyMetadata, deleteKey, WindowsKspError, kspConfig } from './windows-ksp.js';
+import { generateKey, getKeyMetadata, deleteKey, WindowsKspError } from './windows-ksp.js';
 
 const activeStores = new WeakSet();
 
@@ -67,39 +67,14 @@ export async function generateAndStoreIssuerKey(store, issuerId) {
       throw new IssuerKeyConflict('يوجد مخزن أو مفتاح مرتبط؛ لم يُستبدل أي مفتاح');
     }
     
-    // Try KSP first, fallback to software generation
+    // Windows KSP is preferred; software keys must use the ZATCA curve.
+    const keyName = `Almuhtariz-Issuer-${issuerId}`;
     let keyMetadata;
-    let keyName = `Almuhtariz-Issuer-${issuerId}`;
-    let isKsp = false;
-    
     try {
       await generateKey(keyName);
       keyMetadata = await getKeyMetadata(keyName);
-      isKsp = true;
     } catch (error) {
-      if (error instanceof WindowsKspError) {
-        // KSP not available, generate software key with configured curve
-        const pair = generateKeyPairSync('ec', {
-          namedCurve: kspConfig.curve === 'secp256k1' ? 'secp256k1' : 'P-256',
-          privateKeyEncoding: { type: 'pkcs8', format: 'pem' },
-          publicKeyEncoding: { type: 'spki', format: 'der' },
-        });
-        const generatedAt = new Date().toISOString();
-        const details = publicKeyDetails(pair.privateKey);
-        if (!Buffer.from(pair.publicKey).equals(Buffer.from(details.publicKey, 'base64'))) {
-          throw new Error('لم تتطابق مفاتيح ECDSA التي أُنشئت');
-        }
-        keyMetadata = {
-          keyProvider: 'Software (fallback)',
-          keyAlgorithm: 'ECDSA',
-          keyCurve: kspConfig.curve,
-          publicKeyPem: `-----BEGIN PUBLIC KEY-----\n${details.publicKey.match(/.{1,64}/g).join('\n')}\n-----END PUBLIC KEY-----\n`,
-          fingerprint: details.fingerprint,
-        };
-        keyName = null; // No KSP key name
-      } else {
-        throw error;
-      }
+      if (!(error instanceof WindowsKspError)) throw error;
     }
     
     const generatedAt = new Date().toISOString();
@@ -109,7 +84,7 @@ export async function generateAndStoreIssuerKey(store, issuerId) {
       key_generated_at: generatedAt,
     };
     
-    if (isKsp) {
+    if (keyMetadata) {
       saveData.key_id = keyName;
       saveData.key_provider = keyMetadata.keyProvider;
       saveData.key_algorithm = keyMetadata.keyAlgorithm;
@@ -119,7 +94,7 @@ export async function generateAndStoreIssuerKey(store, issuerId) {
     } else {
       // Legacy format - store private key (for backward compatibility only)
       const pair = generateKeyPairSync('ec', {
-        namedCurve: kspConfig.curve === 'secp256k1' ? 'secp256k1' : 'P-256',
+        namedCurve: 'secp256k1',
         privateKeyEncoding: { type: 'pkcs8', format: 'pem' },
         publicKeyEncoding: { type: 'spki', format: 'der' },
       });
@@ -128,13 +103,13 @@ export async function generateAndStoreIssuerKey(store, issuerId) {
       saveData.key_fingerprint = details.fingerprint;
       saveData.key_provider = 'Software';
       saveData.key_algorithm = 'ECDSA';
-      saveData.key_curve = kspConfig.curve;
+      saveData.key_curve = 'secp256k1';
       saveData.public_key_pem = `-----BEGIN PUBLIC KEY-----\n${details.publicKey.match(/.{1,64}/g).join('\n')}\n-----END PUBLIC KEY-----\n`;
     }
     
     await store.save(saveData);
     
-    return { fingerprint: keyMetadata.fingerprint, generated_at: generatedAt, algorithm: 'ECDSA-secp256k1-SHA256' };
+    return { fingerprint: saveData.key_fingerprint, generated_at: generatedAt, algorithm: 'ECDSA-secp256k1-SHA256' };
   } finally {
     activeStores.delete(store);
   }

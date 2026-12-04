@@ -28,11 +28,11 @@ if (!(Test-Path -LiteralPath $javac)) { throw 'JavaHome must point to a JDK with
 $libDir = Join-Path $PSScriptRoot 'zatca-lib'
 if (!(Test-Path -LiteralPath $libDir)) { throw "Missing $libDir - run tools/fetch-zatca-deps.ps1 first" }
 
-$localJars = Get-ChildItem -LiteralPath $libDir -Filter '*.jar' -File | ForEach-Object { $_.FullName }
 $dom4jJar = Join-Path $PSScriptRoot 'lib\dom4j-bundled.jar'
-if (Test-Path -LiteralPath $dom4jJar) { $localJars = $localJars + @($dom4jJar) }
-$jaxenJar = Join-Path $PSScriptRoot 'lib\jaxen-bundled.jar'
-if (Test-Path -LiteralPath $jaxenJar) { $localJars = $localJars + @($jaxenJar) }
+if (!(Test-Path -LiteralPath $dom4jJar)) { throw "Missing bundled dom4j library at $dom4jJar" }
+# The workflows and packaged desktop app use this same directory at runtime.
+Copy-Item -LiteralPath $dom4jJar -Destination $libDir -Force
+$localJars = Get-ChildItem -LiteralPath $libDir -Filter '*.jar' -File | ForEach-Object { $_.FullName }
 if ($localJars.Count -eq 0) { throw "No JARs found in $libDir - run tools/fetch-zatca-deps.ps1 first" }
 
 # ZATCA SDK (non-redistributable) - optional, only needed for official SDK comparison tests
