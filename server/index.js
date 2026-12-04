@@ -1446,14 +1446,7 @@ route('POST','/api/compliance/certificate/migrate',async()=>{
     if(hasIssuedCertificate(profile, await storedCredentialState(profile.local_id)))throw new HttpError(409,'لا يمكن حذف CSR بعد إصدار شهادة للوحدة');
     const csrPem=complianceValue('csr_pem');
     if(!csrPem)throw new HttpError(409,'لا يوجد CSR لحذفه');
-    // Check if csr_config is locked
-    const existingConfigRow = db.prepare("SELECT value FROM compliance_state WHERE key='csr_config'").get();
-    if (existingConfigRow) {
-      const existingConfig = JSON.parse(existingConfigRow.value);
-      if (existingConfig.locked) {
-        throw new HttpError(409, 'تكوين CSR مقفل ولا يمكن حذفه؛ تم ربط invoiceType ببصمة CSR');
-      }
-    }
+    // The configuration lock belongs to the CSR being discarded.
     tx(db,()=>{
       db.prepare("DELETE FROM compliance_state WHERE key IN ('csr_pem','csr_fingerprint','onboarding_checks','csr_config')").run();
     });

@@ -366,6 +366,8 @@ async function runIntegrationTest() {
 
     const settingsUrl = `${baseUrl}/api/settings/company`;
     const generateUrl = `${baseUrl}/api/compliance/csr/generate`;
+    const deleteUrl = `${baseUrl}/api/compliance/csr/delete`;
+    const flowStatusUrl = `${baseUrl}/api/compliance/flow/status`;
     const certificateUrl = `${baseUrl}/api/compliance/certificate/request`;
     const legacyCertificateUrl = `${baseUrl}/api/compliance/csid/compliance`;
     assert.equal((await postJson(generateUrl, {industry:'Retail'})).status, 409);
@@ -392,7 +394,7 @@ async function runIntegrationTest() {
     assert.equal(status.data.step, 5);
     assert.match((await postJson(certificateUrl, {})).data.error, /احذف CSR/);
     assert.match((await postJson(legacyCertificateUrl, {otp:'123456'})).data.error, /احذف CSR/);
-    assert.equal((await postJson(`${baseUrl}/api/compliance/csr/delete`, {})).status, 200);
+    assert.equal((await postJson(deleteUrl, {})).status, 200);
     const oversized = await postJson(generateUrl, {commonName: 'أ'.repeat(65)});
     assert.equal(oversized.status, 400);
     assert.match(oversized.data.error, /CN.*64/);
@@ -407,8 +409,27 @@ async function runIntegrationTest() {
     assert.equal(verifiedAtLimit.status, 200, JSON.stringify(verifiedAtLimit.data));
     assert.equal(verifiedAtLimit.data.subject['2.5.4.3'], maxCommonName);
 
+    const csrRows = db.prepare("SELECT key, value FROM compliance_state WHERE key IN ('csr_pem','csr_fingerprint','onboarding_checks','csr_config') ORDER BY key");
+    assert.equal(JSON.parse(csrRows.all().find(row => row.key === 'csr_config').value).locked, true);
+    db.prepare("INSERT INTO compliance_state(key,value) VALUES('onboarding_checks',?)").run(JSON.stringify({ checks: [] }));
+    assert.equal(csrRows.all().length, 4);
+    const credentialsBeforeDelete = await complianceSecretStore.load();
+    setupMockFetch([]);
+    try {
+      assert.equal((await postJson(`${baseUrl}/api/compliance/otp/verify`, {otp:'123456'})).status, 200);
+      assert.equal((await getJson(flowStatusUrl)).data.details.otp.status, 'entered');
+      const deleted = await postJson(deleteUrl, {});
+      assert.equal(deleted.status, 200, JSON.stringify(deleted.data));
+      assert.deepEqual(csrRows.all(), []);
+      assert.equal((await getJson(flowStatusUrl)).data.details.otp.status, 'not_entered');
+      assert.deepEqual(await complianceSecretStore.load(), credentialsBeforeDelete);
+    } finally {
+      restoreFetch();
+    }
+
     const generated = await postJson(generateUrl, {industry:'bypass'});
     assert.equal(generated.status, 200, JSON.stringify(generated.data));
+    assert.equal(generated.data.fingerprint, atLimit.data.fingerprint, 'Regenerated CSR must use the same issuer key');
     const verified = await postJson(`${baseUrl}/api/compliance/csr/verify`, {csrPem:generated.data.csrPem});
     assert.equal(verified.status, 200, JSON.stringify(verified.data));
     assert.equal(verified.data.valid, true);
@@ -469,7 +490,13 @@ async function runIntegrationTest() {
     assert.equal(certified.data.csr_regeneration_required, false);
     assert.equal(certified.data.csr_pem, generated.data.csrPem);
     assert.equal((await postJson(generateUrl, {})).status, 409);
-    assert.equal((await postJson(`${baseUrl}/api/compliance/csr/delete`, {})).status, 409);
+    const certifiedRows = csrRows.all();
+    const certifiedCredentials = await complianceSecretStore.load();
+    const blockedDelete = await postJson(deleteUrl, {});
+    assert.equal(blockedDelete.status, 409);
+    assert.match(blockedDelete.data.error, /بعد (تسجيل|إصدار شهادة)/);
+    assert.deepEqual(csrRows.all(), certifiedRows);
+    assert.deepEqual(await complianceSecretStore.load(), certifiedCredentials);
     assert.equal((await getJson(`${baseUrl}/api/compliance/flow/status`)).data.details.complianceCsid.csid, res.data.csid.csid);
     console.log('✓ Step advanced to 7 or higher (compliance CSID obtained)');
 
