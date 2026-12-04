@@ -47,9 +47,18 @@ export function canonicalizeZatcaInvoiceXml(invoiceXml, options = {}) {
 
 export function canonicalizeZatcaXmlSubtree(xml, options = {}) {
   if (typeof xml !== 'string' || !xml.trim()) throw new TypeError('XML للعقدة مطلوب');
+  // A standalone SignedProperties fragment inherits xmlns:xades from ancestors; inject it so the
+  // namespace-aware parser can resolve the prefix (C14N 1.1 requires the in-scope declaration).
+  let input = xml;
+  if (/<xades:[A-Za-z]/.test(xml) && !/xmlns:xades\s*=/.test(xml)) {
+    input = input.replace(/<xades:([A-Za-z][\w.-]*)/, '<xades:$1 xmlns:xades="http://uri.etsi.org/01903/v1.3.2#"');
+  }
+  if (/<ds:[A-Za-z]/.test(input) && !/xmlns:ds\s*=/.test(input)) {
+    input = input.replace(/<ds:([A-Za-z][\w.-]*)/, '<ds:$1 xmlns:ds="http://www.w3.org/2000/09/xmldsig#"');
+  }
   const { java, classpath } = runtimeOptions(options);
   const result = spawnSync(java, ['-cp', classpath, 'C14n11', 'subtree'], {
-    input: Buffer.from(xml, 'utf8'),
+    input: Buffer.from(input, 'utf8'),
     windowsHide: true,
     shell: false,
     timeout: options.timeout ?? 30000,
