@@ -129,7 +129,7 @@ export async function renderCompliance({api,shell,esc,loadSignal}){
       ${csidCard(csid,'production')}
       ${csid.csid_renewal?'<div class="compliance-alert"><strong>طلب تجديد معلق</strong><span>تم طلب التجديد في '+esc(dateLabel(csid.csid_renewal.requested_at))+' — يجب إنشاء CSR جديد وتقديمه للهيئة.</span></div>':''}
       <div class="compliance-actions">
-        <label for="compliance-otp">رمز الربط أو التجديد من منصة فاتورة</label><input id="compliance-otp" type="password" inputmode="numeric" autocomplete="off" maxlength="6" pattern="[0-9]{6}" /><button type="button" class="p" id="compliance-request-csid-compliance" ${state.csr_generated && !csid.compliance && issuer && issuer.registration_status==='not_registered'?'':'disabled'} title="طلب CSID الامتثال">طلب CSID الامتثال</button>
+        <label for="compliance-otp">رمز الربط أو التجديد من منصة فاتورة</label><input id="compliance-otp" type="text" inputmode="numeric" autocomplete="off" maxlength="6" pattern="[0-9]{6}" style="pointer-events:auto;user-select:text;-webkit-user-select:text;" /><button type="button" class="p" id="compliance-request-csid-compliance" ${state.csr_generated && !csid.compliance && issuer && issuer.registration_status==='not_registered'?'':'disabled'} title="طلب CSID الامتثال">طلب CSID الامتثال</button>
         <button type="button" class="p" id="compliance-request-csid-production" ${csid.compliance && csid.compliance.status==='active' && !csid.production && ['388:01','381:01','383:01','388:02','381:02','383:02'].every(k=>csid.checks?.[k]?.passed && csid.checks?.[k]?.valid_for_current_credential)?'':'disabled'} title="طلب شهادة التشغيل للبيئة المختارة">طلب CSID الإنتاج</button>
         <button type="button" class="p" id="compliance-renew-csid" ${csid.production?.environment===state.mode&&!csid.certificate_revoked?'':'disabled'}>طلب تجديد</button>
       </div>
@@ -1135,7 +1135,7 @@ export async function renderCompliance({api,shell,esc,loadSignal}){
         if (otpData.status !== 'verified') {
           actionHtml = `
             <div class="flow-action">
-              <label>أدخل رمز OTP من بوابة فاتورة (6 أرقام)<input id="flow-otp-code" maxlength="6" pattern="\d{6}" placeholder="123456"></label>
+              <label>أدخل رمز OTP من بوابة فاتورة (6 أرقام)<input id="flow-otp-code" type="text" inputmode="numeric" autocomplete="off" maxlength="6" pattern="[0-9]{6}" placeholder="123456" style="pointer-events:auto;user-select:text;-webkit-user-select:text;"></label>
               <button class="p" id="flow-otp-verify">التحقق من OTP</button>
               <p id="flow-otp-result" role="status"></p>
               <p class="hint">احصل على رمز OTP من بوابة فاتورة للبيئة المختارة.</p>
