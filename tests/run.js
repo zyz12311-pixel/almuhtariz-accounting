@@ -50,6 +50,8 @@ await import('./zatca-c14n-vectors.js');
 await import('./zatca-onboarding-flow.js');
 await import('./zatca-onboarding-http-integration.js');
 await import('./zatca-six-documents.js');
-await import('./windows-ksp.js');
+if (process.platform === 'win32') {
+  await import('./windows-ksp.js');
+}
 
 

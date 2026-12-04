@@ -1,5 +1,6 @@
 import java.io.ByteArrayInputStream;
 import java.io.OutputStream;
+import java.lang.reflect.Method;
 import javax.xml.XMLConstants;
 import javax.xml.parsers.DocumentBuilderFactory;
 import org.apache.xml.security.Init;
@@ -16,6 +17,22 @@ public final class C14n11 {
   private static final String UBL_INVOICE = "urn:oasis:names:specification:ubl:schema:xsd:Invoice-2";
 
   private C14n11() {}
+
+  private static void writeCanonicalXml(Node node, OutputStream output) throws Exception {
+    Canonicalizer canonicalizer = Canonicalizer.getInstance(Canonicalizer.ALGO_ID_C14N11_OMIT_COMMENTS);
+    // Santuario 1.x returns bytes; 3.x writes to an OutputStream.
+    Method streamMethod;
+    try {
+      streamMethod = Canonicalizer.class.getMethod("canonicalizeSubtree", Node.class, OutputStream.class);
+    } catch (NoSuchMethodException legacyApi) {
+      Method byteMethod = Canonicalizer.class.getMethod("canonicalizeSubtree", Node.class);
+      output.write((byte[]) byteMethod.invoke(canonicalizer, node));
+      output.flush();
+      return;
+    }
+    streamMethod.invoke(canonicalizer, node, output);
+    output.flush();
+  }
 
   private static Document parseInvoice(byte[] xml) throws Exception {
     DocumentBuilderFactory factory = DocumentBuilderFactory.newInstance();
@@ -106,12 +123,7 @@ public final class C14n11 {
         if (nodes.getLength() != 1) throw new IllegalArgumentException("Expected exactly one SignedProperties");
         target = (Element) nodes.item(0);
       }
-      Canonicalizer canonicalizer = Canonicalizer.getInstance(Canonicalizer.ALGO_ID_C14N11_OMIT_COMMENTS);
-
-      java.io.ByteArrayOutputStream _b = new java.io.ByteArrayOutputStream(); canonicalizer.canonicalizeSubtree(target, _b); byte[] canonicalXml = _b.toByteArray();
-      OutputStream output = System.out;
-      output.write(canonicalXml);
-      output.flush();
+      writeCanonicalXml(target, System.out);
       return;
     } else if ("signedproperties-dom4j".equals(args[0])) {
       // Replicate ZATCA SDK R3.4.8 SigningServiceImpl: dom4j Node.asXML() on SignedProperties
@@ -155,12 +167,7 @@ public final class C14n11 {
         if (nodes.getLength() != 1) throw new IllegalArgumentException("Expected exactly one SignedProperties");
         target = (Element) nodes.item(0);
       }
-      Canonicalizer canonicalizer = Canonicalizer.getInstance(Canonicalizer.ALGO_ID_C14N11_OMIT_COMMENTS);
-
-      java.io.ByteArrayOutputStream _b = new java.io.ByteArrayOutputStream(); canonicalizer.canonicalizeSubtree(target, _b); byte[] canonicalXml = _b.toByteArray();
-      OutputStream output = System.out;
-      output.write(canonicalXml);
-      output.flush();
+      writeCanonicalXml(target, System.out);
       return;
     } else {
       DocumentBuilderFactory factory = DocumentBuilderFactory.newInstance();
@@ -176,11 +183,6 @@ public final class C14n11 {
       document = factory.newDocumentBuilder().parse(new ByteArrayInputStream(xml));
     }
 
-    Canonicalizer canonicalizer = Canonicalizer.getInstance(Canonicalizer.ALGO_ID_C14N11_OMIT_COMMENTS);
-
-    java.io.ByteArrayOutputStream _b = new java.io.ByteArrayOutputStream(); canonicalizer.canonicalizeSubtree(document, _b); byte[] canonicalXml = _b.toByteArray();
-    OutputStream output = System.out;
-    output.write(canonicalXml);
-    output.flush();
+    writeCanonicalXml(document, System.out);
   }
 }
