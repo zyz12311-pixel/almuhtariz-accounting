@@ -204,7 +204,7 @@ export async function requestOnboarding({environment, stage, otp, csr, requestId
   } else {
     if (!credentials?.binarySecurityToken || !credentials?.secret) throw Error('بيانات الامتثال غير مهيأة');
     headers.Authorization = 'Basic ' + Buffer.from(credentials.binarySecurityToken + ':' + credentials.secret).toString('base64');
-    body = stage === 'production' ? {compliance_request_id: requestId} : invoice;
+    body = stage === 'production' ? {compliance_request_id: String(requestId)} : invoice;
     if (stage === 'production' && !requestId) throw Error('معرف طلب الامتثال مطلوب');
     if (stage === 'check' && (!invoice?.uuid || !invoice?.invoiceHash || !invoice?.invoice)) throw Error('مستند الامتثال غير مكتمل');
   }

@@ -586,7 +586,7 @@ async function runIntegrationTest() {
     const current = auth.compliance_credential;
     assert.equal(lastMockRequest.options.headers.Authorization,
       'Basic ' + Buffer.from(current.binarySecurityToken + ':' + current.secret).toString('base64'));
-    assert.deepEqual(JSON.parse(lastMockRequest.options.body), { compliance_request_id: current.requestID });
+    assert.deepEqual(JSON.parse(lastMockRequest.options.body), { compliance_request_id: String(current.requestID) });
     assert.equal(auth.production_credential.environment, testEnvironment);
     assert.equal(String(auth.production_credential.requestID), '67890');
     console.log('✓ Production certificate requested successfully, CSID:', res.data.csid.csid);
