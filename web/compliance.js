@@ -1196,6 +1196,7 @@ export async function renderCompliance({api,shell,esc,loadSignal}){
           </div>`;
       } else if (step.id === 9) {
         const productionCsid = csid.production;
+        const certificateLabel = flowState.onboarding_environment === 'sandbox' ? 'طلب شهادة تشغيل Sandbox' : 'طلب CSID الإنتاج';
         if (!productionCsid) {
           actionHtml = `
             <div class="flow-action">
