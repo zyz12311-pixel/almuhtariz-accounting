@@ -18,13 +18,15 @@ for (const [environment, step, label, rejectionSaved, activeCertificate] of [
       production: rejectionSaved ? { rejection } : undefined,
     },
   };
+  const samples = ['388:01', '381:01', '383:01', '388:02', '381:02', '383:02']
+    .map((key, index) => ({ key, number: 'SIM-' + index }));
   const responses = {
     'compliance/flow/status': flow,
     'compliance/status': { mode: 'development', credential: {}, counts: {}, company: {}, seller_errors: [], acceptance },
     'compliance/lists/queue': { rows: [] },
     'compliance/attempts': { rows: [] },
     'compliance/acceptance': acceptance,
-    'compliance/csid': { compliance: complianceCsid, production: activeCertificate ? { environment, status: 'active', csid: 'fixture' } : null },
+    'compliance/csid': { samples, compliance: complianceCsid, production: activeCertificate ? { environment, status: 'active', csid: 'fixture' } : null },
   };
   const captured = Symbol('captured markup before binding browser events');
   let html;
@@ -41,6 +43,14 @@ for (const [environment, step, label, rejectionSaved, activeCertificate] of [
   if (activeCertificate) assert.equal(button, undefined);
   else assert.ok(button?.includes(label));
   if (!activeCertificate) assert.equal(/\bdisabled\b/.test(button), step !== 9);
+  const selector = html.match(/<select id="onboarding-check-source"[^>]*>[\s\S]*?<\/select>/)?.[0];
+  assert.ok(selector);
+  for (const { key, number } of samples) {
+    assert.ok(selector.includes('value="' + key + '"'));
+    assert.ok(selector.includes(number));
+  }
+  assert.ok(selector.includes('value="external"'));
+  assert.match(html, /<input id="onboarding-check-xml"[^>]+\bhidden\b/);
   const trialSucceeded = 'نجح اختبار طلب الشهادة في Sandbox';
   const operatingInactive = 'شهادة التشغيل غير مفعّلة للوحدة.';
   assert.equal(html.includes(trialSucceeded), Boolean(rejectionSaved || activeCertificate));

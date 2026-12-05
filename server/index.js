@@ -238,6 +238,11 @@ export function createApp({ dbFile, licensePath, tls, complianceIssuance = null,
     };
     const validateXml = async (xml, options) => {
       const { validateWithOfficialSdk } = await import('./zatca/runtime-sdk.js');
+      if (options?.operation === 'simplified-reporting') {
+        const { certificate_pem: certificatePem } = await complianceSecretStore.load();
+        if (!certificatePem) throw new Error('شهادة وحدة الإصدار غير متاحة للتحقق من الفاتورة المبسطة');
+        return validateWithOfficialSdk(xml, { ...options, certificatePem });
+      }
       return validateWithOfficialSdk(xml, options);
     };
     const transport = {async submit(request){
@@ -1200,7 +1205,22 @@ route('POST','/api/compliance/certificate/migrate',async()=>{
     const productionCsid = db.prepare("SELECT value FROM compliance_state WHERE key='csid_production'").get()?.value;
     const certStatus = await storedCredentialState(profile.local_id);
     const storedCreds = await complianceSecretStore?.load();
-    const complianceCredRequestID = storedCreds?.compliance_credential?.requestID;
+    const credential = storedCreds?.compliance_credential;
+    const complianceCredRequestID = credential?.requestID;
+    const environment = onboardingEnvironment();
+    let samples = [];
+    if (storedCreds?.issuer_id === profile.local_id && credential?.environment === environment && complianceCredRequestID) {
+      const rawBatch = complianceValue(`compliance_batch_${complianceCredRequestID}_${environment}`);
+      if (rawBatch) {
+        try {
+          const batch = JSON.parse(rawBatch);
+          if (batch.environment === environment && batch.complianceRequestID === complianceCredRequestID && Array.isArray(batch.documents)) {
+            samples = batch.documents.filter(doc => ['388:01','381:01','383:01','388:02','381:02','383:02'].includes(doc?.key) &&
+              typeof doc.number === 'string' && doc.xml && doc.uuid && doc.invoiceHash).map(({key, number}) => ({key, number}));
+          }
+        } catch { /* An unreadable batch cannot supply selectable samples. */ }
+      }
+    }
     const rawChecks = JSON.parse(complianceValue('onboarding_checks')||'{}');
     // Validate checks match current compliance credential requestID
     const checks = {};
@@ -1211,8 +1231,9 @@ route('POST','/api/compliance/certificate/migrate',async()=>{
       };
     }
     return {
-      environment:onboardingEnvironment(),
+      environment,
       checks,
+      samples,
       compliance: complianceCsid ? (({csid,status,requested_at,environment})=>({csid,status,requested_at,environment}))(JSON.parse(complianceCsid)) : null,
       production: productionCsid ? (({csid,status,requested_at,environment})=>({csid,status,requested_at,environment}))(JSON.parse(productionCsid)) : null,
       certificate_configured: certStatus.has_certificate,
