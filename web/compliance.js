@@ -86,7 +86,7 @@ export async function renderCompliance({api,shell,esc,loadSignal}){
   ${productionAlert}
 
   <section class="flow-progress" aria-label="تقدم مسار الربط">
-    <div class="flow-steps-container">${buildFlowHtml()}</div>
+    <p id="flow-onboarding-result" role="status" hidden></p><div class="flow-steps-container">${buildFlowHtml()}</div>
   </section>
 
   <section class="grid compliance-metrics" aria-label="ملخص حالات الامتثال">
@@ -683,14 +683,9 @@ export async function renderCompliance({api,shell,esc,loadSignal}){
       }
       flowOtpVerify.disabled = true; result.textContent = 'جاري التحقق من OTP...';
       try {
-        const outcome = await api('compliance/otp/verify', {method:'POST', body:{otp: code}});
-        await renderCompliance({api,shell,esc});
-        result = document.querySelector('#flow-otp-result');
-        if (result) {
-          result.textContent = outcome.message;
-          result.className = 'hint success';
-        }
-        // Start automated onboarding flow after successful OTP
+        await api('compliance/otp/verify', {method:'POST', body:{otp: code}});
+        codeInput.value = '';
+        result.textContent = 'أُدخل الرمز. يجري طلب شهادة الامتثال للتحقق منه لدى الهيئة.';
         await runAutomatedOnboardingFlow({api, shell, esc, renderCompliance, flowState});
       } catch (error) {
         result = document.querySelector('#flow-otp-result');
@@ -723,7 +718,12 @@ export async function renderCompliance({api,shell,esc,loadSignal}){
     if (checksRun?.allPassed) startStep = 9;
     if (productionCsid) startStep = 10;
 
+    const stepLabels = {7:'طلب شهادة الامتثال',8:'فحص مستندات الامتثال',9:'طلب شهادة التشغيل',10:'فحص الجاهزية'};
     const updateStep = (stepId, message, isError = false) => {
+      const summary = document.querySelector('#flow-onboarding-result');
+      summary.hidden = false;
+      summary.textContent = stepLabels[stepId] + ' — ' + message;
+      summary.className = isError ? 'hint error' : 'hint';
       const el = document.querySelector(`#flow-step-${stepId}-status`);
       if (el) {
         el.textContent = message;
@@ -772,7 +772,7 @@ export async function renderCompliance({api,shell,esc,loadSignal}){
 
       // Step 9: Request production certificate
       if (startStep <= 9) {
-        updateStep(9, 'جاري طلب CSID الإنتاج...');
+        updateStep(9, 'جاري طلب شهادة التشغيل...');
         setButtonState('#flow-prod-request', true, 'جاري الطلب...');
         let outcome = await api('compliance/production/request', {method:'POST', body:{}});
         await renderCompliance({api,shell,esc});
@@ -793,20 +793,10 @@ export async function renderCompliance({api,shell,esc,loadSignal}){
         }
       }
     } catch (error) {
-      // Update the current step with actual error
-      const currentStepEl = document.querySelector('[id^="flow-step-"][id$="-status"].hint:not(.success):not(.error)');
-      if (currentStepEl) {
-        currentStepEl.textContent = 'خطأ: ' + error.message;
-        currentStepEl.className = 'hint error';
-      }
-      // Re-enable manual buttons for retry
+      updateStep(startStep, formatAuthorityError(error), true);
       manualButtons.forEach(id => setButtonState(id, false));
-      // Show error in flow result area
-      const resultEl = document.querySelector('#flow-cert-result') || document.querySelector('#flow-prod-result') || document.querySelector('#flow-readiness-result');
-      if (resultEl) {
-        resultEl.textContent = error.message;
-        resultEl.className = 'hint error';
-      }
+      const retry = document.querySelector('#flow-otp-verify');
+      if (retry) retry.disabled = false;
     } finally {
       window.__onboardingFlowRunning = false;
     }
@@ -892,7 +882,7 @@ export async function renderCompliance({api,shell,esc,loadSignal}){
   if (flowProdRequest) {
     flowProdRequest.onclick = async () => {
       let result = document.querySelector('#flow-prod-result');
-      flowProdRequest.disabled = true; result.textContent = 'جاري طلب CSID الإنتاج...';
+      flowProdRequest.disabled = true; result.textContent = 'جاري طلب شهادة التشغيل...';
       try {
         const outcome = await api('compliance/production/request', {method:'POST', body:{}});
         await renderCompliance({api,shell,esc});
@@ -1171,7 +1161,7 @@ export async function renderCompliance({api,shell,esc,loadSignal}){
           actionHtml = `
             <div class="flow-action">
               <label>أدخل رمز OTP من بوابة فاتورة (6 أرقام)<input id="flow-otp-code" type="text" inputmode="numeric" autocomplete="off" maxlength="6" pattern="[0-9]{6}" placeholder="123456" style="pointer-events:auto;user-select:text;-webkit-user-select:text;"></label>
-              <button class="p" id="flow-otp-verify">التحقق من OTP</button>
+              <button class="p" id="flow-otp-verify">طلب شهادة الامتثال بالرمز</button>
               <p id="flow-otp-result" role="status"></p>
               <p class="hint">احصل على رمز OTP من بوابة فاتورة للبيئة المختارة.</p>
             </div>`;
