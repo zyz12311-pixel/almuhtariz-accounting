@@ -881,6 +881,9 @@ export async function renderCompliance({api,shell,esc,loadSignal}){
           result.className = 'hint success';
         }
       } catch (error) {
+        if (flowState.onboarding_environment === 'sandbox') {
+          try { await renderCompliance({api,shell,esc}); } catch { /* Keep the original request error visible. */ }
+        }
         result = document.querySelector('#flow-prod-result');
         if (result) {
           result.textContent = error.message;
@@ -1047,7 +1050,7 @@ export async function renderCompliance({api,shell,esc,loadSignal}){
 
       const stepRejection = stepData.rejection || stepData.error;
       if (stepRejection) {
-        statusText = 'خطأ في خطوة الربط';
+        statusText = step.id === 9 && flowState.onboarding_environment === 'sandbox' ? 'شهادة التشغيل غير مفعّلة' : 'خطأ في خطوة الربط';
         statusClass = 'rejected';
       }
       if (step.id === 8 && step.id === flowState.step &&
@@ -1196,9 +1199,22 @@ export async function renderCompliance({api,shell,esc,loadSignal}){
           </div>`;
       } else if (step.id === 9) {
         const productionCsid = csid.production;
-        const certificateLabel = flowState.onboarding_environment === 'sandbox' ? 'طلب شهادة تشغيل Sandbox' : 'طلب CSID الإنتاج';
+        const sandbox = flowState.onboarding_environment === 'sandbox';
+        const certificateLabel = sandbox ? 'طلب شهادة تشغيل Sandbox' : 'طلب CSID الإنتاج';
+        const sandboxCertificateActive = productionCsid?.status === 'active' && productionCsid.environment === 'sandbox';
+        if (sandbox) {
+          const passed = Boolean(stepRejection || sandboxCertificateActive);
+          const testResult = passed ? 'نجح اختبار طلب الشهادة في Sandbox' : 'اختبار طلب الشهادة في Sandbox بانتظار نتيجة';
+          const certificateState = sandboxCertificateActive
+            ? 'شهادة التشغيل محفوظة ونشطة في Sandbox'
+            : stepRejection ? 'شهادة التشغيل غير مفعّلة للوحدة. ' + stepRejection : 'شهادة التشغيل غير مفعّلة للوحدة.';
+          actionHtml = `<div class="flow-action">
+            <p class="${passed ? 'compliance-ok' : 'hint'}">${esc(testResult)}</p>
+            <p class="${stepRejection ? 'flow-error' : 'hint'}">${esc(certificateState)}</p>
+          </div>`;
+        }
         if (!productionCsid) {
-          actionHtml = `
+          actionHtml += `
             <div class="flow-action">
               <button class="p" id="flow-prod-request" ${flowState.step===9 && csid.compliance?.status==='active' && csid.compliance.environment===flowState.onboarding_environment?'':'disabled'} title="${esc(certificateLabel)}">${esc(certificateLabel)}</button>
               <p id="flow-prod-result" role="status"></p>
@@ -1206,7 +1222,7 @@ export async function renderCompliance({api,shell,esc,loadSignal}){
               <p id="flow-step-9-status" class="hint"></p>
             </div>`;
         } else {
-          actionHtml = `<p class="compliance-ok">CSID الإنتاج نشط: <code>${esc(productionCsid.csid)}</code> (انتهاء: ${esc(dateLabel(productionCsid.expires_at))})</p><p id="flow-step-9-status" class="hint success">مكتمل</p>`;
+          actionHtml += `<p class="compliance-ok">CSID الإنتاج نشط: <code>${esc(productionCsid.csid)}</code> (انتهاء: ${esc(dateLabel(productionCsid.expires_at))})</p><p id="flow-step-9-status" class="hint success">مكتمل</p>`;
         }
       } else if (step.id === 10) {
         const checks = flowState.details?.readiness?.checks || [];
@@ -1233,7 +1249,7 @@ export async function renderCompliance({api,shell,esc,loadSignal}){
           </div>
           <div class="flow-step-content" ${step.id > flowState.step && !(step.id === 8 && acceptance.items.some(item => item.evidence)) ? 'hidden' : ''}>
             ${actionHtml}
-            ${stepRejection ? `<div class="flow-rejection" role="alert"><strong>${step.id === 9 ? 'تعذّر حفظ شهادة التشغيل' : 'رفض الهيئة'}</strong><span>${esc(typeof stepRejection === 'string' ? stepRejection : (stepRejection.errorMessage || stepRejection.message || JSON.stringify(stepRejection)))}</span>${stepRejection.errorCode ? `<code>${esc(stepRejection.errorCode)}</code>` : ''}</div>` : ''}
+            ${stepRejection && !(step.id === 9 && flowState.onboarding_environment === 'sandbox') ? `<div class="flow-rejection" role="alert"><strong>${step.id === 9 ? 'تعذّر حفظ شهادة التشغيل' : 'رفض الهيئة'}</strong><span>${esc(typeof stepRejection === 'string' ? stepRejection : (stepRejection.errorMessage || stepRejection.message || JSON.stringify(stepRejection)))}</span>${stepRejection.errorCode ? `<code>${esc(stepRejection.errorCode)}</code>` : ''}</div>` : ''}
             ${flowState.errors.filter(e => isErrorForStep(e, step.id)).map(e => `<p class="flow-error">${esc(e)}</p>`).join('')}
             ${stepErrors.length > 0 && step.id === flowState.step ? `<div class="flow-missing-fields"><strong>الخانات المطلوبة:</strong><ul>${stepErrors.map(e => `<li>${esc(e)}</li>`).join('')}</ul></div>` : ''}
           </div>
