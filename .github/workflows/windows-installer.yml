@@ -105,6 +105,10 @@ jobs:
           $p = Start-Process $installer -ArgumentList $arguments -Wait -PassThru -WindowStyle Hidden
           if ($p.ExitCode -ne 0) { throw "Installer exit $($p.ExitCode)" }
           if (!(Test-Path "$target/installer/provision-official-sdk.ps1")) { throw 'Missing installed SDK provisioner' }
+          $sourceCompliance = (Get-FileHash -Algorithm SHA256 -LiteralPath 'web/compliance.js').Hash
+          $installedCompliance = (Get-FileHash -Algorithm SHA256 -LiteralPath "$target/web/compliance.js").Hash
+          if ($sourceCompliance -ne $installedCompliance) { throw 'Installed compliance UI differs from the source revision' }
+          Write-Host "Verified installed compliance UI SHA256: $installedCompliance"
           $existingSdk = New-Item -ItemType Directory -Force "$target/runtime/zatca-sdk"
           $sentinel = Join-Path $existingSdk.FullName 'existing-sdk.txt'
           Set-Content -LiteralPath $sentinel -Value 'preserve on upgrade'
