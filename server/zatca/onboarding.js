@@ -377,35 +377,39 @@ export async function handleZatca409Error(error, stage, { profile, db, complianc
 
   if (stage === 'compliance') {
     if (!credentials?.requestID) {
-      throw new Error('معرف طلب الامتثال مفقود لاستعادة CSID الموجودة');
-    }
-    const rawResponse = await complianceSecretStore.loadRawResponse('compliance');
-    if (rawResponse?.requestID && rawResponse.requestID === credentials.requestID) {
-      const decoded = decodeZatcaCertificate(rawResponse.binarySecurityToken);
-      const pem = decoded.pem;
-      const cert = decoded.certificate;
-      const stored = await complianceSecretStore.load();
-      const pub = crypto.createPublicKey(stored.private_key_pem).export({ format: 'der', type: 'spki' });
-      if (!pub.equals(cert.publicKey.export({ format: 'der', type: 'spki' }))) {
-        throw new Error('الشهادة المستعادة لا تطابق مفتاح وحدة الإصدار');
+      // For first certificate, we may not have credentials yet - try to recover from raw response
+      const rawResponse = await complianceSecretStore.loadRawResponse('compliance');
+      if (rawResponse?.requestID) {
+        const decoded = decodeZatcaCertificate(rawResponse.binarySecurityToken);
+        const pem = decoded.pem;
+        const cert = decoded.certificate;
+        // For first cert, we may not have stored private key yet - try to use stored private key if available
+        const stored = await complianceSecretStore.load();
+        if (stored.private_key_pem) {
+          const pub = crypto.createPublicKey(stored.private_key_pem).export({ format: 'der', type: 'spki' });
+          if (!pub.equals(cert.publicKey.export({ format: 'der', type: 'spki' }))) {
+            throw new Error('الشهادة المستعادة لا تطابق مفتاح وحدة الإصدار');
+          }
+        }
+        const metadata = { csid: String(rawResponse.requestID), status: 'active', requested_at: rawResponse.received_at, environment: rawResponse.environment };
+        await complianceSecretStore.save({
+          ...stored,
+          certificate_revoked: false,
+          revocation_type: null,
+          revoked_at: null,
+          certificate_pem: pem,
+          compliance_credential: {
+            binarySecurityToken: rawResponse.binarySecurityToken,
+            secret: rawResponse.secret,
+            requestID: rawResponse.requestID,
+            environment: rawResponse.environment,
+          },
+        });
+        db.prepare("INSERT INTO compliance_state(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value")
+          .run('csid_compliance', JSON.stringify(metadata));
+        return { recovered: true, csid: metadata, message: 'تم استعادة شهادة الامتثال الموجودة من استجابة ZATCA المحفوظة' };
       }
-      const metadata = { csid: String(rawResponse.requestID), status: 'active', requested_at: rawResponse.received_at, environment: rawResponse.environment };
-      await complianceSecretStore.save({
-        ...stored,
-        certificate_revoked: false,
-        revocation_type: null,
-        revoked_at: null,
-        certificate_pem: pem,
-        compliance_credential: {
-          binarySecurityToken: rawResponse.binarySecurityToken,
-          secret: rawResponse.secret,
-          requestID: rawResponse.requestID,
-          environment: rawResponse.environment,
-        },
-      });
-      db.prepare("INSERT INTO compliance_state(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value")
-        .run('csid_compliance', JSON.stringify(metadata));
-      return { recovered: true, csid: metadata, message: 'تم استعادة شهادة الامتثال الموجودة من استجابة ZATCA المحفوظة' };
+      throw new Error('معرف طلب الامتثال مفقود لاستعادة CSID الموجودة');
     }
   }
 
@@ -414,6 +418,15 @@ export async function handleZatca409Error(error, stage, { profile, db, complianc
       throw new Error('معرف طلب الامتثال مفقود لاستعادة CSID الإنتاج الموجودة');
     }
     const rawResponse = await complianceSecretStore.loadRawResponse('production');
+    if (!rawResponse) {
+      // Try to recover from compliance credential if production response lost
+      const complianceCred = stored.compliance_credential;
+      if (complianceCred?.requestID && complianceCred.requestID === credentials.requestID) {
+        // We have compliance cred but lost production response - cannot auto-recover production
+        throw new Error('استجابة ZATCA الخام للإنتاج مفقودة؛ لا يمكن استئناف تسجيل الإنتاج. يرجى إعادة طلب شهادة الإنتاج من بوابة فاتورة.');
+      }
+      throw new Error('استجابة ZATCA الخام للإنتاج مفقودة؛ لا يمكن استئناف تسجيل الإنتاج');
+    }
     if (rawResponse?.requestID && rawResponse.requestID !== credentials.requestID) {
       const decoded = decodeZatcaCertificate(rawResponse.binarySecurityToken);
       const pem = decoded.pem;
@@ -464,13 +477,13 @@ export async function requestComplianceCsid({ profile, otp, csrPem, db, complian
     fetchImpl: globalThis.fetch,
   });
 
-  // Update request state with ZATCA requestID
-  await recordOnboardingRequestState(db, complianceSecretStore, 'compliance', environment, csrPem, result.requestID);
-
-  // Save raw ZATCA response before decoding (if store supports it)
+  // Save raw ZATCA response BEFORE updating state (crash-safe)
   if (typeof complianceSecretStore.saveRawResponse === 'function') {
     await complianceSecretStore.saveRawResponse({ ...result, environment }, 'compliance');
   }
+
+  // Update request state with ZATCA requestID
+  await recordOnboardingRequestState(db, complianceSecretStore, 'compliance', environment, csrPem, result.requestID);
 
   return saveNewOnboardingCredential(profile, 'compliance', result, environment);
 }
@@ -825,13 +838,13 @@ export async function requestProductionCsid({ profile, db, complianceSecretStore
     fetchImpl: globalThis.fetch,
   });
 
-  // Update request state with ZATCA production requestID (may differ from compliance requestID)
-  await recordOnboardingRequestState(db, complianceSecretStore, 'production', environment, null, result.requestID);
-
-  // Save raw ZATCA response before decoding (if store supports it)
+  // Save raw ZATCA response BEFORE updating state (crash-safe)
   if (typeof complianceSecretStore.saveRawResponse === 'function') {
     await complianceSecretStore.saveRawResponse({ ...result, environment }, 'production');
   }
+
+  // Update request state with ZATCA production requestID (may differ from compliance requestID)
+  await recordOnboardingRequestState(db, complianceSecretStore, 'production', environment, null, result.requestID);
 
   return saveNewOnboardingCredential(profile, 'production', result, environment);
 }
