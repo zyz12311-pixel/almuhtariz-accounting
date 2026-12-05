@@ -29,7 +29,14 @@ async function setup() {
   const testDbFile = path.join(testDir, 'test-onboarding.db');
   const testDpapiPath = path.join(testDir, 'test-credentials.dpapi');
 
-  const complianceSecretStore = createWindowsDpapiStore(testDpapiPath);
+  let testState = {};
+  const complianceSecretStore = testEnvironment === 'sandbox' ? {
+    has() { return Object.keys(testState).length > 0; },
+    async load() { return structuredClone(testState); },
+    async save(value) { testState = structuredClone(value); },
+    async saveRawResponse(value, stage) { testState[stage + '_raw_response'] = structuredClone(value); },
+    async loadRawResponse(stage) { return structuredClone(testState[stage + '_raw_response'] ?? null); },
+  } : createWindowsDpapiStore(testDpapiPath);
 
   const { server: s, db } = createApp({
     dbFile: testDbFile,

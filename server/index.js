@@ -1710,6 +1710,7 @@ route('POST','/api/compliance/certificate/migrate',async()=>{
         complianceChecks: complianceChecks ? JSON.parse(complianceChecks) : null,
         acceptance: { total: acceptance.total, passed: acceptance.passed, pending: acceptance.pending },
         productionCsid: productionCsid ? JSON.parse(productionCsid) : null,
+        production: data.productionRejection ? { rejection: data.productionRejection } : undefined,
         productionReady: step === 10 && stepStatus === 'completed',
       }
     };
