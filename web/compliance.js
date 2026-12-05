@@ -1199,7 +1199,7 @@ export async function renderCompliance({api,shell,esc,loadSignal}){
         if (!productionCsid) {
           actionHtml = `
             <div class="flow-action">
-              <button class="p" id="flow-prod-request" ${flowState.step===9 && csid.compliance?.status==='active' && csid.compliance.environment===flowState.onboarding_environment?'':'disabled'} title="طلب CSID الإنتاج">طلب CSID الإنتاج</button>
+              <button class="p" id="flow-prod-request" ${flowState.step===9 && csid.compliance?.status==='active' && csid.compliance.environment===flowState.onboarding_environment?'':'disabled'} title="${esc(certificateLabel)}">${esc(certificateLabel)}</button>
               <p id="flow-prod-result" role="status"></p>
               <p class="hint">يتطلب شهادة امتثال نشطة واجتياز فحوص المستندات المطلوبة في بيئة الربط.</p>
               <p id="flow-step-9-status" class="hint"></p>
@@ -1232,7 +1232,7 @@ export async function renderCompliance({api,shell,esc,loadSignal}){
           </div>
           <div class="flow-step-content" ${step.id > flowState.step && !(step.id === 8 && acceptance.items.some(item => item.evidence)) ? 'hidden' : ''}>
             ${actionHtml}
-            ${stepRejection ? `<div class="flow-rejection" role="alert"><strong>رفض الهيئة:</strong><span>${esc(typeof stepRejection === 'string' ? stepRejection : (stepRejection.errorMessage || stepRejection.message || JSON.stringify(stepRejection)))}</span>${stepRejection.errorCode ? `<code>${esc(stepRejection.errorCode)}</code>` : ''}</div>` : ''}
+            ${stepRejection ? `<div class="flow-rejection" role="alert"><strong>${step.id === 9 ? 'تعذّر حفظ شهادة التشغيل' : 'رفض الهيئة'}</strong><span>${esc(typeof stepRejection === 'string' ? stepRejection : (stepRejection.errorMessage || stepRejection.message || JSON.stringify(stepRejection)))}</span>${stepRejection.errorCode ? `<code>${esc(stepRejection.errorCode)}</code>` : ''}</div>` : ''}
             ${flowState.errors.filter(e => isErrorForStep(e, step.id)).map(e => `<p class="flow-error">${esc(e)}</p>`).join('')}
             ${stepErrors.length > 0 && step.id === flowState.step ? `<div class="flow-missing-fields"><strong>الخانات المطلوبة:</strong><ul>${stepErrors.map(e => `<li>${esc(e)}</li>`).join('')}</ul></div>` : ''}
           </div>

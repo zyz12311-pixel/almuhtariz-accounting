@@ -21,7 +21,8 @@ if (process.platform !== 'win32') {
   let baseUrl;
   let cookies;
 
-const testEnvironment = process.env.AL_MUHTARIZ_TEST_PRODUCTION === '1' ? 'production' : 'simulation';
+const testEnvironment = process.env.AL_MUHTARIZ_TEST_SANDBOX === '1' ? 'sandbox'
+  : process.env.AL_MUHTARIZ_TEST_PRODUCTION === '1' ? 'production' : 'simulation';
 
 async function setup() {
   testDir = await fs.mkdtemp(path.join(os.tmpdir(), 'almuhtariz-onboarding-http-test-'));
@@ -547,6 +548,24 @@ async function runIntegrationTest() {
 
     // Step 8: Request production certificate - mock ZATCA response
     console.log('\n7. Requesting production certificate (mocking ZATCA)...');
+    if (testEnvironment === 'sandbox') {
+      const unrelatedKey = crypto.generateKeyPairSync('ec', { namedCurve: 'secp256k1' }).privateKey;
+      const unrelatedPem = unrelatedKey.export({ type: 'sec1', format: 'pem' });
+      const company = JSON.parse(db.prepare("SELECT value FROM settings WHERE key='company'").get().value);
+      const unrelatedCert = await generateSelfSignedCert(unrelatedPem, company, profile.local_id);
+      setupMockFetch([createProductionCertificateResponse(unrelatedCert, 67889)]);
+      const rejected = await postJson(`${baseUrl}/api/compliance/production/request`, {});
+      restoreFetch();
+      assert.equal(rejected.status, 409);
+      assert.match(rejected.data.error, /أعادت Sandbox شهادة تشغيل بمفتاح عام مختلف/);
+      const after = await getJson(`${baseUrl}/api/compliance/flow/status`);
+      assert.equal(after.data.step, 9);
+      assert.equal(after.data.details.production.rejection, rejected.data.error);
+      assert.equal(after.data.details.productionCsid, null);
+      assert.equal((await complianceSecretStore.load()).production_credential, undefined);
+      assert.ok(db.prepare("SELECT value FROM compliance_state WHERE key='csr_pem'").get()?.value);
+      console.log('✓ Sandbox mismatch is rejected, persisted in Step 9, and leaves the CSR intact');
+    }
     setupMockFetch([createProductionCertificateResponse(testCertPem, 67890)]);
 
     res = await postJson(`${baseUrl}/api/compliance/production/request`, {});
