@@ -724,7 +724,9 @@ export async function checkComplianceDocument({ profile, xml, key, db, complianc
     throw new Error('تحقق من العينة السابقة أولاً لإثبات تسلسل البصمات');
   }
 
-  await validateFn(signed.xml, { operation: 'onboarding-check', expectedPih });
+  await validateFn(signed.xml, {
+    operation: 'onboarding-check', expectedPih, certificatePem: stored.certificate_pem,
+  });
 
   const result = await requestOnboarding({
     environment,
@@ -838,7 +840,7 @@ export async function checkReadiness({ profile, db, complianceSecretStore, relea
   const environment = await getOnboardingEnvironment(db, releaseEnvironment);
   const stored = await complianceSecretStore.load();
   const credentials = stored.production_credential;
-  const acceptance = complianceAcceptance();
+  const acceptance = await complianceAcceptance();
   const complianceCsid = db.prepare("SELECT value FROM compliance_state WHERE key='csid_compliance'").get()?.value;
   const productionCsid = db.prepare("SELECT value FROM compliance_state WHERE key='csid_production'").get()?.value;
   const checks = JSON.parse(db.prepare("SELECT value FROM compliance_state WHERE key='onboarding_checks'").get()?.value || '{}');

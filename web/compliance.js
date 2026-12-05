@@ -58,7 +58,16 @@ export async function renderCompliance({api,shell,esc,loadSignal}){
   const acceptanceRows=acceptance.items.map((item,index)=>{
     const itemStatus = acceptanceStatusLabels[item.status] || item.status || 'قيد التنفيذ';
     const statusClass = item.status === 'passed' ? 'issued' : item.status === 'failed' ? 'compliance-failed' : 'draft';
-    const evidence = item.evidence ? esc(item.evidence) : 'لا يوجد دليل مسجل';
+    const recorded = item.evidence;
+    let evidence = recorded?.source === 'zatca-onboarding-check'
+      ? esc([modeLabels[recorded.environment], recorded.result, dateLabel(recorded.checkedAt)].join(' · '))
+      : recorded ? esc(recorded) : 'لا يوجد دليل مسجل';
+    if (recorded?.source === 'acceptance-test-run') {
+      evidence = esc([modeLabels[recorded.environment], recorded.detail, dateLabel(recorded.checkedAt)].join(' · '))+
+        '<details><summary>ملفات الدليل وبصماتها</summary><ul>'+
+        recorded.proofs.map(proof=>'<li><bdi>'+esc(proof.file)+'</bdi><br><code dir="ltr">'+esc(proof.sha256)+'</code></li>').join('')+
+        '</ul></details>';
+    }
     return '<tr><td>'+(index+1)+'</td><td>'+esc(item.label)+'</td><td>'+esc(item.scope)+'</td><td><span class="status '+statusClass+'">'+esc(itemStatus)+'</span></td><td>'+evidence+'</td></tr>';
   }).join('');
 
@@ -78,7 +87,7 @@ export async function renderCompliance({api,shell,esc,loadSignal}){
     ${metric('الفواتير المعتمدة',Number(state.counts.cleared)+Number(state.counts.reported),'تخليص وإبلاغ مقبولان')}
     ${metric('الفواتير المعلقة',state.counts.pending,'جاهزة أو قيد الإرسال أو إعادة المحاولة')}
     ${metric('مرفوضة أو محجوبة',Number(state.counts.rejected)+Number(state.counts.blocked),'تحتاج مراجعة المالك')}
-    ${metric('اختبارات القبول',flowState.details?.acceptance?.passed+' / '+flowState.details?.acceptance?.total, flowState.details?.acceptance?.pending > 0 ? flowState.details.acceptance.pending+' قيد التنفيذ' : 'مكتملة')}
+    ${metric('اختبارات القبول',acceptance.passed+' / '+acceptance.total, acceptance.pending > 0 ? acceptance.pending+' قيد التنفيذ' : 'مكتملة')}
   </section>
 
   <section class="grid compliance-two">
@@ -149,9 +158,9 @@ export async function renderCompliance({api,shell,esc,loadSignal}){
       <p id="compliance-csid-result" role="status"></p>
       <p class="hint">اختر البيئة قبل إنشاء CSR، ثم أدخل رمز الربط الصادر للبيئة نفسها.</p>
     </article>
-    <article class="card"><div class="section-heading"><h3>اختبارات الامتثال — قائمة القبول الجديدة (جاهزية التطبيق)</h3><p>النتائج السابقة لا تُحتسب ضمن هذه القائمة؛ يلزم دليل مولّد من مسار التطبيق نفسه.</p></div><strong class="compliance-score">${flowState.details?.acceptance?.passed} / ${flowState.details?.acceptance?.total}</strong></div>
+    <article class="card"><div class="section-heading"><h3>قائمة قبول الامتثال</h3><p>يعرض الجدول نتائج الفحوص المرتبطة باعتماد الامتثال والدفعة الحالية.</p></div><strong class="compliance-score">${acceptance.passed} / ${acceptance.total}</strong>
       <div class="table-scroll"><table><thead><tr><th>#</th><th>معيار القبول</th><th>النطاق</th><th>الحالة</th><th>الدليل</th></tr></thead><tbody>${acceptanceRows}</tbody></table></div>
-      <p class="hint">الحالة الحالية ${flowState.details?.acceptance?.pending} بنداً قيد التنفيذ. لا يوجد زر لتسجيل نجاح يدوي؛ يجب ربط النتيجة باختبار فعلي وسجل دليل موثوق.</p>
+      <p class="hint">الحالة الحالية ${acceptance.pending} بنداً قيد التنفيذ. لا يوجد زر لتسجيل نجاح يدوي؛ يجب ربط النتيجة باختبار فعلي وسجل دليل موثوق.</p>
     </article>
   </section>
   <section class="card"><div class="section-heading"><div><h3>طابور الاعتماد والإبلاغ</h3><p>الحالة التنظيمية منفصلة عن الحالة المحاسبية.</p></div><button type="button" class="p" id="compliance-run" ${state.issuance_flow_configured?'':'disabled'}>تشغيل الطابور</button></div>
@@ -1221,7 +1230,7 @@ export async function renderCompliance({api,shell,esc,loadSignal}){
             </div>
             <span class="flow-step-status ${statusClass}">${esc(statusText)}</span>
           </div>
-          <div class="flow-step-content" ${step.id > flowState.step ? 'hidden' : ''}>
+          <div class="flow-step-content" ${step.id > flowState.step && !(step.id === 8 && acceptance.items.some(item => item.evidence)) ? 'hidden' : ''}>
             ${actionHtml}
             ${stepRejection ? `<div class="flow-rejection" role="alert"><strong>رفض الهيئة:</strong><span>${esc(typeof stepRejection === 'string' ? stepRejection : (stepRejection.errorMessage || stepRejection.message || JSON.stringify(stepRejection)))}</span>${stepRejection.errorCode ? `<code>${esc(stepRejection.errorCode)}</code>` : ''}</div>` : ''}
             ${flowState.errors.filter(e => isErrorForStep(e, step.id)).map(e => `<p class="flow-error">${esc(e)}</p>`).join('')}

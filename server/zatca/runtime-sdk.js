@@ -37,7 +37,7 @@ export async function checkOfficialSdkConfiguration() {
   if(config.sdkConfig)await fs.access(config.sdkConfig);
   return config;
 }
-export async function validateWithOfficialSdk(xml, { operation, expectedPih } = {}) {
+export async function validateWithOfficialSdk(xml, { operation, expectedPih, certificatePem } = {}) {
   const config = await checkOfficialSdkConfiguration();
   const env = { ...process.env };
   if (config.sdkConfig) {
@@ -46,9 +46,15 @@ export async function validateWithOfficialSdk(xml, { operation, expectedPih } = 
   }
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'almuhtariz-sdk-'));
   try {
-    const sdkSettings = config.sdkSettings || (expectedPih && config.sdkConfig
+    const sdkSettings = config.sdkSettings || ((expectedPih || certificatePem) && config.sdkConfig
       ? JSON.parse(await fs.readFile(config.sdkConfig, 'utf8')) : null);
     if (sdkSettings) {
+      if (certificatePem) {
+        const certificate = new X509Certificate(certificatePem.startsWith('-----')
+          ? certificatePem : Buffer.from(certificatePem, 'base64'));
+        sdkSettings.certPath = path.join(dir, 'certificate.txt');
+        await fs.writeFile(sdkSettings.certPath, certificate.raw.toString('base64'), { mode: 0o600 });
+      }
       if (expectedPih) {
         sdkSettings.pihPath = path.join(dir, 'pih.txt');
         await fs.writeFile(sdkSettings.pihPath, expectedPih, { mode: 0o600 });
@@ -60,7 +66,20 @@ export async function validateWithOfficialSdk(xml, { operation, expectedPih } = 
     const bytes = Buffer.from(xml, 'utf8');
     await fs.writeFile(invoice, bytes, { mode: 0o600 });
     const args = config.arguments.map(a => a.replaceAll('{invoice}', invoice));
-    const result = await run(config.executable, args, { cwd: config.cwd || path.dirname(config.executable), env, encoding: 'utf8', shell: false, timeout: 60000, maxBuffer: 8 * 1024 * 1024, windowsHide: true });
+    // Each onboarding JVM loads the XSD and compiles the Schematron rules on startup.
+    const timeout = operation === 'onboarding-check' ? 150_000 : 60_000;
+    let result;
+    try {
+      result = await run(config.executable, args, {
+        cwd: config.cwd || path.dirname(config.executable), env, encoding: 'utf8',
+        shell: false, timeout, maxBuffer: 8 * 1024 * 1024, windowsHide: true,
+      });
+    } catch (error) {
+      if (error.killed && error.signal === 'SIGTERM') {
+        throw new Error(`انتهت مهلة التحقق المحلي بواسطة SDK (${timeout / 1000} ثانية) قبل الإرسال إلى الهيئة`, { cause: error });
+      }
+      throw error;
+    }
     const validation = parseSdkResult(result.stdout + '\n' + result.stderr, { exitCode: 0 });
     if (!validation.passed) {
       const issues = [...validation.checks.filter(check => check.result === 'FAILED').map(check => check.check),

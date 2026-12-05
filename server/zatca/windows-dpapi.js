@@ -32,7 +32,8 @@ function transform(operation, data) {
       input: `${operation}\n${Buffer.from(data).toString('base64')}`,
       encoding: 'utf8',
       windowsHide: true,
-      timeout: 10000,
+      // The Windows PowerShell helper can take longer to start under load.
+      timeout: 60_000,
       maxBuffer: 2 * 1024 * 1024,
     }).trim();
   } catch (error) {
