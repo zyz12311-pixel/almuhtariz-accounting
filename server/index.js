@@ -1044,6 +1044,11 @@ route('POST','/api/compliance/certificate/migrate',async()=>{
     if(onboardingBusy())throw new HttpError(409,'يوجد طلب ربط قيد التنفيذ');
     onboardingOperations.add(onboardingKey);try{return await fn();}finally{onboardingOperations.delete(onboardingKey);}
   }
+  const sandboxCertificateMismatch='أعادت Sandbox شهادة تشغيل بمفتاح عام مختلف عن مفتاح الوحدة. رفض المحترز حفظها.';
+  function matchesOnboardingKey(stored, certificate){
+    const pub=crypto.createPublicKey(loadEcdsaPrivateKey(stored.private_key_pem).nodeKey).export({format:'der',type:'spki'});
+    return pub.equals(certificate.publicKey.export({format:'der',type:'spki'}));
+  }
   async function saveNewOnboardingCredential(profile,stage,result,environment){
     try {
       return await saveOnboardingCredential(profile,stage,result,environment);
@@ -1110,8 +1115,11 @@ route('POST','/api/compliance/certificate/migrate',async()=>{
         ['production_credential']: {binarySecurityToken: result.binarySecurityToken, secret: result.secret, requestID: result.requestID, environment}
       };
     } else {
-      const pub = crypto.createPublicKey(loadEcdsaPrivateKey(stored.private_key_pem).nodeKey).export({format:'der',type:'spki'});
-      if(!pub.equals(cert.publicKey.export({format:'der',type:'spki'})))throw new HttpError(409,'الشهادة المستلمة لا تطابق مفتاح الوحدة');
+      if(!matchesOnboardingKey(stored,cert)){
+        const message=environment==='sandbox' && stage==='production'
+          ? sandboxCertificateMismatch : 'الشهادة المستلمة لا تطابق مفتاح الوحدة';
+        throw new HttpError(409,message);
+      }
       newStored = {
         ...stored,
         certificate_revoked: false,
@@ -1638,8 +1646,19 @@ route('POST','/api/compliance/certificate/migrate',async()=>{
     // Step 9: Production certificate request (using requestOnboarding stage='production')
     if (!productionCsid) {
       step = 9; stepStatus = 'current';
-      errors.push('يجب طلب CSID الإنتاج بعد اجتياز فحوصات الامتثال.');
-      return await buildFlowResponse(step, stepStatus, errors, warnings, { company, issuer, stored, csrPem, csrFingerprint, complianceCsid, productionCsid, otpData, complianceChecks, acceptance, mode, onboardingEnv });
+      let productionRejection;
+      const raw=storedCreds?.production_raw_response;
+      if(onboardingEnv==='sandbox' && raw?.environment===onboardingEnv &&
+          storedCreds.issuer_id===issuer?.local_id && raw.binarySecurityToken){
+        try {
+          const {certificate}=decodeZatcaCertificate(raw.binarySecurityToken);
+          if(!matchesOnboardingKey(storedCreds,certificate))productionRejection=sandboxCertificateMismatch;
+        } catch {
+          // An unreadable response cannot establish a key mismatch.
+        }
+      }
+      if(!productionRejection)errors.push('يجب طلب CSID الإنتاج بعد اجتياز فحوصات الامتثال.');
+      return await buildFlowResponse(step, stepStatus, errors, warnings, { company, issuer, stored, csrPem, csrFingerprint, complianceCsid, productionCsid, otpData, complianceChecks, acceptance, mode, onboardingEnv, productionRejection });
     }
     step = 10; stepStatus = 'completed';
 
@@ -1691,6 +1710,7 @@ route('POST','/api/compliance/certificate/migrate',async()=>{
         complianceChecks: complianceChecks ? JSON.parse(complianceChecks) : null,
         acceptance: { total: acceptance.total, passed: acceptance.passed, pending: acceptance.pending },
         productionCsid: productionCsid ? JSON.parse(productionCsid) : null,
+        production: data.productionRejection ? { rejection: data.productionRejection } : undefined,
         productionReady: step === 10 && stepStatus === 'completed',
       }
     };
