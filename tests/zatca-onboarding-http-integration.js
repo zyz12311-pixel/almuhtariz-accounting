@@ -623,6 +623,14 @@ async function runIntegrationTest() {
     assert.notEqual(modeObj.mode, 'production');
     console.log('✓ Compliance mode remains', modeObj.mode || 'unset', '(expected in test env without SDK)');
 
+    const savedSamples = await getJson(`${baseUrl}/api/compliance/csid`);
+    assert.equal(savedSamples.status, 200);
+    assert.deepEqual(savedSamples.data.samples.map(({ key }) => key).sort(),
+      ['381:01', '381:02', '383:01', '383:02', '388:01', '388:02']);
+    assert.ok(savedSamples.data.samples.every(sample =>
+      typeof sample.number === 'string' && Object.keys(sample).sort().join(',') === 'key,number'));
+    console.log('✓ The six persisted samples are available by key without exposing XML');
+
     // Step 12: Final flow status
     console.log('\n10. Final flow status...');
     status = await getJson(`${baseUrl}/api/compliance/flow/status`);

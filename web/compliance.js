@@ -19,6 +19,12 @@ export async function renderCompliance({api,shell,esc,loadSignal}){
   ]);
 
   const {pagedView}=await import('./paged-view.js');
+  const documentLabels = {
+    '388:01':'فاتورة قياسية','381:01':'إشعار دائن قياسي','383:01':'إشعار مدين قياسي',
+    '388:02':'فاتورة مبسطة','381:02':'إشعار دائن مبسط','383:02':'إشعار مدين مبسط',
+  };
+  const samples = csid.samples || [];
+  const checksAvailable = csid.compliance?.status === 'active' && !csid.production;
   const credentialState=state.certificate_configured?(credentialLabels[state.credential.state]||'غير معروفة'):'غير مهيأة';
   const issuer=state.issuer_profile;
   const issuerKey=state.issuer_key;
@@ -147,14 +153,19 @@ export async function renderCompliance({api,shell,esc,loadSignal}){
       <p id="activate-issuance-result" role="status"></p>
       <h4>فحوصات مستندات الامتثال الستة (الرسمية)</h4>
       <div class="table-scroll"><table><thead><tr><th>المستند</th><th>النتيجة</th><th>مطابقة للاعتماد الحالي</th></tr></thead><tbody>
-      ${[['388:01','فاتورة قياسية'],['381:01','إشعار دائن قياسي'],['383:01','إشعار مدين قياسي'],['388:02','فاتورة مبسطة'],['381:02','إشعار دائن مبسط'],['383:02','إشعار مدين مبسط']].map(([k,label])=>'<tr><td>'+esc(label)+'</td><td>'+ (csid.checks?.[k]?.passed?'مقبول':esc(csid.checks?.[k]?.status||'لم يفحص'))+'</td><td>'+ (csid.checks?.[k]?.valid_for_current_credential ? '✓' : '✗') +'</td></tr>').join('')}
+      ${Object.entries(documentLabels).map(([k,label])=>'<tr><td>'+esc(label)+'</td><td>'+ (csid.checks?.[k]?.passed?'مقبول':esc(csid.checks?.[k]?.status||'لم يفحص'))+'</td><td>'+ (csid.checks?.[k]?.valid_for_current_credential ? '✓' : '✗') +'</td></tr>').join('')}
       </tbody></table></div>
       <button type="button" id="generate-compliance-samples" ${!csid.compliance||csid.production?'disabled':''}>توليد مستندات الامتثال الستة</button>
-      <button type="button" id="submit-compliance-samples" disabled>توقيع وفحص المستندات الستة</button>
+      <button type="button" id="submit-compliance-samples" ${checksAvailable && samples.length === 6 ? '' : 'disabled'}>توقيع وفحص المستندات الستة</button>
       <p id="compliance-samples-result" role="status"></p>
-      <label for="onboarding-check-xml">مستند XML مخصص للامتثال</label>
-      <input id="onboarding-check-xml" type="file" accept=".xml,application/xml,text/xml" ${!csid.compliance||csid.production?'disabled':''}/>
-      <button type="button" id="onboarding-check-submit" ${!csid.compliance||csid.production?'disabled':''}>توقيع وفحص المستند</button>
+      <label for="onboarding-check-source">مصدر مستند الامتثال</label>
+      <select id="onboarding-check-source" ${checksAvailable ? '' : 'disabled'}>
+        ${samples.map(({key, number})=>`<option value="${esc(key)}">${esc(documentLabels[key] + ' — ' + number)}</option>`).join('')}
+        <option value="external">اختيار ملف XML خارجي</option>
+      </select>
+      <label for="onboarding-check-xml" id="onboarding-check-xml-label" ${samples.length ? 'hidden' : ''}>ملف XML للامتثال</label>
+      <input id="onboarding-check-xml" type="file" accept=".xml,application/xml,text/xml" ${samples.length ? 'hidden' : ''} ${checksAvailable ? '' : 'disabled'}/>
+      <button type="button" id="onboarding-check-submit" ${checksAvailable ? '' : 'disabled'}>توقيع وفحص المستند</button>
       <p id="compliance-csid-result" role="status"></p>
       <p class="hint">اختر البيئة قبل إنشاء CSR، ثم أدخل رمز الربط الصادر للبيئة نفسها.</p>
     </article>
@@ -603,7 +614,7 @@ export async function renderCompliance({api,shell,esc,loadSignal}){
   };
 
   // Compliance samples generation
-  let samples=[];
+  const sampleKeys = samples.map(sample=>sample.key);
   const generateSamples=document.querySelector('#generate-compliance-samples');
   const submitSamples=document.querySelector('#submit-compliance-samples');
   const sampleResult=document.querySelector('#compliance-samples-result');
@@ -611,38 +622,48 @@ export async function renderCompliance({api,shell,esc,loadSignal}){
     generateSamples.disabled=true;submitSamples.disabled=true;
     try{
       const outcome=await api('compliance/csid/samples',{method:'POST',body:{}});
-      samples=outcome.documents;
-      sampleResult.textContent='تم توليد '+samples.length+' مستندات امتثال مستقلة دون تسجيل محاسبي';
-      submitSamples.disabled=samples.length!==6;
+      await renderCompliance({api,shell,esc});
+      document.querySelector('#compliance-samples-result').textContent='دفعة الامتثال جاهزة: '+outcome.documents.length+' مستندات للاختيار';
     }catch(error){sampleResult.textContent=error.message;}finally{generateSamples.disabled=false;}
   };
   if(submitSamples)submitSamples.onclick=async()=>{
-    if(samples.length!==6||!confirm('إرسال المستندات الستة إلى الهيئة في بيئة التسجيل المختارة؟'))return;
+    if(sampleKeys.length!==6||!confirm('إرسال المستندات الستة إلى الهيئة في بيئة التسجيل المختارة؟'))return;
     submitSamples.disabled=true;generateSamples.disabled=true;
     let passed=0;const failures=[];
     try{
-      for(const sample of samples){
-        sampleResult.textContent='يجري فحص '+sample.key;
+      for(const key of sampleKeys){
+        sampleResult.textContent='يجري فحص '+key;
         try{
-          const result=await api('compliance/csid/check',{method:'POST',body:{xml:sample.xml}});
-          if(result.passed)passed++;else failures.push(sample.key);
-        }catch(error){failures.push(sample.key+': '+error.message);break;}
+          const result=await api('compliance/csid/check',{method:'POST',body:{key}});
+          if(result.passed)passed++;else failures.push(key);
+        }catch(error){failures.push(key+': '+error.message);break;}
       }
       await renderCompliance({api,shell,esc});
       document.querySelector('#compliance-samples-result').textContent='اجتاز '+passed+' من 6'+(failures.length?' — '+failures.join('؛ '):'');
     }catch(error){sampleResult.textContent=error.message;}finally{if(submitSamples.isConnected){submitSamples.disabled=false;generateSamples.disabled=false;}}
   };
 
-  // Custom XML check
+  const checkSource=document.querySelector('#onboarding-check-source');
+  const checkFile=document.querySelector('#onboarding-check-xml');
+  const checkFileLabel=document.querySelector('#onboarding-check-xml-label');
+  if(checkSource)checkSource.onchange=()=>{
+    checkFile.hidden=checkFileLabel.hidden=checkSource.value!=='external';
+  };
   const checkSubmit=document.querySelector('#onboarding-check-submit');
   if(checkSubmit)checkSubmit.onclick=async()=>{
     const result=document.querySelector('#compliance-csid-result');
     checkSubmit.disabled=true;
     try{
-      const file=document.querySelector('#onboarding-check-xml').files[0];
-      if(!file||file.size>2000000)throw Error('اختر مستند XML للامتثال لا يتجاوز 2 ميغابايت');
-      if(!confirm('سيتم توقيع مستند الامتثال وإرساله إلى الهيئة في البيئة المختارة. متابعة؟'))return;
-      const outcome=await api('compliance/csid/check',{method:'POST',body:{xml:await file.text()}});
+      let body;
+      if(checkSource.value==='external'){
+        const file=checkFile.files[0];
+        if(!file||file.size>2000000)throw Error('اختر مستند XML للامتثال لا يتجاوز 2 ميغابايت');
+        body={xml:await file.text()};
+      } else {
+        body={key:checkSource.value};
+      }
+      if(!confirm('سيُفحص المستند ويُرسل إلى الهيئة في بيئة التسجيل المختارة. متابعة؟'))return;
+      const outcome=await api('compliance/csid/check',{method:'POST',body});
       await renderCompliance({api,shell,esc});
       document.querySelector('#compliance-csid-result').textContent=outcome.passed?'قبلت الهيئة مستند الامتثال':'لم يجتز المستند فحص الامتثال';
     }catch(error){result.textContent=error.message;}finally{if(checkSubmit.isConnected)checkSubmit.disabled=false;}

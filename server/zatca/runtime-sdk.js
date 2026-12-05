@@ -147,7 +147,7 @@ export async function signWithKsp({ invoiceXml, keyName, certificatePem }) {
     certificatePem: certificatePem.startsWith('-----') ? certificatePem : `-----BEGIN CERTIFICATE-----\n${certificatePem.match(/.{1,64}/g).join('\n')}\n-----END CERTIFICATE-----\n`,
   });
   
-  const validation = await validateWithOfficialSdk(signed.xml, { operation: 'ksp-sign-validation' });
+  const validation = await validateWithOfficialSdk(signed.xml, { operation: 'ksp-sign-validation', certificatePem });
   if (!validation.passed) {
     throw new Error('فشل التحقق من XML الموقع باستخدام KSP');
   }
