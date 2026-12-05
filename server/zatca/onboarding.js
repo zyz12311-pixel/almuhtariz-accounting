@@ -418,6 +418,7 @@ export async function handleZatca409Error(error, stage, { profile, db, complianc
       throw new Error('معرف طلب الامتثال مفقود لاستعادة CSID الإنتاج الموجودة');
     }
     const rawResponse = await complianceSecretStore.loadRawResponse('production');
+    const stored = await complianceSecretStore.load();
     if (!rawResponse) {
       // Try to recover from compliance credential if production response lost
       const complianceCred = stored.compliance_credential;
@@ -431,7 +432,6 @@ export async function handleZatca409Error(error, stage, { profile, db, complianc
       const decoded = decodeZatcaCertificate(rawResponse.binarySecurityToken);
       const pem = decoded.pem;
       const cert = decoded.certificate;
-      const stored = await complianceSecretStore.load();
       const pub = crypto.createPublicKey(stored.private_key_pem).export({ format: 'der', type: 'spki' });
       if (!pub.equals(cert.publicKey.export({ format: 'der', type: 'spki' }))) {
         throw new Error('شهادة الإنتاج المستعادة لا تطابق مفتاح وحدة الإصدار');
@@ -627,11 +627,24 @@ export async function generateComplianceSamples({ profile, db, complianceSecretS
   // Sign all documents and store the batch for resume capability
   const signedDocuments = [];
   for (const doc of documents) {
-    const signed = await signFn({
-      invoiceXml: doc.xml,
-      privateKeyPem: stored.private_key_pem,
-      certificatePem: stored.certificate_pem
-    });
+    let signed;
+    // Use KSP if keyName is available (non-exportable key in Windows KSP)
+    if (stored.key_name) {
+      const { signWithKsp } = await import('./runtime-sdk.js');
+      signed = await signWithKsp({
+        invoiceXml: doc.xml,
+        keyName: stored.key_name,
+        certificatePem: stored.certificate_pem
+      });
+    } else {
+      // Fallback to SDK with private key PEM (for testing/legacy)
+      const signFn = customSignWithOfficialSdk || signWithOfficialSdk;
+      signed = await signFn({
+        invoiceXml: doc.xml,
+        privateKeyPem: stored.private_key_pem,
+        certificatePem: stored.certificate_pem
+      });
+    }
     signedDocuments.push({
       ...doc,
       xml: signed.xml,
@@ -694,23 +707,36 @@ export async function checkComplianceDocument({ profile, xml, key, db, complianc
     }
   }
 
-  // Fallback: sign the provided XML (for custom documents or if no batch)
-  if (!signed) {
-    if (typeof xml !== 'string' || !xml.trim() || Buffer.byteLength(xml) > 2000000) {
-      throw new Error('ملف XML للامتثال مطلوب');
-    }
+    // Fallback: sign the provided XML (for custom documents or if no batch)
+    if (!signed) {
+      if (typeof xml !== 'string' || !xml.trim() || Buffer.byteLength(xml) > 2000000) {
+        throw new Error('ملف XML للامتثال مطلوب');
+      }
 
-    if (/<!DOCTYPE|<!ENTITY/i.test(xml)) {
-      throw new Error('XML غير صالح');
-    }
+      if (/<!DOCTYPE|<!ENTITY/i.test(xml)) {
+        throw new Error('XML غير صالح');
+      }
 
-    signed = await signFn({
-      invoiceXml: xml,
-      privateKeyPem: stored.private_key_pem,
-      certificatePem: stored.certificate_pem
-    });
+      let signedResult;
+      if (stored.key_name) {
+        // Use KSP for signing (non-exportable key in Windows KSP)
+        const { signWithKsp } = await import('./runtime-sdk.js');
+        signedResult = await signWithKsp({
+          invoiceXml: xml,
+          keyName: stored.key_name,
+          certificatePem: stored.certificate_pem
+        });
+      } else {
+        // Fallback to SDK with private key PEM (for testing/legacy)
+        signedResult = await signFn({
+          invoiceXml: xml,
+          privateKeyPem: stored.private_key_pem,
+          certificatePem: stored.certificate_pem
+        });
+      }
+      signed = { xml: signedResult.xml, invoiceHash: signedResult.invoiceHash };
 
-    const doc = new DOMParser().parseFromString(signed.xml, 'application/xml');
+      const doc = new DOMParser().parseFromString(signed.xml, 'application/xml');
     const ns = 'urn:oasis:names:specification:ubl:schema:xsd:CommonBasicComponents-2';
     const type = doc.getElementsByTagNameNS(ns, 'InvoiceTypeCode').item(0);
     uuid = doc.getElementsByTagNameNS(ns, 'UUID').item(0)?.textContent?.trim();

@@ -93,7 +93,13 @@ export async function validateWithOfficialSdk(xml, { operation, expectedPih, cer
   }
 }
 
-export async function signWithOfficialSdk({ invoiceXml, privateKeyPem, certificatePem }) {
+export async function signWithOfficialSdk({ invoiceXml, privateKeyPem, certificatePem, keyName }) {
+  // If keyName is provided, use KSP-based signing (secure, no private key export)
+  if (keyName) {
+    return signWithKsp({ invoiceXml, keyName, certificatePem });
+  }
+  
+  // Fallback to SDK with private key (requires private key export)
   const runtime = await getOfficialSdkRuntime();
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'almuhtariz-sdk-sign-'));
   try {
