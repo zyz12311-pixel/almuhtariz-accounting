@@ -1199,9 +1199,9 @@ export async function renderCompliance({api,shell,esc,loadSignal}){
         if (!productionCsid) {
           actionHtml = `
             <div class="flow-action">
-              <button class="p" id="flow-prod-request" ${csid.compliance && csid.compliance.status==='active' && acceptance.pending===0?'':'disabled'} title="طلب CSID الإنتاج">طلب CSID الإنتاج</button>
+              <button class="p" id="flow-prod-request" ${flowState.step===9 && csid.compliance?.status==='active' && csid.compliance.environment===flowState.onboarding_environment?'':'disabled'} title="طلب CSID الإنتاج">طلب CSID الإنتاج</button>
               <p id="flow-prod-result" role="status"></p>
-              <p class="hint">يتطلب CSID امتثال نشط واجتياز جميع اختبارات القبول.</p>
+              <p class="hint">يتطلب شهادة امتثال نشطة واجتياز فحوص المستندات المطلوبة في بيئة الربط.</p>
               <p id="flow-step-9-status" class="hint"></p>
             </div>`;
         } else {
