@@ -385,11 +385,19 @@ export async function handleZatca409Error(error, stage, { profile, db, complianc
         const cert = decoded.certificate;
         // For first cert, we may not have stored private key yet - try to use stored private key if available
         const stored = await complianceSecretStore.load();
-        if (stored.private_key_pem) {
+        if (stored.key_id) {
+          const pub = await kspGetPublicKeySpki(stored.key_id);
+          const storedPubKey = crypto.createPublicKey({ key: Buffer.from(pub, 'base64'), format: 'der', type: 'spki' });
+          if (!storedPubKey.equals(cert.publicKey.export({ format: 'der', type: 'spki' }))) {
+            throw new Error('الشهادة المستعادة لا تطابق مفتاح وحدة الإصدار');
+          }
+        } else if (stored.private_key_pem) {
           const pub = crypto.createPublicKey(stored.private_key_pem).export({ format: 'der', type: 'spki' });
           if (!pub.equals(cert.publicKey.export({ format: 'der', type: 'spki' }))) {
             throw new Error('الشهادة المستعادة لا تطابق مفتاح وحدة الإصدار');
           }
+        } else {
+          throw new Error('لا يمكن التحقق من مطابقة المفتاح: لا يوجد مفتاح مخزن');
         }
         const metadata = { csid: String(rawResponse.requestID), status: 'active', requested_at: rawResponse.received_at, environment: rawResponse.environment };
         await complianceSecretStore.save({
@@ -432,8 +440,18 @@ export async function handleZatca409Error(error, stage, { profile, db, complianc
       const decoded = decodeZatcaCertificate(rawResponse.binarySecurityToken);
       const pem = decoded.pem;
       const cert = decoded.certificate;
-      const pub = crypto.createPublicKey(stored.private_key_pem).export({ format: 'der', type: 'spki' });
-      if (!pub.equals(cert.publicKey.export({ format: 'der', type: 'spki' }))) {
+      // Use key_id for KSP or private_key_pem for legacy keys
+      let pub;
+      if (stored.key_id) {
+        const pubKeySpki = await kspGetPublicKeySpki(stored.key_id);
+        pub = Buffer.from(pubKeySpki, 'base64');
+      } else if (stored.private_key_pem) {
+        pub = crypto.createPublicKey(stored.private_key_pem).export({ format: 'der', type: 'spki' });
+      } else {
+        throw new Error('لا يمكن التحقق من مطابقة المفتاح: لا يوجد مفتاح مخزن');
+      }
+      const storedPubKey = crypto.createPublicKey({ key: Buffer.from(pub, 'base64'), format: 'der', type: 'spki' });
+      if (!storedPubKey.equals(cert.publicKey.export({ format: 'der', type: 'spki' }))) {
         throw new Error('شهادة الإنتاج المستعادة لا تطابق مفتاح وحدة الإصدار');
       }
       const metadata = { csid: String(rawResponse.requestID), status: 'active', requested_at: rawResponse.received_at, environment: rawResponse.environment };
@@ -498,7 +516,8 @@ export async function generateComplianceSamples({ profile, db, complianceSecretS
   const stored = await complianceSecretStore.load();
   const credential = stored.compliance_credential;
 
-  if (stored.issuer_id !== profile.local_id || credential?.environment !== environment || !stored.private_key_pem || !stored.certificate_pem) {
+  // Accept both KSP-backed keys (key_id) and exportable keys (private_key_pem)
+  if (stored.issuer_id !== profile.local_id || credential?.environment !== environment || (!stored.key_id && !stored.private_key_pem) || !stored.certificate_pem) {
     throw new Error('يلزم اعتماد الامتثال قبل توليد العينات');
   }
 
@@ -628,12 +647,12 @@ export async function generateComplianceSamples({ profile, db, complianceSecretS
   const signedDocuments = [];
   for (const doc of documents) {
     let signed;
-    // Use KSP if keyName is available (non-exportable key in Windows KSP)
-    if (stored.key_name) {
+    // Use KSP if key_id is available (non-exportable key in Windows KSP)
+    if (stored.key_id) {
       const { signWithKsp } = await import('./runtime-sdk.js');
       signed = await signWithKsp({
         invoiceXml: doc.xml,
-        keyName: stored.key_name,
+        keyName: stored.key_id,
         certificatePem: stored.certificate_pem
       });
     } else {
@@ -718,12 +737,12 @@ export async function checkComplianceDocument({ profile, xml, key, db, complianc
       }
 
       let signedResult;
-      if (stored.key_name) {
+      if (stored.key_id) {
         // Use KSP for signing (non-exportable key in Windows KSP)
         const { signWithKsp } = await import('./runtime-sdk.js');
         signedResult = await signWithKsp({
           invoiceXml: xml,
-          keyName: stored.key_name,
+          keyName: stored.key_id,
           certificatePem: stored.certificate_pem
         });
       } else {
