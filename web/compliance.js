@@ -963,8 +963,21 @@ export async function renderCompliance({api,shell,esc,loadSignal}){
   document.querySelector('#verify-audit').onclick = async () => {
     const btn = document.querySelector('#verify-audit'), result = document.querySelector('#audit-result');
     btn.disabled = true; result.textContent = 'يجري فحص السجل...';
-    try { const checked = await api('compliance/audit/verify'); result.textContent = checked.valid ? 'اجتاز الفحص المحلي حتى الحدث ' + checked.tip.id : 'كشف الفحص خللاً؛ راجع السجل.'; }
-    catch (error) { result.textContent = error.message; } finally { btn.disabled = false; }
+    try { 
+      const checked = await api('compliance/audit/verify'); 
+      if (checked.valid) {
+        result.textContent = 'اجتاز الفحص المحلي حتى الحدث ' + checked.tip.id;
+        result.className = 'hint success';
+      } else {
+        result.textContent = 'كشف الفحص خللاً: ' + checked.message + ' (السجل رقم ' + checked.recordId + ')';
+        result.className = 'hint error';
+      }
+    } catch (error) { 
+      result.textContent = error.message; 
+      result.className = 'hint error';
+    } finally { 
+      btn.disabled = false; 
+    }
   };
 
   // Initialize paged views
