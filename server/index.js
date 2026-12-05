@@ -610,7 +610,7 @@ export function createApp({ dbFile, licensePath, tls, complianceIssuance = null,
         if(!profile?.company_vat_matches||stored?.issuer_id!==profile.local_id||credential?.environment!==body.mode||!credential?.binarySecurityToken||!credential?.secret||!['388:01','381:01','383:01','388:02','381:02','383:02'].every(k=>checks[k]?.passed&&checks[k]?.requestID===stored.compliance_credential?.requestID))throw new HttpError(409,'أكمل تسجيل الوحدة وفحوصات الامتثال وشهادة التشغيل المطابقة');
         const cert=await storedCredentialState(profile.local_id);
         if(cert.revoked||!cert.issuer_matches||!cert.has_certificate||!cert.has_private_key||!(Date.parse(cert.certificate_expires_at)>Date.now()))throw new HttpError(409,'الشهادة أو المفتاح أو إعداد SDK غير جاهز');
-        const acceptance = complianceAcceptance();
+        const acceptance = await acceptanceForCurrentIssuer();
         if(acceptance.pending > 0)throw new HttpError(409,`اختبارات القبول غير مكتملة: ${acceptance.pending} معلق`);
         const {checkOfficialSdkConfiguration,getOfficialSdkRuntime}=await import('./zatca/runtime-sdk.js');
         try{await getOfficialSdkRuntime();if(process.env.ZATCA_SDK_COMMAND_CONFIG)await checkOfficialSdkConfiguration();}catch(error){throw new HttpError(409,'إعداد SDK غير جاهز: '+error.message);}
@@ -901,7 +901,7 @@ export function createApp({ dbFile, licensePath, tls, complianceIssuance = null,
       retries:db.prepare("SELECT COUNT(*) n FROM regulatory_queue WHERE state='retry'").get().n,
       uncertain:db.prepare("SELECT COUNT(*) n FROM regulatory_queue WHERE state='sending'").get().n,
       blocked:counts.blocked||0,
-      acceptance:complianceAcceptance(),
+      acceptance:await acceptanceForCurrentIssuer(),
       csr_generated:Boolean(csrPem),
       csr_regeneration_required:!hasIssuedCertificate(issuer, stored) && csrNeedsRegeneration(csrPem, savedBusinessActivity(company)),
       csr_pem:csrPem||null,
@@ -909,7 +909,7 @@ export function createApp({ dbFile, licensePath, tls, complianceIssuance = null,
       remaining:['تسجيل هوية EGS الرسمية والتحقق من قواعد الهيئة','إنشاء CSR وتهيئة الشهادة عبر مسار آمن','تشغيل اختبارات القبول الستة عشر وإرفاق أدلتها','اعتماد متطلبات الهيئة قبل تفعيل أي بيئة خارج التطوير'],
     };
   },{owner:true});
-  route('GET','/api/compliance/acceptance',()=>complianceAcceptance(),{owner:true});
+  route('GET','/api/compliance/acceptance',acceptanceForCurrentIssuer,{owner:true});
   route('GET','/api/compliance/lists/:kind',({params,query})=>complianceList(db,params.kind,query),{owner:true});
   route('GET','/api/compliance/audit',()=>db.prepare('SELECT id,actor_id,event,entity_type,entity_id,hash,created_at FROM audit_events ORDER BY id DESC').all(),{owner:true});
   route('GET','/api/invoices/:id/xml',({params})=>{const d=db.prepare("SELECT d.content FROM invoice_documents d JOIN invoices i ON i.id=d.invoice_id WHERE d.invoice_id=? AND i.status='issued' AND d.kind IN ('signed_xml','cleared_xml') ORDER BY CASE d.kind WHEN 'cleared_xml' THEN 0 ELSE 1 END LIMIT 1").get(params.id);need(d,'لا يوجد XML نهائي مؤرشف لهذا المستند');return {content:d.content};},{accountant:true});
@@ -1031,6 +1031,12 @@ route('POST','/api/compliance/certificate/migrate',async()=>{
 
   // Onboarding credentials remain in the issuer-bound DPAPI store.
   const onboardingEnvironment=()=>['simulation','production','sandbox'].includes(releaseEnvironment)?releaseEnvironment:complianceValue('onboarding_environment')||'simulation';
+  async function acceptanceForCurrentIssuer(){
+    const profile=issuerProfile();
+    const stored=profile && await complianceSecretStore?.load();
+    const credential=stored?.issuer_id===profile?.local_id ? stored?.compliance_credential : null;
+    return complianceAcceptance({ db, credential, environment:onboardingEnvironment() });
+  }
   const onboardingKey=path.resolve(dbFile);
   const onboardingBusy=()=>onboardingOperations.has(onboardingKey);
   async function onboardingExclusive(fn){
@@ -1522,7 +1528,7 @@ route('POST','/api/compliance/certificate/migrate',async()=>{
     // Step 6 is complete if compliance CSID exists (proves OTP was used successfully)
     const otpData = complianceCsid ? {status: 'verified'} : (user ? (otpMemoryStore.get(user.id) ? {status: 'entered'} : {status: 'not_entered'}) : {status: 'unknown'});
     const complianceChecks = db.prepare("SELECT value FROM compliance_state WHERE key='onboarding_checks'").get()?.value;
-    const acceptance=complianceAcceptance();
+    const acceptance=await acceptanceForCurrentIssuer();
     const mode = getSetting(db,'compliance').mode;
     const onboardingEnvRow = db.prepare("SELECT value FROM compliance_state WHERE key='onboarding_environment'").get();
     const onboardingEnvExplicit = Boolean(onboardingEnvRow);
@@ -1838,8 +1844,8 @@ const environment = await getOnboardingEnvironment(db, releaseEnvironment);
       // Check each document - pass key for resume capability (loads pre-signed from saved batch)
       // Skip documents that already passed for the current compliance credential
       const currentChecks = JSON.parse(complianceValue('onboarding_checks') || '{}');
-      const complianceCsidRow = db.prepare("SELECT value FROM compliance_state WHERE key='csid_compliance'").get()?.value;
-      const complianceRequestID = complianceCsidRow ? JSON.parse(complianceCsidRow).requestID : null;
+      const storedCredentials = await complianceSecretStore.load();
+      const complianceRequestID = storedCredentials.compliance_credential?.requestID;
       const checkResults = [];
       for (const doc of samples.documents) {
         const existing = currentChecks[doc.key];
@@ -1936,7 +1942,7 @@ const environment = await getOnboardingEnvironment(db, releaseEnvironment);
       validateIdentity,
       issuerProfile,
       complianceValue,
-      complianceAcceptance,
+      complianceAcceptance: acceptanceForCurrentIssuer,
       getOfficialSdkRuntime,
       checkOfficialSdkConfiguration
     });
