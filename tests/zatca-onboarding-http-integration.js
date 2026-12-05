@@ -21,6 +21,8 @@ if (process.platform !== 'win32') {
   let baseUrl;
   let cookies;
 
+const testEnvironment = process.env.AL_MUHTARIZ_TEST_PRODUCTION === '1' ? 'production' : 'simulation';
+
 async function setup() {
   testDir = await fs.mkdtemp(path.join(os.tmpdir(), 'almuhtariz-onboarding-http-test-'));
   const testDbFile = path.join(testDir, 'test-onboarding.db');
@@ -32,7 +34,7 @@ async function setup() {
     dbFile: testDbFile,
     licensePath: path.join(path.dirname(testDbFile), '..', 'almuhtariz-accounting', 'license.json'),
     complianceSecretStore,
-    releaseEnvironment: 'simulation'
+    releaseEnvironment: testEnvironment
   });
   server = s;
 
@@ -115,7 +117,7 @@ async function setup() {
   const envRes = await fetch(`${baseUrl}/api/compliance/flow/environment`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', Cookie: cookies },
-    body: JSON.stringify({ mode: 'simulation' }),
+    body: JSON.stringify({ mode: testEnvironment }),
   });
   if (envRes.status !== 200) {
     const err = await envRes.json();
@@ -249,9 +251,11 @@ const ZATCA_BASES = {
 };
 
 let mockFetchResponses = [];
+let lastMockRequest;
 let mockFetchIndex = 0;
 
 function setupMockFetch(responses) {
+  lastMockRequest = undefined;
   mockFetchResponses = responses;
   mockFetchIndex = 0;
   globalThis.fetch = async (url, options) => {
@@ -262,6 +266,7 @@ function setupMockFetch(responses) {
     if (mockFetchIndex >= mockFetchResponses.length) {
       throw new Error('No more mock responses configured');
     }
+    lastMockRequest = { url, options };
     const response = mockFetchResponses[mockFetchIndex++];
     return response;
   };
@@ -547,7 +552,17 @@ async function runIntegrationTest() {
     res = await postJson(`${baseUrl}/api/compliance/production/request`, {});
     restoreFetch();
     assert.equal(res.status, 200, `Expected 200, got ${res.status}: ${JSON.stringify(res.data)}`);
-    assert.ok(res.data.csid, 'Should return production CSID');
+    assert.equal(res.data.csid?.environment, testEnvironment);
+    assert.equal(lastMockRequest?.url, ZATCA_BASES[testEnvironment] + '/production/csids');
+    assert.equal(lastMockRequest.options.method, 'POST');
+    assert.equal(lastMockRequest.options.headers['Accept-Version'], 'V2');
+    const auth = await complianceSecretStore.load();
+    const current = auth.compliance_credential;
+    assert.equal(lastMockRequest.options.headers.Authorization,
+      'Basic ' + Buffer.from(current.binarySecurityToken + ':' + current.secret).toString('base64'));
+    assert.deepEqual(JSON.parse(lastMockRequest.options.body), { compliance_request_id: current.requestID });
+    assert.equal(auth.production_credential.environment, testEnvironment);
+    assert.equal(String(auth.production_credential.requestID), '67890');
     console.log('✓ Production certificate requested successfully, CSID:', res.data.csid.csid);
 
     // Step 9: Verify flow status advanced
