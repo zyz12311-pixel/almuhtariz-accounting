@@ -245,17 +245,15 @@ function publicKeyToSpki(eccPublicBlob) {
   const y = keyBytes.slice(32, 64);
   const publicKeyPoint = Buffer.concat([Buffer.from([0x04]), x, y]);
   
-  // Determine curve: try secp256k1 first for magic 0x31534345, fall back to P-256 if invalid
+  // Determine curve: try secp256k1 first for P-256 magic numbers, fall back to P-256 if invalid
   const oidEcPublicKey = Buffer.from([0x06, 0x07, 0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x02, 0x01]);
   const secp256k1Oid = Buffer.from([0x06, 0x05, 0x2B, 0x81, 0x04, 0x00, 0x0A]);
   const p256Oid = Buffer.from([0x06, 0x08, 0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x03, 0x01, 0x07]);
   
-  const publicKeyPointEncoded = encodeBitString(publicKeyPoint);
-  
-  // For magic 0x31534345 (ECS1), try secp256k1 first; if coordinates are invalid, fall back to P-256
-  // This handles Microsoft Software KSP which generates P-256 keys even when asked for secp256k1
+  // Magic numbers: 0x314B4345 = "ECK1" = P-256 ECDH, 0x31534345 = "ECS1" = P-256 ECDSA
+  // Both are P-256 variants. Try secp256k1 first in case KSP stored secp256k1 with P-256 magic.
   let curveOid = p256Oid;
-  if (magic === 0x31534345) {
+  if (magic === 0x31534345 || magic === 0x314B4345) {
     const secp256k1Spki = encodeSequence([
       encodeSequence([Buffer.from([0x06, 0x07, 0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x02, 0x01]), secp256k1Oid]),
       encodeBitString(Buffer.concat([Buffer.from([0x04]), Buffer.from(keyBytes.slice(0, 32)), Buffer.from(keyBytes.slice(32, 64))]))
@@ -267,8 +265,6 @@ function publicKeyToSpki(eccPublicBlob) {
     } catch {
       curveOid = p256Oid;
     }
-  } else if (magic === 0x314B4345) {
-    curveOid = p256Oid;
   }
   
   const algorithmIdentifier = encodeSequence([Buffer.from([0x06, 0x07, 0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x02, 0x01]), curveOid]);
@@ -363,14 +359,15 @@ function detectCurveFromBlob(eccPublicBlob) {
   const view = new DataView(eccPublicBlob.buffer, eccPublicBlob.byteOffset, eccPublicBlob.byteLength);
   const magic = view.getUint32(0, true);
   const keyBytes = eccPublicBlob.slice(8);
-  if (keyBytes.length !== 64) return 'P-256';
+  if (keyBytes.length !== 64) return 'Unknown';
   
-  const secp256k1Oid = Buffer.from([0x06, 0x05, 0x2B, 0x81, 0x04, 0x00, 0x0A]);
-  const p256Oid = Buffer.from([0x06, 0x08, 0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x03, 0x01, 0x07]);
+  // Magic numbers:
+  // 0x314B4345 = "ECK1" = BCRYPT_ECDH_PUBLIC_P256_MAGIC (P-256 ECDH)
+  // 0x31534345 = "ECS1" = BCRYPT_ECDSA_PUBLIC_P256_MAGIC (P-256 ECDSA)
+  // Both are P-256 variants. secp256k1 uses the same blob format but different curve.
   
-  if (magic === 0x31534345) {
-    // For magic 0x31534345 (ECS1), try secp256k1 first; fall back to P-256 if coordinates are invalid
-    // This handles Microsoft Software KSP which generates P-256 keys even when asked for secp256k1
+  if (magic === 0x31534345 || magic === 0x314B4345) {
+    // P-256 magic - try secp256k1 first (in case KSP stored secp256k1 with P-256 magic)
     const secp256k1Spki = encodeSequence([
       encodeSequence([Buffer.from([0x06, 0x07, 0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x02, 0x01]), Buffer.from([0x06, 0x05, 0x2B, 0x81, 0x04, 0x00, 0x0A])]),
       encodeBitString(Buffer.concat([Buffer.from([0x04]), Buffer.from(keyBytes.slice(0, 32)), Buffer.from(keyBytes.slice(32, 64))]))
@@ -383,7 +380,7 @@ function detectCurveFromBlob(eccPublicBlob) {
       return 'P-256';
     }
   }
-  return 'P-256';
+  return 'Unknown';
 }
 
 export async function getKeyMetadata(keyName) {
