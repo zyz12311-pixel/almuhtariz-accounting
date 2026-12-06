@@ -1,6 +1,6 @@
 import { createHash, createPrivateKey, createPublicKey, sign, verify } from 'node:crypto';
 import * as asn1js from 'asn1js';
-import { sign as kspSign, getPublicKeySpki as kspGetPublicKeySpki, WindowsKspError } from './windows-ksp.js';
+import { sign as kspSign, getPublicKeySpki as getPublicKeySpki, WindowsKspError } from './windows-ksp.js';
 
 const OID = {
   country: '2.5.4.6',
@@ -284,7 +284,7 @@ export async function createZatcaCsrWithKsp({ keyName, config }) {
   
   let publicKeyDer;
   try {
-    publicKeyDer = await kspGetPublicKeySpki(keyName);
+    publicKeyDer = await getPublicKeySpki(keyName);
   } catch (error) {
     if (error instanceof WindowsKspError) {
       throw new Error(`فشل الحصول على المفتاح العام من الوحدة الأمنية: ${error.message}`);

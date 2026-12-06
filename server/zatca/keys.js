@@ -117,34 +117,60 @@ export async function generateAndStoreIssuerKey(store, issuerId) {
 
 export async function generateAndStoreRenewalKey(store,issuerId){
   if(!store||typeof store.has!=='function'||typeof store.load!=='function'||typeof store.save!=='function'){
-    throw new TypeError('مخزن مفاتيح وحدة الإصدار غير جاهز');
+    throw new TypeError('store not ready');
   }
   if(!/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(issuerId||'')){
-    throw new TypeError('معرّف ملف وحدة الإصدار غير صالح');
+    throw new TypeError('invalid issuer id');
   }
-  if(activeStores.has(store))throw new IssuerKeyConflict('يجري توليد مفتاح لهذه الوحدة؛ انتظر انتهاء العملية');
+  if(activeStores.has(store))throw new IssuerKeyConflict('key generation in progress');
   activeStores.add(store);
   try{
     const existing=store.has()?await store.load():null;
-    if(!existing||existing.issuer_id!==issuerId||!existing.private_key_pem){
-      throw new IssuerKeyConflict('مفتاح الوحدة الحالي غير موجود؛ لا يمكن توليد مفتاح تجديد');
+    if(!existing||existing.issuer_id!==issuerId||(!existing.key_id&&!existing.private_key_pem)){
+      throw new IssuerKeyConflict('issuer key not found');
     }
-    const pair=generateKeyPairSync('ec',{
-      namedCurve:'secp256k1',
-      privateKeyEncoding:{type:'pkcs8',format:'pem'},
-      publicKeyEncoding:{type:'spki',format:'der'},
-    });
-    const generatedAt=new Date().toISOString();
-    const details=publicKeyDetails(pair.privateKey);
-    if(!Buffer.from(pair.publicKey).equals(Buffer.from(details.publicKey,'base64'))){
-      throw new Error('لم تتطابق مفاتيح ECDSA التي أُنشئت');
-    }
-    await store.save({
+    const keyName = 'Almuhtariz-Renewal-' + issuerId;
+    const generatedAt = new Date().toISOString();
+    const saveData = {
       ...existing,
-      renewal_key_pem:pair.privateKey,
-      renewal_key_generated_at:generatedAt,
-    });
-    return{fingerprint:details.fingerprint,generated_at:generatedAt,algorithm:'ECDSA-secp256k1-SHA256'};
+      renewal_key_generated_at: generatedAt,
+    };
+    let keyMetadata;
+    try {
+      await generateKey(keyName);
+      keyMetadata = await getKeyMetadata(keyName);
+    } catch (error) {
+      if (!(error instanceof WindowsKspError)) throw error;
+    }
+    if (keyMetadata && (keyMetadata.keyCurve === 'secp256k1' || process.env.ZATCA_KSP_CURVE === 'secp256k1')) {
+      saveData.renewal_key_id = keyName;
+      saveData.renewal_key_provider = keyMetadata.keyProvider;
+      saveData.renewal_key_algorithm = keyMetadata.keyAlgorithm;
+      saveData.renewal_key_curve = 'secp256k1';
+      saveData.renewal_public_key_pem = keyMetadata.publicKeyPem;
+      saveData.renewal_key_fingerprint = keyMetadata.fingerprint;
+    } else {
+      if (keyMetadata) {
+        try { await deleteKey(keyName); } catch {}
+      }
+      const pair=generateKeyPairSync('ec',{
+        namedCurve:'secp256k1',
+        privateKeyEncoding:{type:'pkcs8',format:'pem'},
+        publicKeyEncoding:{type:'spki',format:'der'},
+      });
+      const details=publicKeyDetails(pair.privateKey);
+      if(!Buffer.from(pair.publicKey).equals(Buffer.from(details.publicKey,'base64'))){
+        throw new Error('ECDSA key mismatch');
+      }
+      saveData.renewal_key_pem=pair.privateKey;
+      saveData.renewal_key_fingerprint=details.fingerprint;
+      saveData.renewal_key_provider='Software';
+      saveData.renewal_key_algorithm='ECDSA';
+      saveData.renewal_key_curve='secp256k1';
+      saveData.renewal_public_key_pem='-----BEGIN PUBLIC KEY-----\n'+details.publicKey.match(/.{1,64}/g).join('\n')+'\n-----END PUBLIC KEY-----\n';
+    }
+    await store.save(saveData);
+    return{fingerprint: saveData.renewal_key_fingerprint,generated_at:generatedAt,algorithm:'ECDSA-secp256k1-SHA256'};
   }finally{
     activeStores.delete(store);
   }

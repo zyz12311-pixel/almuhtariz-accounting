@@ -1008,11 +1008,22 @@ export function createApp({ dbFile, licensePath, tls, complianceIssuance = null,
     if(!complianceSecretStore.has())throw new HttpError(409,'ولّد مفتاح الوحدة داخل مخزن DPAPI قبل تثبيت الشهادة');
     const stored=await complianceSecretStore.load();
     if(stored.issuer_id!==profile.local_id)throw new HttpError(409,'مخزن المفتاح لا يطابق هوية هذه الوحدة');
-    if(typeof stored.private_key_pem!=='string'||!stored.private_key_pem)throw new HttpError(409,'لا يوجد مفتاح خاص مولّد في مخزن الوحدة');
-    if(stored.certificate_pem&&stored.certificate_pem!==pem)throw new HttpError(409,'يوجد certificate مختلف؛ لا يمكن استبداله عبر هذا المسار');
-    const privatePublic=crypto.createPublicKey(loadEcdsaPrivateKey(stored.private_key_pem).nodeKey).export({format:'der',type:'spki'});
-    const certificatePublic=certificate.publicKey.export({format:'der',type:'spki'});
-    if(!privatePublic.equals(certificatePublic))throw new HttpError(400,'الشهادة لا تطابق المفتاح المولّد لهذه الوحدة');
+    // Support both KSP-backed keys (key_id) and exportable keys (private_key_pem)
+    if(stored.key_id){
+      // KSP-backed key - verify certificate matches KSP key
+      const { getPublicKeySpki } = await import('./zatca/windows-ksp.js');
+      const pubKeySpki = await getPublicKeySpki(stored.key_id);
+      const privatePublic = Buffer.from(pubKeySpki, 'base64');
+      const certificatePublic = certificate.publicKey.export({format:'der',type:'spki'});
+      if(!privatePublic.equals(certificatePublic))throw new HttpError(400,'Cert mismatch');
+    } else if (typeof stored.private_key_pem === 'string' && stored.private_key_pem) {
+      if(stored.certificate_pem&&stored.certificate_pem!==pem)throw new HttpError(409,'Cert exists');
+      const privatePublic=crypto.createPublicKey(loadEcdsaPrivateKey(stored.private_key_pem).nodeKey).export({format:'der',type:'spki'});
+      const certificatePublic=certificate.publicKey.export({format:'der',type:'spki'});
+      if(!privatePublic.equals(certificatePublic))throw new HttpError(400,'Cert mismatch');
+    } else {
+      throw new HttpError(409,'No key material');
+    }
     await complianceSecretStore.save({...stored,certificate_pem:pem});
     return {ok:true,configured:true};
   },{owner:true,external:true});
@@ -1112,17 +1123,28 @@ route('POST','/api/compliance/certificate/migrate',async()=>{
     // For renewal, verify against the NEW renewal key and atomically replace private_key_pem
     let newStored;
     if (renewal) {
-      if (!stored.renewal_key_pem) throw new HttpError(409, 'مفتاح التجديد غير موجود في المخزن');
-      const renewalPub = crypto.createPublicKey(loadEcdsaPrivateKey(stored.renewal_key_pem).nodeKey).export({format:'der',type:'spki'});
+      // Support both KSP-backed renewal keys (renewal_key_id) and exportable keys (renewal_key_pem)
+      let renewalPub;
+      if (stored.renewal_key_id) {
+        const { getPublicKeySpki } = await import('./zatca/windows-ksp.js');
+        const pubKeySpki = await getPublicKeySpki(stored.renewal_key_id);
+        renewalPub = Buffer.from(pubKeySpki, 'base64');
+      } else if (stored.renewal_key_pem) {
+        renewalPub = crypto.createPublicKey(loadEcdsaPrivateKey(stored.renewal_key_pem).nodeKey).export({format:'der',type:'spki'});
+      } else {
+        throw new HttpError(409, 'مفتاح التجديد غير موجود في المخزن');
+      }
       if(!renewalPub.equals(cert.publicKey.export({format:'der',type:'spki'})))throw new HttpError(409,'شهادة التجديد لا تطابق مفتاح التجديد الجديد');
       if(Date.parse(cert.validFrom)>Date.now()||Date.parse(cert.validTo)<=Date.now())throw new HttpError(409,'شهادة التجديد خارج فترة صلاحيتها');
       
-      // Atomic: replace private_key_pem with renewal_key_pem AND save certificate in single store.save()
+      // Atomic: replace private_key_pem with renewal_key and save certificate in single store.save()
       newStored = {
         ...stored,
-        private_key_pem: stored.renewal_key_pem,
+        private_key_pem: stored.renewal_key_id ? undefined : stored.renewal_key_pem,
+        key_id: stored.renewal_key_id || stored.key_id,
         key_generated_at: stored.renewal_key_generated_at,
         renewal_key_pem: undefined,
+        renewal_key_id: undefined,
         renewal_key_generated_at: undefined,
         certificate_revoked: false,
         revocation_type: null,
@@ -1394,12 +1416,18 @@ route('POST','/api/compliance/certificate/migrate',async()=>{
     // Reload stored credentials to get the renewal key
     const storedAfterKeyGen = await complianceSecretStore.load();
     
-    // Create CSR from the NEW renewal key
-    const { createZatcaCsr } = await import('./zatca/csr.js');
+    // Create CSR from the NEW renewal key (KSP or PEM)
     const company=getSetting(db,'company');
     const config=buildCsrConfig(company, profile, {});
-    const renewalKeyPem = storedAfterKeyGen.renewal_key_pem;
-    const csrResult = createZatcaCsr({ privateKeyPem: renewalKeyPem, config });
+    let csrResult;
+    if (storedAfterKeyGen.renewal_key_id) {
+      const { createZatcaCsrWithKsp } = await import('./zatca/csr.js');
+      csrResult = await createZatcaCsrWithKsp({ keyName: storedAfterKeyGen.renewal_key_id, config });
+    } else {
+      const { createZatcaCsr } = await import('./zatca/csr.js');
+      const renewalKeyPem = storedAfterKeyGen.renewal_key_pem;
+      csrResult = createZatcaCsr({ privateKeyPem: renewalKeyPem, config });
+    }
     const csr = csrResult.csrPem;
     
     const renewal={status:'pending_confirmation',requested_at:new Date().toISOString()};

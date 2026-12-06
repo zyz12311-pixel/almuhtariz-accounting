@@ -139,16 +139,28 @@ export async function handleUnknownOnboardingResult({ profile, db, complianceSec
         const pem = decoded.pem;
         const cert = decoded.certificate;
         const stored = await complianceSecretStore.load();
-        const pub = crypto.createPublicKey(stored.private_key_pem).export({ format: 'der', type: 'spki' });
-        if (pub.equals(cert.publicKey.export({ format: 'der', type: 'spki' }))) {
+        let pub;
+        if (stored.key_id) {
+          const { getPublicKeySpki } = await import('./windows-ksp.js');
+          const pubKeySpki = await getPublicKeySpki(stored.key_id);
+          pub = Buffer.from(pubKeySpki, 'base64');
+        } else if (stored.private_key_pem) {
+          pub = crypto.createPublicKey(stored.private_key_pem).export({ format: 'der', type: 'spki' });
+        } else {
+          throw new Error('No key material available');
+        }
+        const certPubKeyDer = cert.publicKey.export({ format: 'der', type: 'spki' });
+        if (pub.equals(certPubKeyDer)) {
           // Valid certificate - complete the onboarding
           const result = { ...rawResponse };
           delete result.environment;
           delete result.received_at;
           return saveNewOnboardingCredential(profile, stage, result, environment);
         }
-      } catch {}
+      } catch (error) {
+        console.error("handleUnknownOnboardingResult error:", error?.message || error);
     }
+  }
   }
   
   // No saved response - mark pending request as failed and require manual intervention
