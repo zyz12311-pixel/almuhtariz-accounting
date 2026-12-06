@@ -84,7 +84,7 @@ export async function generateAndStoreIssuerKey(store, issuerId, environment) {
       key_generated_at: generatedAt,
     };
     
-    if (keyMetadata) {
+    if (keyMetadata && keyMetadata.keyCurve === 'secp256k1') {
       saveData.key_id = keyName;
       saveData.key_provider = keyMetadata.keyProvider;
       saveData.key_algorithm = keyMetadata.keyAlgorithm;
@@ -92,9 +92,12 @@ export async function generateAndStoreIssuerKey(store, issuerId, environment) {
       saveData.public_key_pem = keyMetadata.publicKeyPem;
       saveData.key_fingerprint = keyMetadata.fingerprint;
     } else {
-      // KSP غير متاح - لا يُسمح بالانتقال الصامت إلى مفتاح قابل للتصدير في بيئة الإنتاج
+      if (keyMetadata) {
+        try { await deleteKey(keyName); } catch {}
+      }
+      // KSP مفتاحه غير secp256k1 أو غير متاح - لا يُسمح بالانتقال الصامت إلى مفتاح قابل للتصدير في بيئة الإنتاج
       if (environment === 'production') {
-        throw new Error('توليد مفتاح KSP فشل في بيئة الإنتاج ولا يُسمح بالانتقال إلى مفتاح برمجي قابل للتصدير');
+        throw new Error('مفتاح KSP غير متوافق مع secp256k1 في بيئة الإنتاج');
       }
       // Legacy format - store private key (for backward compatibility only)
       const pair = generateKeyPairSync('ec', {
