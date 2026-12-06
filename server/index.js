@@ -986,7 +986,8 @@ export function createApp({ dbFile, licensePath, tls, complianceIssuance = null,
     if(!profile.company_vat_matches)throw new HttpError(409,'الرقم الضريبي لا يطابق ملف وحدة الإصدار؛ لم يُنشأ مفتاح');
     if(legacyComplianceCredentialsExist())throw new HttpError(409,'رحّل بيانات الاعتماد القديمة أو عالجها قبل توليد مفتاح جديد');
     if(!complianceSecretStore)throw new HttpError(503,'مخزن DPAPI غير متاح على هذا الخادم؛ لم يُنشأ المفتاح');
-    const result=await generateAndStoreIssuerKey(complianceSecretStore,profile.local_id);
+    const environment=getSetting(db,'compliance').mode;
+    const result=await generateAndStoreIssuerKey(complianceSecretStore,profile.local_id,environment);
     return{generated:true,...result};
   },{owner:true,external:true});
   route('GET','/api/compliance/certificate',async()=>{
@@ -1016,6 +1017,7 @@ export function createApp({ dbFile, licensePath, tls, complianceIssuance = null,
       const privatePublic = Buffer.from(pubKeySpki, 'base64');
       const certificatePublic = certificate.publicKey.export({format:'der',type:'spki'});
       if(!privatePublic.equals(certificatePublic))throw new HttpError(400,'Cert mismatch');
+      if(stored.certificate_pem&&stored.certificate_pem!==pem)throw new HttpError(409,'Cert exists');
     } else if (typeof stored.private_key_pem === 'string' && stored.private_key_pem) {
       if(stored.certificate_pem&&stored.certificate_pem!==pem)throw new HttpError(409,'Cert exists');
       const privatePublic=crypto.createPublicKey(loadEcdsaPrivateKey(stored.private_key_pem).nodeKey).export({format:'der',type:'spki'});
@@ -1141,7 +1143,7 @@ route('POST','/api/compliance/certificate/migrate',async()=>{
       newStored = {
         ...stored,
         private_key_pem: stored.renewal_key_id ? undefined : stored.renewal_key_pem,
-        key_id: stored.renewal_key_id || stored.key_id,
+        key_id: stored.renewal_key_id ? stored.renewal_key_id : undefined,
         key_generated_at: stored.renewal_key_generated_at,
         renewal_key_pem: undefined,
         renewal_key_id: undefined,
@@ -1411,7 +1413,7 @@ route('POST','/api/compliance/certificate/migrate',async()=>{
     
     // Generate a NEW key pair for renewal
     const { generateAndStoreRenewalKey } = await import('./zatca/keys.js');
-    const renewalKeyResult = await generateAndStoreRenewalKey(complianceSecretStore, profile.local_id);
+    const renewalKeyResult = await generateAndStoreRenewalKey(complianceSecretStore, profile.local_id, environment);
     
     // Reload stored credentials to get the renewal key
     const storedAfterKeyGen = await complianceSecretStore.load();
@@ -1466,7 +1468,7 @@ route('POST','/api/compliance/certificate/migrate',async()=>{
       // External success (200 from ZATCA) but local save failed - PRESERVE renewal key
       // Mark status as save_failed so user can retry save without regenerating key
       const currentStored = await complianceSecretStore.load();
-      if (currentStored.renewal_key_pem) {
+      if (currentStored.renewal_key_pem || currentStored.renewal_key_id) {
         await complianceSecretStore.save({
           ...currentStored,
           renewal: {...currentStored.renewal, status: 'save_failed', error_at: new Date().toISOString(), error_message: saveError.message}
@@ -1879,7 +1881,9 @@ const environment = await getOnboardingEnvironment(db, releaseEnvironment);
     if(existingCsid)requireSavedCsrActivity(csrPem);
 
     // Use the shared function which handles both simulation and production
-    // Pass OTP from memory, only clear it AFTER successful ZATCA response
+    // Pass OTP from memory. Clear OTP on successful ZATCA response and on definitive
+    // authority rejections (OTP is single-use/invalid). Keep it only for unknown external
+    // results (timeout/network/5xx) where the user must verify portal state before retry.
     const otpCode = otpData.code;
     try {
       const result = await requestComplianceCsid({
@@ -1891,11 +1895,14 @@ const environment = await getOnboardingEnvironment(db, releaseEnvironment);
         releaseEnvironment,
         saveNewOnboardingCredential
       });
-      // Only clear OTP after successful ZATCA response
       otpMemoryStore.delete(user.id);
       return result;
     } catch (error) {
-      // Don't delete OTP on failure - user may need to retry
+      const errStatus = error?.httpStatus ?? error?.status;
+      const definitiveRejection = [400,401,403,409,422].includes(errStatus);
+      if (definitiveRejection) {
+        otpMemoryStore.delete(user.id);
+      }
       throw error;
     }
   }
@@ -2047,8 +2054,9 @@ const environment = await getOnboardingEnvironment(db, releaseEnvironment);
     if(!complianceSecretStore)throw new HttpError(503, 'مخزن أسرار Windows DPAPI غير مهيأ');
     const profile=issuerProfile();
     if(!profile)throw new HttpError(409, 'أنشئ ملف وحدة الإصدار المحلي أولاً');
+    const environment=getSetting(db,'compliance').mode;
     try {
-      const result = await generateAndStoreIssuerKey(complianceSecretStore, profile.local_id);
+      const result = await generateAndStoreIssuerKey(complianceSecretStore, profile.local_id, environment);
       appendAudit(db,{actor:user.id,event:'compliance.issuer_key_generated',entity_type:'issuer_key',entity_id:profile.local_id,details:{fingerprint:result.fingerprint,algorithm:result.algorithm}});
       return { fingerprint: result.fingerprint, generated_at: result.generated_at, algorithm: result.algorithm };
     } catch(error) {

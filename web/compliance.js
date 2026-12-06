@@ -376,16 +376,11 @@ export async function renderCompliance({api,shell,esc,loadSignal}){
   if (generateCsrButton) generateCsrButton.onclick = async () => {
     const result = document.querySelector('#compliance-csr-result');
     generateCsrButton.disabled = true; result.textContent = 'يجري إنشاء CSR...';
-    // Preserve OTP value before re-render
-    const otpInput = document.querySelector('#compliance-otp');
-    const otpValue = otpInput?.value || '';
     try {
       const outcome = await api('compliance/csr/generate', {method:'POST', body:{}});
       await renderCompliance({api,shell,esc});
-      // Restore OTP value after re-render
-      const newOtpInput = document.querySelector('#compliance-otp');
-      if (newOtpInput && otpValue) newOtpInput.value = otpValue;
-      document.querySelector('#compliance-csr-result').textContent = 'تم إنشاء CSR. بصمة المفتاح: ' + outcome.fingerprint;
+      const csrResult = document.querySelector('#compliance-csr-result');
+      if (csrResult) csrResult.textContent = 'تم إنشاء CSR. بصمة المفتاح: ' + outcome.fingerprint + '. إذا كان لديك رمز OTP سابق فأدخل رمزًا جديدًا بعد إنشاء CSR جديد.';
     } catch (error) { result.textContent = error.message; generateCsrButton.disabled = false; }
   };
 
@@ -394,17 +389,14 @@ export async function renderCompliance({api,shell,esc,loadSignal}){
     flowCsrGen.onclick = async () => {
       const result = document.querySelector('#flow-csr-result');
       flowCsrGen.disabled = true; result.textContent = 'يجري إنشاء CSR...';
-      // Preserve OTP value before re-render
-      const otpInput = document.querySelector('#flow-otp-code');
-      const otpValue = otpInput?.value || '';
       try {
         const outcome = await api('compliance/csr/generate', {method:'POST', body:{}});
         await renderCompliance({api,shell,esc});
-        // Restore OTP value after re-render
-        const newOtpInput = document.querySelector('#flow-otp-code');
-        if (newOtpInput && otpValue) newOtpInput.value = otpValue;
-        document.querySelector('#flow-csr-result').textContent = 'تم إنشاء CSR. بصمة المفتاح: ' + outcome.fingerprint;
-        document.querySelector('#flow-csr-result').className = 'hint success';
+        const csrResult = document.querySelector('#flow-csr-result');
+        if (csrResult) {
+          csrResult.textContent = 'تم إنشاء CSR. بصمة المفتاح: ' + outcome.fingerprint + '. إذا كان لديك رمز OTP سابق فأدخل رمزًا جديدًا بعد إنشاء CSR جديد.';
+          csrResult.className = 'hint success';
+        }
       } catch (error) {
         result.textContent = error.message;
         result.className = 'hint error';

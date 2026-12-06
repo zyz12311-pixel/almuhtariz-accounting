@@ -50,7 +50,7 @@ export async function getIssuerKeyStatus(store, issuerId) {
   return { available: true, configured: false, state: 'missing', fingerprint: null, generated_at: null };
 }
 
-export async function generateAndStoreIssuerKey(store, issuerId) {
+export async function generateAndStoreIssuerKey(store, issuerId, environment) {
   if (!store || typeof store.has !== 'function' || typeof store.load !== 'function' || typeof store.save !== 'function') {
     throw new TypeError('مخزن مفاتيح وحدة الإصدار غير جاهز');
   }
@@ -92,6 +92,10 @@ export async function generateAndStoreIssuerKey(store, issuerId) {
       saveData.public_key_pem = keyMetadata.publicKeyPem;
       saveData.key_fingerprint = keyMetadata.fingerprint;
     } else {
+      // KSP غير متاح - لا يُسمح بالانتقال الصامت إلى مفتاح قابل للتصدير في بيئة الإنتاج
+      if (environment === 'production') {
+        throw new Error('توليد مفتاح KSP فشل في بيئة الإنتاج ولا يُسمح بالانتقال إلى مفتاح برمجي قابل للتصدير');
+      }
       // Legacy format - store private key (for backward compatibility only)
       const pair = generateKeyPairSync('ec', {
         namedCurve: 'secp256k1',
@@ -115,7 +119,7 @@ export async function generateAndStoreIssuerKey(store, issuerId) {
   }
 }
 
-export async function generateAndStoreRenewalKey(store,issuerId){
+export async function generateAndStoreRenewalKey(store,issuerId,environment){
   if(!store||typeof store.has!=='function'||typeof store.load!=='function'||typeof store.save!=='function'){
     throw new TypeError('store not ready');
   }
@@ -142,7 +146,7 @@ export async function generateAndStoreRenewalKey(store,issuerId){
     } catch (error) {
       if (!(error instanceof WindowsKspError)) throw error;
     }
-    if (keyMetadata && (keyMetadata.keyCurve === 'secp256k1' || process.env.ZATCA_KSP_CURVE === 'secp256k1')) {
+    if (keyMetadata && keyMetadata.keyCurve === 'secp256k1') {
       saveData.renewal_key_id = keyName;
       saveData.renewal_key_provider = keyMetadata.keyProvider;
       saveData.renewal_key_algorithm = keyMetadata.keyAlgorithm;
@@ -152,6 +156,10 @@ export async function generateAndStoreRenewalKey(store,issuerId){
     } else {
       if (keyMetadata) {
         try { await deleteKey(keyName); } catch {}
+      }
+      // KSP مفتاحه غير secp256k1 أو غير متاح - لا يُسمح بالانتقال الصامت إلى PEM في الإنتاج
+      if (environment === 'production') {
+        throw new Error('مفتاح التجديد من KSP غير متوافق مع secp256k1 في بيئة الإنتاج');
       }
       const pair=generateKeyPairSync('ec',{
         namedCurve:'secp256k1',

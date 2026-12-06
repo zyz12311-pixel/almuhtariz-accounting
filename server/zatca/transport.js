@@ -62,7 +62,7 @@ export function createTransport({environment='simulation',binarySecurityToken,se
    async submit({operation,uuid,invoiceHash,xml,officialValidation}){
      if(!['reporting','clearance'].includes(operation))throw Error('نوع الإرسال غير صالح');
      if(!officialValidation?.passed||officialValidation.xmlSha256!==await sha256(xml))throw Error('يجب التحقق الرسمي من نفس XML الموقّع قبل الإرسال');
-     const headers={'Content-Type':'application/json','Accept':'application/json','Accept-Language':'en','Accept-Version':'V2','Authorization':'Basic '+Buffer.from(binarySecurityToken+':'+secret).toString('base64')};if(operation==='clearance')headers['Clearance-Status']='1';
+      const headers={'Content-Type':'application/json','Accept':'application/json','Accept-Language':'en','Accept-Version':'V2','Authorization':'Basic '+Buffer.from(binarySecurityToken+':'+secret).toString('base64')};if(operation==='clearance')headers['Clearance-Status']='1';if(environment==='sandbox'&&operation==='reporting')headers['Clearance-Status']='1';
      let response;try{response=await fetchImpl(base+'/invoices/'+operation+'/single',{method:'POST',headers,body:JSON.stringify({uuid,invoiceHash,invoice:Buffer.from(xml,'utf8').toString('base64')}),signal:AbortSignal.timeout(30000)});}catch(error){
       const timeout=error.name==='TimeoutError'||error.cause?.name==='TimeoutError'||error.code==='ETIMEDOUT';
       const entry=safeLogEntry(environment,operation,null,'retry',error.code||error.name,timeout?'انتهت مهلة الاتصال بالهيئة':'انقطع الاتصال بالهيئة');
