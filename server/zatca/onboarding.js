@@ -8,6 +8,7 @@ import { signWithOfficialSdk } from './runtime-sdk.js';
 import { validateWithOfficialSdk } from './runtime-sdk.js';
 import { getOfficialSdkRuntime, checkOfficialSdkConfiguration } from './runtime-sdk.js';
 import { decodeZatcaCertificate, computeCsrFingerprint } from './node-crypto.js';
+import { getPublicKeySpki } from './windows-ksp.js';
 
 export async function getOnboardingEnvironment(db, releaseEnvironment) {
   return ['simulation', 'production', 'sandbox'].includes(releaseEnvironment)
@@ -279,7 +280,8 @@ export async function resumeOnboarding({ profile, db, complianceSecretStore, rel
   const stored = await complianceSecretStore.load();
   const credentials = stored.compliance_credential;
 
-  if (!stored.private_key_pem || !stored.certificate_pem) {
+  // Accept both KSP-backed keys (key_id) and exportable keys (private_key_pem)
+  if ((!stored.key_id && !stored.private_key_pem) || !stored.certificate_pem) {
     throw new Error('مفتاح أو شهادة وحدة الإصدار مفقودان؛ لا يمكن استئناف التسجيل');
   }
 
@@ -386,9 +388,10 @@ export async function handleZatca409Error(error, stage, { profile, db, complianc
         // For first cert, we may not have stored private key yet - try to use stored private key if available
         const stored = await complianceSecretStore.load();
         if (stored.key_id) {
-          const pub = await kspGetPublicKeySpki(stored.key_id);
-          const storedPubKey = crypto.createPublicKey({ key: Buffer.from(pub, 'base64'), format: 'der', type: 'spki' });
-          if (!storedPubKey.equals(cert.publicKey.export({ format: 'der', type: 'spki' }))) {
+          const pubKeySpki = await getPublicKeySpki(stored.key_id);
+          const storedPubKeyDer = Buffer.from(pubKeySpki, 'base64');
+          const certPubKeyDer = cert.publicKey.export({ format: 'der', type: 'spki' });
+          if (!storedPubKeyDer.equals(certPubKeyDer)) {
             throw new Error('الشهادة المستعادة لا تطابق مفتاح وحدة الإصدار');
           }
         } else if (stored.private_key_pem) {
@@ -436,22 +439,25 @@ export async function handleZatca409Error(error, stage, { profile, db, complianc
       }
       throw new Error('استجابة ZATCA الخام للإنتاج مفقودة؛ لا يمكن استئناف تسجيل الإنتاج');
     }
-    if (rawResponse?.requestID && rawResponse.requestID !== credentials.requestID) {
+      if (rawResponse?.requestID && rawResponse.requestID !== credentials.requestID) {
       const decoded = decodeZatcaCertificate(rawResponse.binarySecurityToken);
       const pem = decoded.pem;
       const cert = decoded.certificate;
       // Use key_id for KSP or private_key_pem for legacy keys
-      let pub;
+      let certPubKeyDer = cert.publicKey.export({ format: 'der', type: 'spki' });
+      let storedPubKeyDer;
       if (stored.key_id) {
-        const pubKeySpki = await kspGetPublicKeySpki(stored.key_id);
-        pub = Buffer.from(pubKeySpki, 'base64');
+        const pubKeySpki = await getPublicKeySpki(stored.key_id);
+        const pubKeyDer = Buffer.from(pubKeySpki, 'base64');
+        // Convert to SPKI DER format for comparison
+        const pubKeyObj = crypto.createPublicKey({ key: pubKeyDer, format: 'der', type: 'spki' });
+        storedPubKeyDer = pubKeyObj.export({ format: 'der', type: 'spki' });
       } else if (stored.private_key_pem) {
-        pub = crypto.createPublicKey(stored.private_key_pem).export({ format: 'der', type: 'spki' });
+        storedPubKeyDer = crypto.createPublicKey(stored.private_key_pem).export({ format: 'der', type: 'spki' });
       } else {
         throw new Error('لا يمكن التحقق من مطابقة المفتاح: لا يوجد مفتاح مخزن');
       }
-      const storedPubKey = crypto.createPublicKey({ key: Buffer.from(pub, 'base64'), format: 'der', type: 'spki' });
-      if (!storedPubKey.equals(cert.publicKey.export({ format: 'der', type: 'spki' }))) {
+      if (!storedPubKeyDer.equals(certPubKeyDer)) {
         throw new Error('شهادة الإنتاج المستعادة لا تطابق مفتاح وحدة الإصدار');
       }
       const metadata = { csid: String(rawResponse.requestID), status: 'active', requested_at: rawResponse.received_at, environment: rawResponse.environment };

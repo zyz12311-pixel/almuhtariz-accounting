@@ -1050,8 +1050,20 @@ route('POST','/api/compliance/certificate/migrate',async()=>{
     onboardingOperations.add(onboardingKey);try{return await fn();}finally{onboardingOperations.delete(onboardingKey);}
   }
   const sandboxCertificateMismatch='أعادت Sandbox شهادة تشغيل بمفتاح عام مختلف عن مفتاح الوحدة. رفض المحترز حفظها.';
-  function matchesOnboardingKey(stored, certificate){
-    const pub=crypto.createPublicKey(loadEcdsaPrivateKey(stored.private_key_pem).nodeKey).export({format:'der',type:'spki'});
+  async function matchesOnboardingKey(stored, certificate){
+    // Support both KSP-backed keys (key_id) and exportable keys (private_key_pem)
+    let pub;
+    if (stored.key_id) {
+      // Use KSP to get public key
+      const { getPublicKeySpki } = await import('./zatca/windows-ksp.js');
+      const pubKeySpki = await getPublicKeySpki(stored.key_id);
+      pub = Buffer.from(pubKeySpki, 'base64');
+    } else if (stored.private_key_pem) {
+      const privateKey = loadEcdsaPrivateKey(stored.private_key_pem);
+      pub = crypto.createPublicKey(privateKey.nodeKey).export({format:'der',type:'spki'});
+    } else {
+      throw new Error('No key material available for certificate matching');
+    }
     return pub.equals(certificate.publicKey.export({format:'der',type:'spki'}));
   }
   async function saveNewOnboardingCredential(profile,stage,result,environment){
@@ -1120,7 +1132,7 @@ route('POST','/api/compliance/certificate/migrate',async()=>{
         ['production_credential']: {binarySecurityToken: result.binarySecurityToken, secret: result.secret, requestID: result.requestID, environment}
       };
     } else {
-      if(!matchesOnboardingKey(stored,cert)){
+      if(!await matchesOnboardingKey(stored,cert)){
         const message=environment==='sandbox' && stage==='production'
           ? sandboxCertificateMismatch : 'الشهادة المستلمة لا تطابق مفتاح الوحدة';
         throw new HttpError(409,message);
@@ -1673,7 +1685,7 @@ route('POST','/api/compliance/certificate/migrate',async()=>{
           storedCreds.issuer_id===issuer?.local_id && raw.binarySecurityToken){
         try {
           const {certificate}=decodeZatcaCertificate(raw.binarySecurityToken);
-          if(!matchesOnboardingKey(storedCreds,certificate))productionRejection=sandboxCertificateMismatch;
+          if(!await matchesOnboardingKey(storedCreds,certificate))productionRejection=sandboxCertificateMismatch;
         } catch {
           // An unreadable response cannot establish a key mismatch.
         }
@@ -1839,18 +1851,25 @@ const environment = await getOnboardingEnvironment(db, releaseEnvironment);
     if(existingCsid)requireSavedCsrActivity(csrPem);
 
     // Use the shared function which handles both simulation and production
-    // Pass OTP from memory, then clear it after use (ZATCA validates it)
+    // Pass OTP from memory, only clear it AFTER successful ZATCA response
     const otpCode = otpData.code;
-    otpMemoryStore.delete(user.id); // Clear after use - ZATCA validates during request
-    return requestComplianceCsid({
-      profile,
-      otp: otpCode,
-      csrPem,
-      db,
-      complianceSecretStore,
-      releaseEnvironment,
-      saveNewOnboardingCredential
-    });
+    try {
+      const result = await requestComplianceCsid({
+        profile,
+        otp: otpCode,
+        csrPem,
+        db,
+        complianceSecretStore,
+        releaseEnvironment,
+        saveNewOnboardingCredential
+      });
+      // Only clear OTP after successful ZATCA response
+      otpMemoryStore.delete(user.id);
+      return result;
+    } catch (error) {
+      // Don't delete OTP on failure - user may need to retry
+      throw error;
+    }
   }
   route('POST','/api/compliance/certificate/request',({user})=>onboardingExclusive(async()=>{
     if(user.role!=='owner')throw new HttpError(403,'للمالك فقط');
