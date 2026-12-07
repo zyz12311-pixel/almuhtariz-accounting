@@ -3,6 +3,7 @@ import {
   archiveSignedComplianceDocument,
   claimComplianceWork,
   finalizeComplianceIssue,
+  markComplianceSubmissionStarted,
   prepareComplianceIssue,
   recordComplianceCredentialStatus,
   recordClearanceAccepted,
@@ -153,9 +154,9 @@ export function createComplianceIssuance(dependencies) {
 
     const claimed = claimComplianceWork(db, Number(invoiceId), prepared.operation);
     if (prepared.operation === 'reporting') {
-      await checkCredential(db,Number(invoiceId));
       let signed;
       try {
+        await checkCredential(db,Number(invoiceId));
         signed = await signer({ invoiceXml: claimed.candidate.content, invoice: prepared.invoice, invoiceHash: prepared.hash, uuid: prepared.uuid });
         if (!signed || typeof signed.xml !== 'string' || !signed.xml || signed.invoiceHash !== prepared.hash || typeof signed.qr !== 'string' || !signed.qr) {
           throw new Error('نتيجة التوقيع لا تطابق بصمة المرشح أو لا تتضمن QR');
@@ -163,7 +164,7 @@ export function createComplianceIssuance(dependencies) {
         assertValidation(signed.xml, await validateXml(signed.xml, { operation: 'simplified-reporting', expectedPih: claimed.invoice.pih }));
         if (extractZatcaQr(signed.xml) !== signed.qr) throw new Error('رمز QR لا يطابق XML الموقع النهائي');
       } catch (error) {
-        releaseComplianceWork(db, invoiceId, { state: 'blocked', reason: error.message });
+        if (db.prepare("SELECT state FROM regulatory_queue WHERE invoice_id=?").get(invoiceId)?.state === 'sending') releaseComplianceWork(db, invoiceId, { state: 'blocked', reason: error.message });
         throw error;
       }
       try {
@@ -177,15 +178,16 @@ export function createComplianceIssuance(dependencies) {
 
     let officialValidation;
     try {
+      await checkCredential(db,Number(invoiceId));
       officialValidation = assertValidation(claimed.candidate.content, await validateXml(claimed.candidate.content, { operation: 'standard-clearance', expectedPih: claimed.invoice.pih }));
     } catch (error) {
-      releaseComplianceWork(db, invoiceId, { state: 'blocked', reason: error.message });
+      if (db.prepare("SELECT state FROM regulatory_queue WHERE invoice_id=?").get(invoiceId)?.state === 'sending') releaseComplianceWork(db, invoiceId, { state: 'blocked', reason: error.message });
       throw error;
     }
-    await checkCredential(db,Number(invoiceId));
 
     let result;
     try {
+      markComplianceSubmissionStarted(db,invoiceId);
       result = await transport.submit({
         operation: 'clearance',
         uuid: prepared.uuid,
@@ -194,12 +196,12 @@ export function createComplianceIssuance(dependencies) {
         officialValidation,
       });
     } catch (error) {
-      recordComplianceOutcome(db, invoiceId, { state: 'retry', startedAt: claimed.startedAt, reason: error.message });
+      recordComplianceOutcome(db, invoiceId, { state: 'blocked', startedAt: claimed.startedAt, reason: 'transport: '+error.message });
       throw error;
     }
     if (!result || !['accepted', 'blocked', 'retry', 'rejected'].includes(result.state)) {
       const error = new Error('نتيجة التخليص غير معروفة؛ أُوقف الإكمال الآلي');
-      recordComplianceOutcome(db, invoiceId, { state: 'rejected', startedAt: claimed.startedAt, reason: error.message });
+      recordComplianceOutcome(db, invoiceId, { state: 'blocked', startedAt: claimed.startedAt, reason: 'transport: '+error.message });
       throw error;
     }
     if (result.state !== 'accepted') {
@@ -217,23 +219,24 @@ export function createComplianceIssuance(dependencies) {
     let clearedXml;
     try {
       clearedXml = decodeClearedInvoice(result.result?.clearedInvoice);
+      db.prepare('INSERT OR IGNORE INTO clearance_response_archive(invoice_id,xml_sha256,xml,received_at) VALUES(?,?,?,?)')
+        .run(invoiceId,xmlDigest(clearedXml),clearedXml,new Date().toISOString());
+      recordClearanceAccepted(db, invoiceId, {
+        startedAt: claimed.startedAt,
+        responseCode: result.httpStatus ?? null,
+        responseSummary: responseSummary(result),
+        clearedXml,
+      });
     } catch (error) {
       recordComplianceOutcome(db, invoiceId, {
-        state: 'retry',
+        state: 'blocked',
         startedAt: claimed.startedAt,
-        reason: error.message,
+        reason: 'transport: '+error.message,
         responseCode: result.httpStatus ?? null,
         responseSummary: responseSummary(result),
       });
       throw error;
     }
-    const summary = responseSummary(result);
-    recordClearanceAccepted(db, invoiceId, {
-      startedAt: claimed.startedAt,
-      responseCode: result.httpStatus ?? null,
-      responseSummary: summary,
-      clearedXml,
-    });
     return {...await finalizeAcceptedClearance(db, invoiceId, clearedXml),...outcomeDetails(result)};
   }
 
@@ -249,60 +252,57 @@ export function createComplianceIssuance(dependencies) {
       AND (q.next_attempt_at IS NULL OR q.next_attempt_at<=?) ORDER BY i.id LIMIT ?`).all(now, limit);
     const results = [];
     for (const { invoice_id: invoiceId, issue_date, issue_time } of rows) {
-      // التحقق من مهلة 24 ساعة للفواتير المبسطة
-      if (issue_date && issue_time) {
-        const issueMs = new Date(`${issue_date}T${issue_time}+03:00`).getTime();
-        if (!Number.isNaN(issueMs) && nowMs - issueMs > 24 * 60 * 60 * 1000) {
-          // تجاوزت المهلة: احجب الفاتورة وسجل السبب
-          db.prepare("UPDATE regulatory_queue SET state='blocked', last_error=?, updated_at=? WHERE invoice_id=? AND operation='reporting'")
-            .run('تجاوزت مهلة الإبلاغ النظامية (24 ساعة) للفاتورة المبسطة', new Date().toISOString(), invoiceId);
-          db.prepare('INSERT INTO regulatory_attempts(invoice_id,started_at,finished_at,outcome,response_code,response_summary) VALUES(?,?,?,?,?,?)')
-            .run(invoiceId, new Date(issueMs).toISOString(), now, 'blocked', null, 'تجاوزت مهلة الإبلاغ النظامية (24 ساعة) للفاتورة المبسطة');
-          results.push({ id: Number(invoiceId), state: 'blocked', reason: 'تجاوزت مهلة الإبلاغ النظامية (24 ساعة)' });
-          continue;
+      const issuedAt = Date.parse(issue_date && issue_time ? issue_date+'T'+issue_time+'+03:00' : '');
+      const lateWarning = nowMs - issuedAt >= 86400000
+        ? '\u062a\u062c\u0627\u0648\u0632\u062a \u0627\u0644\u0641\u0627\u062a\u0648\u0631\u0629 \u0645\u0647\u0644\u0629 \u0627\u0644\u0625\u0628\u0644\u0627\u063a (24 \u0633\u0627\u0639\u0629)\u061b \u0631\u0627\u062c\u0639 \u0625\u062e\u0637\u0627\u0631 \u0627\u0644\u062a\u0639\u0637\u0644 \u0644\u062f\u0649 \u0627\u0644\u0647\u064a\u0626\u0629.'
+        : null;
+      try {
+        const claimed = claimComplianceWork(db, invoiceId, 'reporting');
+        await checkCredential(db,invoiceId);
+        const signed = db.prepare("SELECT content,sha256 FROM invoice_documents WHERE invoice_id=? AND kind='signed_xml'").get(invoiceId);
+        if (!signed || xmlDigest(signed.content) !== signed.sha256) {
+          releaseComplianceWork(db, invoiceId, { state: 'blocked', reason: 'ملف XML الموقع مفقود أو تغيرت بصمته' });
+          throw new Error(`ملف XML الموقع غير صالح للفواتورة ${invoiceId}`);
         }
-      }
-      const claimed = claimComplianceWork(db, invoiceId, 'reporting');
-      await checkCredential(db,invoiceId);
-      const signed = db.prepare("SELECT content,sha256 FROM invoice_documents WHERE invoice_id=? AND kind='signed_xml'").get(invoiceId);
-      if (!signed || xmlDigest(signed.content) !== signed.sha256) {
-        releaseComplianceWork(db, invoiceId, { state: 'blocked', reason: 'ملف XML الموقع مفقود أو تغيرت بصمته' });
-        throw new Error(`ملف XML الموقع غير صالح للفواتورة ${invoiceId}`);
-      }
-      let officialValidation;
-      try {
-        officialValidation = assertValidation(signed.content, await validateXml(signed.content, { operation: 'simplified-reporting', expectedPih: claimed.invoice.pih }));
-      } catch (error) {
-        releaseComplianceWork(db, invoiceId, { state: 'blocked', reason: error.message });
-        throw error;
-      }
-      let result;
-      try {
-        result = await transport.submit({
-          operation: 'reporting',
-          uuid: claimed.invoice.uuid,
-          invoiceHash: claimed.invoice.hash,
-          xml: signed.content,
-          officialValidation,
+        let officialValidation;
+        try {
+          officialValidation = assertValidation(signed.content, await validateXml(signed.content, { operation: 'simplified-reporting', expectedPih: claimed.invoice.pih }));
+        } catch (error) {
+          releaseComplianceWork(db, invoiceId, { state: 'blocked', reason: error.message });
+          throw error;
+        }
+        let result;
+        try {
+          markComplianceSubmissionStarted(db,invoiceId);
+          result = await transport.submit({
+            operation: 'reporting',
+            uuid: claimed.invoice.uuid,
+            invoiceHash: claimed.invoice.hash,
+            xml: signed.content,
+            officialValidation,
+          });
+        } catch (error) {
+          recordComplianceOutcome(db, invoiceId, { state: 'retry', startedAt: claimed.startedAt, reason: error.message, responseSummary: lateWarning || '' });
+          throw error;
+        }
+        if (!result || !['accepted', 'blocked', 'retry', 'rejected'].includes(result.state)) {
+          const error = new Error('نتيجة الإبلاغ غير معروفة؛ أُوقف الإكمال الآلي');
+          recordComplianceOutcome(db, invoiceId, { state: 'rejected', startedAt: claimed.startedAt, reason: error.message });
+          throw error;
+        }
+        if (lateWarning) result = { ...result, warnings:[...(result.warnings ?? result.result?.validationResults?.warningMessages ?? []),lateWarning] };
+        recordComplianceOutcome(db, invoiceId, {
+          state: result.state,
+          startedAt: claimed.startedAt,
+          reason: result.reason || '',
+          responseCode: result.httpStatus ?? null,
+          responseSummary: responseSummary(result),
+          retryAfter: result.retryAfter,
         });
+        results.push({ id: Number(invoiceId), state: result.state, ...outcomeDetails(result) });
       } catch (error) {
-        recordComplianceOutcome(db, invoiceId, { state: 'retry', startedAt: claimed.startedAt, reason: error.message });
-        throw error;
+        results.push({id:Number(invoiceId),state:'error',reason:error.message});
       }
-      if (!result || !['accepted', 'blocked', 'retry', 'rejected'].includes(result.state)) {
-        const error = new Error('نتيجة الإبلاغ غير معروفة؛ أُوقف الإكمال الآلي');
-        recordComplianceOutcome(db, invoiceId, { state: 'rejected', startedAt: claimed.startedAt, reason: error.message });
-        throw error;
-      }
-      recordComplianceOutcome(db, invoiceId, {
-        state: result.state,
-        startedAt: claimed.startedAt,
-        reason: result.reason || '',
-        responseCode: result.httpStatus ?? null,
-        responseSummary: responseSummary(result),
-        retryAfter: result.retryAfter,
-      });
-      results.push({ id: Number(invoiceId), state: result.state, ...outcomeDetails(result) });
     }
     return results;
   }
@@ -312,7 +312,7 @@ export function createComplianceIssuance(dependencies) {
     await checkCredential(db);
     const now=new Date().toISOString();
     const rows=db.prepare(`SELECT q.invoice_id FROM regulatory_queue q JOIN invoices i ON i.id=q.invoice_id
-      WHERE q.operation='clearance' AND q.state='retry' AND i.status='draft'
+      WHERE q.operation='clearance' AND q.state IN ('retry','accepted') AND i.status='draft'
       AND (q.next_attempt_at IS NULL OR q.next_attempt_at<=?) ORDER BY i.id LIMIT ?`).all(now,limit);
     const results=[];
     for(const {invoice_id:invoiceId} of rows){
@@ -327,5 +327,16 @@ export function createComplianceIssuance(dependencies) {
     return {clearance,reporting};
   }
 
-  return { issue, reportReady, retryClearances, processQueue };
+  async function reconcileClearance(db,id,{clearedXml,reference,userId}) {
+    const invoice = db.prepare("SELECT i.pih,i.status,q.state,q.last_error FROM invoices i JOIN regulatory_queue q ON q.invoice_id=i.id WHERE i.id=? AND q.operation='clearance'").get(id);
+    if (!invoice || invoice.status !== 'draft' || invoice.state !== 'blocked' || !invoice.last_error.startsWith('transport:')) {
+      throw new Error('This clearance does not require reconciliation');
+    }
+    assertValidation(clearedXml,await validateXml(clearedXml,{operation:'clearance-response',expectedPih:invoice.pih}));
+    recordClearanceAccepted(db,id,{startedAt:new Date().toISOString(),clearedXml,reconciliation:true,
+      responseSummary:JSON.stringify({source:'authority-clearance-reconciliation',reference,actor:userId})});
+    return finalizeAcceptedClearance(db,id,clearedXml);
+  }
+
+  return { issue, reportReady, retryClearances, processQueue, reconcileClearance };
 }

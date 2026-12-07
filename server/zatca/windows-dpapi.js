@@ -97,6 +97,10 @@ export function createWindowsDpapiStore(filePath) {
           secret: rawResponse.secret,
           requestID: rawResponse.requestID,
           environment: rawResponse.environment,
+          issuerId: rawResponse.issuerId,
+          vat: rawResponse.vat,
+          csrFingerprint: rawResponse.csrFingerprint,
+          complianceRequestId: rawResponse.complianceRequestId,
           received_at: new Date().toISOString(),
         },
       };

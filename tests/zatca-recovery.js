@@ -446,16 +446,16 @@ MIID3jCCA4SgAwIBAgITEQAAOAPF90Ajs/xcXwABAAA4AzAKBggqhkjOPQQDAjBiMRUwEwYKCZImiZPy
     const recovered = recover3(db3, { now: new Date().toISOString() });
     assert.equal(recovered, 1, 'يجب استرداد 1 عنصر من حالة sending');
 
-    // التحقق من أن الحالة تحولت إلى retry مع تسجيل محاولة
+    // التخليص المرسل دون نتيجة يبقى معلقًا للتسوية مع تسجيل محاولة
     const queueAfterRecovery = db3.prepare("SELECT state, attempts, last_error FROM regulatory_queue WHERE invoice_id=?").get(draftId3);
-    assert.equal(queueAfterRecovery.state, 'retry', 'يجب أن تتحول الحالة إلى retry');
+    assert.equal(queueAfterRecovery.state, 'blocked');
     assert.equal(queueAfterRecovery.attempts, 2, 'يجب زيادة عدد المحاولات');
-    assert.ok(queueAfterRecovery.last_error.includes('أعيدت بعد انقطاع'), 'يجب تسجيل سبب الاسترداد');
+    assert.match(queueAfterRecovery.last_error, /^transport: /);
 
     const attempt = db3.prepare("SELECT * FROM regulatory_attempts WHERE invoice_id=?").get(draftId3);
     assert.ok(attempt);
-    assert.equal(attempt.outcome, 'retry', 'يجب تسجيل المحاولة كـ retry');
-    assert.ok(attempt.response_summary.includes('أعيدت بعد انقطاع'), 'يجب تسجيل السبب في المحاولة');
+    assert.equal(attempt.outcome, 'blocked');
+    assert.match(attempt.response_summary, /^transport: /);
 
     // التحقق الحاسم: XML الموقع والبصمة وUUID محفوظون ولم يتغيروا
     const savedDoc = db3.prepare("SELECT content, sha256 FROM invoice_documents WHERE invoice_id=? AND kind='signed_xml'").get(draftId3);
@@ -469,11 +469,11 @@ MIID3jCCA4SgAwIBAgITEQAAOAPF90Ajs/xcXwABAAA4AzAKBggqhkjOPQQDAjBiMRUwEwYKCZImiZPy
     const savedRequest = db3.prepare("SELECT request_id FROM invoice_issue_requests WHERE invoice_id=?").get(draftId3);
     assert.equal(savedRequest.request_id, uuid, 'UUID طلب الإصدار يجب أن يكون محفوظاً دون تغيير');
 
-    ok('اختبار انقطاع الشبكة بعد قبول الهيئة: تتحول sending → retry مع الحفاظ على XML الموقع والبصمة وUUID');
+    ok('يتوقف التخليص عند غياب نتيجة الهيئة مع الحفاظ على XML والبصمة وUUID');
 
     // ===== اختبار 16ب: سيناريو قبول الهيئة الفعلي (محاكاة استجابة 200 CLEARED) =====
     // محاكاة: الهيئة قبضت الفاتورة وأرجعت 200 CLEARED لكن العميل لم يستلم
-    // نتحقق من أن البيانات محفوظة بشكل صحيح للـ retry اللاحق
+    // البيانات تبقى محفوظة لتسوية رد الهيئة
 
     // إنشاء فاتورة جديدة للسيناريو الثاني
     const party3b = (await call3('POST', '/api/parties', { name_ar: 'عميل2', vat_number: '399999999800004', cr_number: '1234567891', street: 'شارع', building_number: '1234', district: 'حي', city: 'الرياض', postal_code: '12345', country_code: 'SA' }, cookie3)).j.id;
@@ -495,13 +495,13 @@ MIID3jCCA4SgAwIBAgITEQAAOAPF90Ajs/xcXwABAAA4AzAKBggqhkjOPQQDAjBiMRUwEwYKCZImiZPy
     db3.prepare("INSERT INTO regulatory_queue(invoice_id,operation,state,attempts,updated_at) VALUES(?,?,?,?,?)").run(draftId3b, 'clearance', 'sending', 1, new Date().toISOString());
     db3.prepare("INSERT INTO invoice_issue_requests(request_id,user_id,operation,request_hash,invoice_id,created_at) VALUES(?,?,?,?,?,?)").run(uuid2, 1, 'invoice', 'b'.repeat(64), draftId3b, new Date().toISOString());
 
-    // استدعاء recoverInterruptedComplianceWork - يجب أن يحول لـ retry
+    // الاسترداد يوقف إعادة الإرسال إلى أن تتضح النتيجة
     const recovered2 = recover3(db3, { now: new Date().toISOString() });
     assert.equal(recovered2, 1, 'يجب استرداد العنصر الثاني');
 
     // التحقق من الحفاظ على البيانات
     const queueAfterRecovery2 = db3.prepare("SELECT state, attempts FROM regulatory_queue WHERE invoice_id=?").get(draftId3b);
-    assert.equal(queueAfterRecovery2.state, 'retry', 'يجب أن تتحول الحالة إلى retry');
+    assert.equal(queueAfterRecovery2.state, 'blocked');
     assert.equal(queueAfterRecovery2.attempts, 2, 'يجب زيادة المحاولات');
 
     const savedDoc2 = db3.prepare("SELECT content, sha256 FROM invoice_documents WHERE invoice_id=? AND kind='signed_xml'").get(draftId3b);
@@ -511,7 +511,7 @@ MIID3jCCA4SgAwIBAgITEQAAOAPF90Ajs/xcXwABAAA4AzAKBggqhkjOPQQDAjBiMRUwEwYKCZImiZPy
     const savedRequest2 = db3.prepare("SELECT request_id FROM invoice_issue_requests WHERE invoice_id=?").get(draftId3b);
     assert.equal(savedRequest2.request_id, uuid2, 'UUID الثاني محفوظ');
 
-    ok('اختبار قبول الهيئة قبل انقطاع الاتصال: البيانات محفوظة بشكل صحيح للـ retry اللاحق');
+    ok('اختبار قبول الهيئة قبل انقطاع الاتصال: البيانات محفوظة للتسوية');
 
     // ===== اختبار إضافي: استعادة DPAPI من نسخة احتياطية =====
     // محاكاة: نسخة احتياطية لمخزن DPAPI تُستعاد على جهاز/بيئة جديدة

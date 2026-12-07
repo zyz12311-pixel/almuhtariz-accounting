@@ -15,7 +15,7 @@ if (!invoices.length) throw new Error('Pass one or more local development invoic
 for (const invoicePath of invoices) {
   const absolutePath = path.resolve(invoicePath);
   const xml = fs.readFileSync(absolutePath, 'utf8');
-  const localHash = hashZatcaInvoiceC14n11(xml, { javaExecutable: java, classpath: sdkJar });
+  const localHash = hashZatcaInvoiceC14n11(xml, { javaExecutable: java });
   const sdk = spawnSync(java, [
     '-Dfile.encoding=UTF-8',
     '-jar',

@@ -3,13 +3,19 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import vm from 'node:vm';
+import { createRequire } from 'node:module';
 import { createApp } from '../server/index.js';
 import { createComplianceIssuance } from '../server/zatca/issuance.js';
 import { hashPass } from '../server/lib.js';
+import { buildZatcaQr, extractZatcaQr } from '../server/zatca/qr.js';
 
 const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'almuhtariz-zatca-api-'));
 const xmlDigest = xml => crypto.createHash('sha256').update(xml, 'utf8').digest('base64');
 const apiQr=Buffer.from('api-final-qr','utf8').toString('base64');
+const clearedQr = buildZatcaQr({ sellerName: 'QA seller', vatNumber: '300000000000003',
+  timestamp: '2026-11-25T10:00:00Z', total: '115.00', vat: '15.00', invoiceHash: xmlDigest('QA hash'),
+  signatureValue: 'QA signature', publicKey: Buffer.from('QA public key'), certificateSignature: Buffer.from('QA certificate signature') });
 const withQr=(xml,qr)=>xml.replace('</Invoice>','<cac:AdditionalDocumentReference><cbc:ID>QR</cbc:ID><cac:Attachment><cbc:EmbeddedDocumentBinaryObject>'+qr+'</cbc:EmbeddedDocumentBinaryObject></cac:Attachment></cac:AdditionalDocumentReference></Invoice>');
 let blockNextClearance=false;
 const flow = createComplianceIssuance({
@@ -17,10 +23,10 @@ const flow = createComplianceIssuance({
   validateXml: async xml => ({ passed: true, xmlSha256: xmlDigest(xml) }),
   certificateStatus: async () => ({ state: 'valid', expiresAt: '2099-12-31T23:59:59.000Z' }),
   transport: {
-    async submit({ operation }) {
+    async submit({ operation, xml }) {
       if (operation === 'clearance') {
         if(blockNextClearance)return {state:'blocked',httpStatus:401,reason:'auth: رفضت الهيئة المصادقة'};
-        return { state: 'accepted', httpStatus: 200, result: { clearanceStatus: 'CLEARED', clearedInvoice: Buffer.from('<cleared-api/>').toString('base64') } };
+        return { state: 'accepted', httpStatus: 200, result: { clearanceStatus: 'CLEARED', clearedInvoice: Buffer.from(withQr(xml, clearedQr)).toString('base64') } };
       }
       return { state: 'accepted', httpStatus: 200, result: { reportingStatus: 'REPORTED' } };
     },
@@ -29,6 +35,7 @@ const flow = createComplianceIssuance({
 const { server, db } = createApp({
   dbFile: path.join(dir, 'api.db'),
   licensePath: path.join(dir, 'license.json'),
+  complianceCredentialsPath: path.join(dir, 'credentials.dpapi'),
   complianceIssuance: flow,
 });
 await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
@@ -88,6 +95,22 @@ try {
   assert.equal(directXml.includes('<cbc:ID>QR</cbc:ID>'),true);
   assert.equal(directXml.includes(apiQr),true);
 
+  const nextBody = { ...directBody, request_id: crypto.randomUUID() };
+  const followingBody = { ...directBody, request_id: crypto.randomUUID() };
+  const concurrent = await Promise.all([nextBody, nextBody, followingBody].map(body => call('POST', '/api/invoices', body, owner)));
+  assert.ok(concurrent.every(result => [200,409].includes(result.status)));
+  const next = await call('POST', '/api/invoices', nextBody, owner);
+  const following = await call('POST', '/api/invoices', followingBody, owner);
+  assert.equal(next.status, 200);
+  assert.equal(following.status, 200);
+  assert.notEqual(next.json.id, following.json.id);
+  assert.ok(concurrent.filter(result => result.status === 200).every(result => [next.json.id, following.json.id].includes(result.json.id)));
+  const order = db.prepare('SELECT id,icv,pih,hash FROM invoices WHERE id IN (?,?) ORDER BY icv').all(next.json.id, following.json.id);
+  assert.equal(order[1].icv, order[0].icv + 1);
+  assert.equal(order[1].pih, order[0].hash);
+  assert.equal(db.prepare("SELECT COUNT(*) n FROM journal_entries WHERE source_type='invoice' AND source_id IN (?,?)").get(next.json.id, following.json.id).n, 2);
+  console.log('PASS: concurrent invoice requests preserve consecutive ICV/PIH and a single journal entry per request');
+
   const requestId = crypto.randomUUID();
   const sale = await call('POST', '/api/pos/sales', {
     request_id: requestId,
@@ -124,7 +147,52 @@ try {
     lines: [{ description: 'بيع قياسي', qty: 1, unit_price: '100.00', vat_rate: 15 }],
   }, owner);
   assert.equal(standard.status, 200);
-  assert.equal((await call('GET', `/api/invoices/${standard.json.id}/xml`, undefined, owner)).json.content, '<cleared-api/>');
+  const clearedXml = (await call('GET', `/api/invoices/${standard.json.id}/xml`, undefined, owner)).json.content;
+  assert.equal(extractZatcaQr(clearedXml), clearedQr);
+  assert.notEqual(clearedQr, apiQr);
+  const candidate = db.prepare("SELECT content FROM invoice_documents WHERE invoice_id=? AND kind='xml_candidate'").get(standard.json.id).content;
+  assert.throws(() => extractZatcaQr(candidate), /QR/);
+  const qrScript = fs.readFileSync(new URL('../web/vendor/qr.js', import.meta.url), 'utf8');
+  for (const profile of ['accountant', 'pos']) {
+    const print = await call('GET', `/api/invoices/${standard.json.id}/html?profile=${profile}`, undefined, owner);
+    assert.equal(print.status, 200);
+    const payload = print.json.match(/id="qr" data-v="([^"]+)"/)?.[1];
+    assert.equal(payload, clearedQr);
+    const inline = print.json.match(/<script src="\/vendor\/qr.js"><\/script><script>([\s\S]*?)<\/script>/)?.[1];
+    const target = { dataset: { v: payload }, clientWidth: 110 };
+    const runtime = vm.createContext({ TextEncoder, document: { getElementById: () => target } });
+    vm.runInContext(qrScript, runtime);
+    vm.runInContext(inline, runtime);
+    assert.equal(target.innerHTML, runtime.qrSvg(clearedQr, 110));
+    assert.match(target.innerHTML, /<svg[\s\S]*<path/);
+    console.log(`PASS: ${profile} print renders the TLV QR from cleared XML as SVG`);
+  }
+  const download = await call('GET', `/api/compliance/queue/${standard.json.id}/cleared-xml`, undefined, owner);
+  assert.equal(download.status, 200);
+  assert.match(download.response.headers.get('content-disposition'), /attachment; filename="cleared-invoice-/);
+
+  const printDirectory = process.env.ZATCA_QA_PRINT_DIR;
+  if (printDirectory) {
+    const { chromium } = createRequire(import.meta.url)('playwright');
+    const browser = await chromium.launch({ headless: true });
+    try {
+      fs.mkdirSync(printDirectory, { recursive: true });
+      const context = await browser.newContext();
+      await context.route('**/*', route => new URL(route.request().url()).origin === base ? route.continue() : route.abort());
+      const separator = owner.indexOf('=');
+      await context.addCookies([{ name: owner.slice(0, separator), value: owner.slice(separator + 1), url: base }]);
+      const page = await context.newPage();
+      for (const profile of ['accountant', 'pos']) {
+        assert.equal((await page.goto(`${base}/api/invoices/${standard.json.id}/html?profile=${profile}`)).status(), 200);
+        assert.equal(await page.locator('#qr').getAttribute('data-v'), clearedQr);
+        await page.locator('#qr svg path').waitFor({ state: 'visible' });
+        const file = path.join(printDirectory, `${profile}-cleared-invoice.pdf`);
+        const printed = await page.pdf({ path: file, printBackground: true, preferCSSPageSize: true });
+        assert.equal(printed.subarray(0, 5).toString(), '%PDF-');
+        console.log(`PASS: Chromium printed ${profile} PDF with the cleared XML QR (${printed.length} bytes)`);
+      }
+    } finally { await browser.close(); }
+  }
 
   const credit = await call('POST', `/api/invoices/${standard.json.id}/credit-note`, {
     request_id: crypto.randomUUID(),

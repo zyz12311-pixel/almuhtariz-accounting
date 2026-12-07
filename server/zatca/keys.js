@@ -1,6 +1,6 @@
-import { createHash, createPublicKey, generateKeyPairSync } from 'node:crypto';
+import { createHash, createPublicKey, generateKeyPairSync, randomUUID } from 'node:crypto';
 import { loadEcdsaPrivateKey } from './node-crypto.js';
-import { generateKey, getKeyMetadata, deleteKey, WindowsKspError } from './windows-ksp.js';
+import { generateKey, getKeyMetadata, deleteKey, isKeyExportable, WindowsKspError } from './windows-ksp.js';
 
 const activeStores = new WeakSet();
 
@@ -28,9 +28,8 @@ export async function getIssuerKeyStatus(store, issuerId) {
   const hasKeyMetadata = value.key_id && value.key_provider && value.public_key_pem;
   if (hasKeyMetadata) {
     try {
-      // Use stored fingerprint directly (computed from ECCPUBLICKEYBLOB by KSP)
-      // Recomputing from SPKI PEM produces different fingerprint
-      const fingerprint = value.key_fingerprint;
+      const spki = createPublicKey(value.public_key_pem).export({ format: 'der', type: 'spki' });
+      const fingerprint = createHash('sha256').update(spki).digest('hex');
       return { available: true, configured: true, state: 'generated', fingerprint, generated_at: value.key_generated_at || null };
     } catch {
       return { available: true, configured: false, state: 'invalid', fingerprint: null, generated_at: value.key_generated_at || null, error: 'تعذر قراءة المفتاح المحفوظ؛ أوقف التهيئة وراجع مخزن DPAPI' };
@@ -71,8 +70,12 @@ export async function generateAndStoreIssuerKey(store, issuerId, environment) {
     const keyName = `Almuhtariz-Issuer-${issuerId}`;
     let keyMetadata;
     try {
-      await generateKey(keyName);
+      await generateKey(keyName, {production: environment === 'production'});
       keyMetadata = await getKeyMetadata(keyName);
+      if (environment === 'production' && await isKeyExportable(keyName)) {
+        await deleteKey(keyName);
+        throw new Error('Production key export policy is invalid');
+      }
     } catch (error) {
       if (!(error instanceof WindowsKspError)) throw error;
     }
@@ -136,16 +139,22 @@ export async function generateAndStoreRenewalKey(store,issuerId,environment){
     if(!existing||existing.issuer_id!==issuerId||(!existing.key_id&&!existing.private_key_pem)){
       throw new IssuerKeyConflict('issuer key not found');
     }
-    const keyName = 'Almuhtariz-Renewal-' + issuerId;
+    const keyName = 'Almuhtariz-Renewal-' + issuerId + '-' + randomUUID();
     const generatedAt = new Date().toISOString();
     const saveData = {
       ...existing,
       renewal_key_generated_at: generatedAt,
+      renewal_key_id: undefined,
+      renewal_key_pem: undefined,
     };
     let keyMetadata;
     try {
-      await generateKey(keyName);
+      await generateKey(keyName, {production: environment === 'production'});
       keyMetadata = await getKeyMetadata(keyName);
+      if (environment === 'production' && await isKeyExportable(keyName)) {
+        await deleteKey(keyName);
+        throw new Error('Production key export policy is invalid');
+      }
     } catch (error) {
       if (!(error instanceof WindowsKspError)) throw error;
     }

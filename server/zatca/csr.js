@@ -294,8 +294,8 @@ export async function createZatcaCsrWithKsp({ keyName, config }) {
   
   const publicKey = createPublicKey({ key: publicKeyDer, format: 'der', type: 'spki' });
   const curve = publicKey.asymmetricKeyDetails?.namedCurve;
-  if (publicKey.asymmetricKeyType !== 'ec' || (curve !== 'secp256k1' && curve !== 'P-256' && curve !== 'prime256v1')) {
-    throw new TypeError('مفتاح الوحدة الأمنية يجب أن يكون ECDSA secp256k1 أو P-256');
+  if (publicKey.asymmetricKeyType !== 'ec' || curve !== 'secp256k1') {
+    throw new TypeError('مفتاح الوحدة الأمنية يجب أن يكون ECDSA secp256k1');
   }
   
   const subject = x500Name([
@@ -369,8 +369,8 @@ export function verifyZatcaCsr(csrPem, expectedConfig) {
   const publicKeyDer = encode(publicKeyBlock);
   const publicKey = createPublicKey({ key: publicKeyDer, format: 'der', type: 'spki' });
   const curve = publicKey.asymmetricKeyDetails?.namedCurve;
-  if (publicKey.asymmetricKeyType !== 'ec' || (curve !== 'secp256k1' && curve !== 'P-256' && curve !== 'prime256v1')) {
-    throw new Error('مفتاح CSR العام ليس ECDSA secp256k1 أو P-256');
+  if (publicKey.asymmetricKeyType !== 'ec' || curve !== 'secp256k1') {
+    throw new Error('مفتاح CSR العام ليس ECDSA secp256k1');
   }
   const requestInfoDer = encode(requestInfo);
   const signatureBytes = signature.valueBlock.valueHexView;

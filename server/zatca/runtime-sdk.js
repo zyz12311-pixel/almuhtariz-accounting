@@ -37,8 +37,11 @@ export async function checkOfficialSdkConfiguration() {
   if(config.sdkConfig)await fs.access(config.sdkConfig);
   return config;
 }
-export async function validateWithOfficialSdk(xml, { operation, expectedPih, certificatePem } = {}) {
-  const config = await checkOfficialSdkConfiguration();
+export async function validateWithOfficialSdk(xml, { operation, expectedPih, certificatePem, collectInvoiceHash = false } = {}) {
+  const officialRuntime = collectInvoiceHash ? await getOfficialSdkRuntime() : null;
+  const config = officialRuntime
+    ? { ...officialRuntime, arguments: [...officialRuntime.javaArguments, '-validate', '-invoice', '{invoice}'] }
+    : await checkOfficialSdkConfiguration();
   const env = { ...process.env };
   if (config.sdkConfig) {
     if (!path.isAbsolute(config.sdkConfig)) throw new Error('SDK_CONFIG must be absolute');
@@ -86,8 +89,18 @@ export async function validateWithOfficialSdk(xml, { operation, expectedPih, cer
         ...validation.codes.filter(code => /^[a-z0-9_.-]{1,80}$/i.test(code))];
       throw new Error('فشل التحقق الرسمي من XML' + (issues.length ? ': ' + issues.join(', ') : ''));
     }
+    let invoiceHash = null;
+    if (collectInvoiceHash) {
+      const runtime = officialRuntime;
+      const hashResult = await run(runtime.executable, [...runtime.javaArguments, '-generateHash', '-invoice', invoice], {
+        cwd: runtime.cwd, env, encoding:'utf8', shell:false, timeout, maxBuffer:8 * 1024 * 1024, windowsHide:true,
+      });
+      const matches = [...(hashResult.stdout + '\n' + hashResult.stderr).matchAll(/INVOICE HASH\s*=\s*([A-Za-z0-9+/]{43}=)/g)];
+      if (matches.length !== 1) throw new Error('Official SDK did not return one invoice hash');
+      invoiceHash = matches[0][1];
+    }
     if (!(await fs.readFile(invoice)).equals(bytes)) throw new Error('غيّر SDK ملف XML أثناء التحقق');
-    return { ...validation, xmlSha256: createHash('sha256').update(bytes).digest('base64'), operation, validatedAt: new Date().toISOString() };
+    return { ...validation, xmlSha256: createHash('sha256').update(bytes).digest('base64'), operation, invoiceHash, validatedAt: new Date().toISOString() };
   } finally {
     await fs.rm(dir, { recursive: true, force: true });
   }

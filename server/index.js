@@ -43,7 +43,7 @@ import {listPriceLevels,createPriceLevel,updatePriceLevel,deletePriceLevel,listI
 import { complianceAcceptance } from './compliance-acceptance.js';
 import { createWindowsDpapiStore } from './zatca/windows-dpapi.js';
 import { generateAndStoreIssuerKey, getIssuerKeyStatus, IssuerKeyConflict, deleteIssuerKey } from './zatca/keys.js';
-import { loadEcdsaCertificate, loadEcdsaPrivateKey, decodeZatcaCertificate } from './zatca/node-crypto.js';
+import { loadEcdsaCertificate, loadEcdsaPrivateKey, decodeZatcaCertificate, computeCsrFingerprint } from './zatca/node-crypto.js';
 import { signInvoiceXml, signInvoiceXmlWithKsp } from './zatca/signature.js';
 import { buildInvoiceXml, candidateHash, regulatoryCandidateHash } from './zatca/xml.js';
 import { createComplianceIssuance } from './zatca/issuance.js';
@@ -51,6 +51,7 @@ import { createTransport, OnboardingGatewayError, requestOnboarding } from './za
 import { extractZatcaQr } from './zatca/qr.js';
 import {
   requestComplianceCsid,
+  getRequiredComplianceKeys,
   generateComplianceSamples,
   checkComplianceDocument,
   requestProductionCsid,
@@ -58,7 +59,6 @@ import {
   getOnboardingEnvironment,
   detectIncompleteOnboarding,
   resumeOnboarding,
-  handleZatca409Error,
   checkPendingOnboardingRequests,
   handleUnknownOnboardingResult,
   syncSqliteFromDpapi,
@@ -74,6 +74,8 @@ class FileRaw {constructor(download,headers){Object.assign(this,{download,header
 const MIME = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript', '.css': 'text/css', '.svg': 'image/svg+xml', '.png': 'image/png' };
 
 const onboardingOperations = new Set();
+
+const unresolvedRenewal = new Set(['pending_confirmation','unknown_result','save_failed']);
 
 export function createApp({ dbFile, licensePath, tls, complianceIssuance = null, complianceSecretStore: suppliedComplianceSecretStore = null, reportingIntervalMs = 0, releaseEnvironment, complianceCredentialsPath }) {
   if(complianceIssuance&&['issue','reportReady','retryClearances','processQueue'].some(name=>typeof complianceIssuance[name]!=='function'))throw new TypeError('موفر إصدار الامتثال غير صالح');
@@ -99,6 +101,14 @@ export function createApp({ dbFile, licensePath, tls, complianceIssuance = null,
   const lic = () => evaluate(licensePath, getSetting(db, 'company').vat_number);
   const legacyComplianceCredentials=()=>{const settings=getSetting(db,'compliance');return {certificatePem:settings.certificate_pem||'',privateKeyPem:settings.private_key_pem||''};};
   const legacyComplianceCredentialsExist=()=>{const credentials=legacyComplianceCredentials();return Boolean(credentials.certificatePem||credentials.privateKeyPem);};
+  const hasIncompatibleIssuanceHistory = (mode) => Boolean(db.prepare(`SELECT 1 FROM invoices i
+    LEFT JOIN regulatory_queue q ON q.invoice_id=i.id
+    WHERE (i.status='issued' AND (?=0 OR i.environment NOT IN ('legacy','development')
+          OR q.state IN ('ready','sending','retry') OR (q.state='blocked' AND
+            (q.last_error LIKE 'auth:%' OR q.last_error LIKE 'credential:%'))))
+       OR (i.status<>'issued' AND (NULLIF(i.number,'') IS NOT NULL OR i.icv IS NOT NULL OR i.hash IS NOT NULL
+           OR q.invoice_id IS NOT NULL)) LIMIT 1`)
+    .get(['simulation','production'].includes(mode) ? 1 : 0));
   const storedCredentialState=async issuerId=>{
     if(!complianceSecretStore)return{available:false,issuer_matches:false,has_private_key:false,has_certificate:false,certificate_expires_at:null,revoked:false,revocation_type:null,revoked_at:null};
     if(!complianceSecretStore.has())return{available:true,issuer_matches:false,has_private_key:false,has_certificate:false,certificate_expires_at:null};
@@ -211,8 +221,8 @@ export function createApp({ dbFile, licensePath, tls, complianceIssuance = null,
           keyName: credentials.key_id,
           certificatePem,
         });
-      } else if (credentials.private_key_pem) {
-        // Legacy format
+      } else if (credentials.private_key_pem && getSetting(db,'compliance').mode !== 'production') {
+        // Software signing is reserved for non-production environments.
         const { signWithOfficialSdk } = await import('./zatca/runtime-sdk.js');
         signed = await signWithOfficialSdk({
           invoiceXml,
@@ -250,7 +260,7 @@ export function createApp({ dbFile, licensePath, tls, complianceIssuance = null,
       const profile=issuerProfile();
       const stored=await complianceSecretStore.load();
       const credentials=stored.production_credential;
-      if(stored.certificate_revoked||stored.renewal?.status==='pending_confirmation'||!profile?.company_vat_matches||stored.issuer_id!==profile.local_id||!['simulation','production','sandbox'].includes(environment)||credentials?.environment!==environment||!credentials.binarySecurityToken||!credentials.secret){
+      if(stored.certificate_revoked||unresolvedRenewal.has(stored.renewal?.status)||!profile?.company_vat_matches||stored.issuer_id!==profile.local_id||!['simulation','production','sandbox'].includes(environment)||credentials?.environment!==environment||!credentials.binarySecurityToken||!credentials.secret){
         return {state:'blocked',reason:'شهادة التشغيل وبيانات المصادقة المطابقة للبيئة غير مهيأة'};
       }
       return createTransport({environment,binarySecurityToken:credentials.binarySecurityToken,secret:credentials.secret}).submit(request);
@@ -261,7 +271,11 @@ export function createApp({ dbFile, licensePath, tls, complianceIssuance = null,
       const stored = await storedCredentialState(profile.local_id);
       if(stored.revoked)return {state:'revoked',expiresAt:stored.certificate_expires_at,message:'الشهادة موقوفة محلياً'};
       if (!stored.issuer_matches || !stored.has_certificate || !stored.has_private_key) return { state: 'missing', expiresAt: null, message: 'الشهادة أو المفتاح غير مهيأ' };
-      const credentials=(await complianceSecretStore.load()).production_credential;
+      const active = await complianceSecretStore.load();
+      const credentials = active.production_credential;
+      if (getSetting(db,'compliance').mode === 'production') {
+        try { await assertProductionKey(active); } catch (error) { return {state:'unknown',expiresAt:null,message:error.message}; }
+      }
       if(credentials?.environment!==getSetting(db,'compliance').mode||!credentials?.binarySecurityToken||!credentials?.secret)return {state:'missing',expiresAt:null,message:'شهادة التشغيل المطابقة للبيئة غير مهيأة'};
       return { state: 'valid', expiresAt: stored.certificate_expires_at, message: 'الشهادة والمفتاح مهيأان محلياً' };
     };
@@ -432,6 +446,10 @@ export function createApp({ dbFile, licensePath, tls, complianceIssuance = null,
     const resolvedIndustry = savedBusinessActivity(company);
     if (!resolvedIndustry) throw new HttpError(409, businessActivityRequired);
     const defaultLocation = [company.city, company.district, company.street, company.building_number].filter(Boolean).join(', ');
+    const environment = onboardingEnvironment();
+    if (environment === 'production' && overrides.template !== undefined && overrides.template !== 'ZATCA-Code-Signing') {
+      throw new HttpError(400, 'Production CSR requires ZATCA-Code-Signing');
+    }
     const commonName = overrides.commonName || defaultCommonName;
     if (typeof commonName === 'string' && [...commonName.trim()].length > 64) {
       throw new HttpError(400, 'الاسم الشائع لوحدة الإصدار (CN) يجب ألا يتجاوز 64 حرفاً');
@@ -446,7 +464,7 @@ export function createApp({ dbFile, licensePath, tls, complianceIssuance = null,
       invoiceType: overrides.invoiceType || '1100',
       location: overrides.location || defaultLocation,
       industry: resolvedIndustry,
-      template: overrides.template || (onboardingEnvironment() === 'production' ? 'ZATCA-Code-Signing' : 'PREZATCA-Code-Signing'),
+      template: overrides.template || (environment === 'production' ? 'ZATCA-Code-Signing' : 'PREZATCA-Code-Signing'),
     };
   }
 
@@ -464,6 +482,7 @@ export function createApp({ dbFile, licensePath, tls, complianceIssuance = null,
     if (!complianceSecretStore) throw new HttpError(503, 'مخزن أسرار Windows DPAPI غير مهيأ');
     const invoice = getInvoice(db, invoiceId);
     if (!invoice) throw new HttpError(404, 'الفاتورة غير موجودة');
+    if (invoice.environment === 'production') throw new HttpError(409, 'Retrieve the original archived production XML');
     if (invoice.status !== 'issued') throw new HttpError(400, 'الفاتورة يجب أن تكون صادرة قبل التوقيع');
     const profile = issuerProfile();
     if (!profile) throw new HttpError(409, 'أنشئ ملف وحدة الإصدار المحلي أولاً');
@@ -472,7 +491,7 @@ export function createApp({ dbFile, licensePath, tls, complianceIssuance = null,
       throw new HttpError(400, 'الشهادة والمفتاح المطابقان غير مهيأين لوحدة الإصدار المحلية');
     }
     const credentials = await complianceSecretStore.load();
-    if(credentials.certificate_revoked||credentials.renewal?.status==='pending_confirmation')throw new HttpError(409,'الاعتماد موقوف محلياً أو قيد التجديد');
+    if(credentials.certificate_revoked||unresolvedRenewal.has(credentials.renewal?.status))throw new HttpError(409,'الاعتماد موقوف محلياً أو قيد التجديد');
     const certificatePem = credentials.certificate_pem;
 
     // بناء XML المرشح من بيانات الفاتورة
@@ -607,19 +626,39 @@ export function createApp({ dbFile, licensePath, tls, complianceIssuance = null,
       const current=getSetting(db,'compliance').mode;
       if(!['development','simulation','production','sandbox'].includes(body.mode))throw new HttpError(400,'بيئة الإصدار غير صالحة');
       if(body.mode!==current){
-        if(releaseEnvironment && body.mode!==releaseEnvironment)throw new HttpError(409,'بيئة الإصدار لا تطابق مسار البيانات المحدد');
+        if((releaseEnvironment && body.mode!==releaseEnvironment) || body.mode!==onboardingEnvironment())throw new HttpError(409,'بيئة الإصدار لا تطابق مسار البيانات المحدد');
         if(current!=='development')throw new HttpError(409,'لا يمكن تبديل بيئة إصدار مفعلة');
-        if(db.prepare("SELECT 1 FROM invoices WHERE status='issued' OR number IS NOT NULL AND number<>'' LIMIT 1").get())throw new HttpError(409,'يلزم قاعدة إصدار مستقلة خالية من المستندات المحجوزة أو الصادرة لتفعيل البيئة');
+        if(hasIncompatibleIssuanceHistory(body.mode))throw new HttpError(409,'تحتوي القاعدة على مستندات محجوزة أو سجل إصدار لا يتوافق مع البيئة المطلوبة');
         if(body.mode === 'production' && body.confirm !== true)throw new HttpError(400,'يجب تأكيد التفعيل بإرسال confirm: true');
         const profile=issuerProfile();
         const stored=await complianceSecretStore?.load();
         const credential=stored?.production_credential;
         const checks=JSON.parse(complianceValue('onboarding_checks')||'{}');
-        if(!profile?.company_vat_matches||stored?.issuer_id!==profile.local_id||credential?.environment!==body.mode||!credential?.binarySecurityToken||!credential?.secret||!['388:01','381:01','383:01','388:02','381:02','383:02'].every(k=>checks[k]?.passed&&checks[k]?.requestID===stored.compliance_credential?.requestID))throw new HttpError(409,'أكمل تسجيل الوحدة وفحوصات الامتثال وشهادة التشغيل المطابقة');
+        const lockedCsr=JSON.parse(complianceValue('csr_config')||'null');
+        if(!lockedCsr?.invoiceType)throw new HttpError(409,'The issuer CSR invoicing scope is missing');
+        const requiredChecks=getRequiredComplianceKeys(lockedCsr.invoiceType);
+        if(!profile?.company_vat_matches||stored?.issuer_id!==profile.local_id||credential?.environment!==body.mode||stored.compliance_credential?.environment!==body.mode||!credential?.binarySecurityToken||!credential?.secret||!requiredChecks.every(k=>checks[k]?.passed&&checks[k]?.requestID===stored.compliance_credential?.requestID))throw new HttpError(409,'أكمل تسجيل الوحدة وفحوصات الامتثال وشهادة التشغيل المطابقة');
+        if (body.mode === 'production') {
+          await assertProductionKey(stored);
+          const productionCsid = JSON.parse(complianceValue('csid_production') || 'null');
+          const complianceCsid = JSON.parse(complianceValue('csid_compliance') || 'null');
+          const productionCertificate = decodeZatcaCertificate(credential.binarySecurityToken).certificate;
+          const installedCertificate = loadEcdsaCertificate(stored.certificate_pem);
+          if (profile.registration_status !== 'registered' || unresolvedRenewal.has(stored.renewal?.status) ||
+              productionCsid?.status !== 'active' || productionCsid.environment !== 'production' ||
+              String(productionCsid.csid) !== String(credential.requestID) ||
+              complianceCsid?.status !== 'active' || complianceCsid.environment !== 'production' ||
+              stored.compliance_credential?.environment !== 'production' ||
+              String(complianceCsid.csid) !== String(stored.compliance_credential?.requestID) ||
+              !productionCertificate.raw.equals(installedCertificate.raw) ||
+              !await matchesOnboardingKey(stored,productionCertificate)) {
+            throw new HttpError(409,'The production CSID, installed certificate and issuer key must match');
+          }
+        }
         const cert=await storedCredentialState(profile.local_id);
         if(cert.revoked||!cert.issuer_matches||!cert.has_certificate||!cert.has_private_key||!(Date.parse(cert.certificate_expires_at)>Date.now()))throw new HttpError(409,'الشهادة أو المفتاح أو إعداد SDK غير جاهز');
         const acceptance = await acceptanceForCurrentIssuer();
-        if(acceptance.pending > 0)throw new HttpError(409,`اختبارات القبول غير مكتملة: ${acceptance.pending} معلق`);
+        if(acceptance.passed !== acceptance.total)throw new HttpError(409,`اختبارات القبول غير مكتملة: ${acceptance.total - acceptance.passed} معلق`);
         const {checkOfficialSdkConfiguration,getOfficialSdkRuntime}=await import('./zatca/runtime-sdk.js');
         try{await getOfficialSdkRuntime();if(process.env.ZATCA_SDK_COMMAND_CONFIG)await checkOfficialSdkConfiguration();}catch(error){throw new HttpError(409,'إعداد SDK غير جاهز: '+error.message);}
       }
@@ -640,7 +679,7 @@ export function createApp({ dbFile, licensePath, tls, complianceIssuance = null,
       tx(db,()=>{
         const currentMode = getSetting(db,'compliance').mode;
         if(currentMode!=='development'&&body.mode!==currentMode)throw new HttpError(409,'لا يمكن تبديل بيئة إصدار مفعلة');
-        if(body.mode!==currentMode&&db.prepare("SELECT 1 FROM invoices WHERE status='issued' OR number IS NOT NULL AND number<>'' LIMIT 1").get())throw new HttpError(409,'تغيرت بيانات الإصدار أثناء التهيئة');
+        if(body.mode!==currentMode&&hasIncompatibleIssuanceHistory(body.mode))throw new HttpError(409,'تغيرت بيانات الإصدار أثناء التهيئة');
         if(body.mode === 'production' && currentMode !== 'production') {
           if(body.confirm !== true)throw new HttpError(400,'يجب تأكيد التفعيل بإرسال confirm: true');
         }
@@ -942,7 +981,45 @@ export function createApp({ dbFile, licensePath, tls, complianceIssuance = null,
     });
     return {id:Number(params.id),state:updated?'retry':'blocked',message:'أعيد الطلب نفسه إلى الطابور دون إنشاء فاتورة أو قيد جديد'};
   },{owner:true,external:true});
-  route('GET','/api/compliance/queue',()=>db.prepare('SELECT q.*,q.state regulatory_state,i.status accounting_status,i.number,i.invoice_kind,i.environment FROM regulatory_queue q JOIN invoices i ON i.id=q.invoice_id ORDER BY i.id DESC').all(),{owner:true});
+  function savedClearanceResponse(id){
+    const saved=db.prepare('SELECT xml,xml_sha256,received_at FROM clearance_response_archive WHERE invoice_id=? ORDER BY rowid DESC LIMIT 1').get(id);
+    if(!saved)return null;
+    if(crypto.createHash('sha256').update(saved.xml,'utf8').digest('base64')!==saved.xml_sha256)throw new HttpError(409,'تعذر التحقق من سلامة رد الهيئة المحفوظ');
+    return saved;
+  }
+  route('GET','/api/compliance/queue/:id/cleared-xml',({params})=>{
+    const document=db.prepare("SELECT d.content,d.sha256 FROM invoice_documents d JOIN invoices i ON i.id=d.invoice_id WHERE d.invoice_id=? AND d.kind='cleared_xml' AND i.status='issued'").get(params.id);
+    if(!document)throw new HttpError(404,'ملف التخليص المعتمد غير محفوظ');
+    if(crypto.createHash('sha256').update(document.content,'utf8').digest('base64')!==document.sha256)throw new HttpError(409,'تعذر التحقق من سلامة ملف التخليص');
+    return new Raw(document.content,'application/xml; charset=utf-8',{'Content-Disposition':'attachment; filename="cleared-invoice-'+Number(params.id)+'.xml"'});
+  },{owner:true});
+  route('GET','/api/compliance/queue/:id/clearance-details',({params})=>{
+    const invoice=db.prepare("SELECT i.id,i.number,i.uuid,i.hash AS invoiceHash,i.environment,q.state,q.updated_at FROM invoices i JOIN regulatory_queue q ON q.invoice_id=i.id WHERE i.id=? AND q.operation='clearance'").get(params.id);
+    if(!invoice)throw new HttpError(404,'طلب التخليص غير موجود');
+    return new Raw(JSON.stringify(invoice,null,2),'application/json; charset=utf-8',{'Content-Disposition':'attachment; filename="clearance-details-'+invoice.id+'.json"'});
+  },{owner:true});
+  route('POST','/api/compliance/queue/:id/reconcile-clearance',async({params,body,user})=>{
+    const id=Number(params.id);
+    const saved=body.useSaved===true&&body.outcome==='cleared'?savedClearanceResponse(id):null;
+    if(body.useSaved===true&&!saved)throw new HttpError(404,'رد التخليص غير محفوظ');
+    const reference=saved?'saved-clearance-response '+saved.received_at:typeof body.reference==='string'?body.reference.trim():'';
+    if(!Number.isSafeInteger(id)||id<1||!reference||reference.length>160)throw new HttpError(400,'مرجع تسوية الهيئة مطلوب');
+    if(body.outcome==='cleared'){
+      const clearedXml=saved?.xml ?? body.clearedXml;
+      if(typeof clearedXml!=='string'||!clearedXml.trim()||/<!DOCTYPE|<!ENTITY/i.test(clearedXml))throw new HttpError(400,'أرفق XML المعتمد من الهيئة');
+      if(!complianceIssuanceInstance?.reconcileClearance)throw new HttpError(503,'مسار تخليص الهيئة غير مهيأ');
+      return complianceIssuanceInstance.reconcileClearance(db,id,{clearedXml,reference,userId:user.id});
+    }
+    if(body.outcome!=='not_received'||body.confirm!==true)throw new HttpError(400,'أكد نتيجة مطابقة الهيئة');
+    return tx(db,()=>{
+      const now=new Date().toISOString();
+      const updated=db.prepare("UPDATE regulatory_queue SET state='retry',next_attempt_at=NULL,last_error='',updated_at=? WHERE invoice_id=? AND operation='clearance' AND state='blocked' AND last_error LIKE 'transport:%' AND EXISTS (SELECT 1 FROM invoices WHERE id=? AND status='draft')").run(now,id,id);
+      if(!updated.changes)throw new HttpError(409,'لا يوجد طلب تخليص معلق للتسوية');
+      appendAudit(db,{actor:user.id,event:'compliance.clearance_reconciled',entity_type:'invoice',entity_id:id,details:{outcome:body.outcome,reference}});
+      return {id,state:'retry'};
+    });
+  },{owner:true,external:true});
+  route('GET','/api/compliance/queue',()=>db.prepare("SELECT q.*,q.state regulatory_state,i.status accounting_status,i.number,i.invoice_kind,i.environment, EXISTS(SELECT 1 FROM invoice_documents d WHERE d.invoice_id=i.id AND d.kind='cleared_xml') has_cleared_xml, EXISTS(SELECT 1 FROM clearance_response_archive a WHERE a.invoice_id=i.id) has_clearance_response FROM regulatory_queue q JOIN invoices i ON i.id=q.invoice_id ORDER BY i.id DESC").all(),{owner:true});
   route('GET','/api/compliance/attempts',({query})=>complianceList(db,'attempts',query),{owner:true});
   // ---------- ZATCA Phase 2 signing ----------
   route('PUT','/api/compliance/issuer',({body,user})=>{
@@ -1098,20 +1175,11 @@ route('POST','/api/compliance/certificate/migrate',async()=>{
     } catch(error) {
       if(error instanceof HttpError)throw error;
       if (error instanceof OnboardingGatewayError && error.isExternalConflict) {
-        // External 409 from ZATCA - attempt recovery
         try {
-          const stored = await complianceSecretStore.load();
-          const credentials = stage === 'compliance' ? stored.compliance_credential : stored.production_credential;
-          const recovery = await handleZatca409Error(error, stage, {
-            profile,
-            db,
-            complianceSecretStore,
-            releaseEnvironment,
-            credentials,
+          return await handleUnknownOnboardingResult({
+            profile, db, complianceSecretStore, releaseEnvironment, stage, environment,
+            saveNewOnboardingCredential: saveOnboardingCredential,
           });
-          if (recovery.recovered) {
-            return { ok: true, csid: recovery.csid, recovered: true, message: recovery.message };
-          }
         } catch (recoveryError) {
           // Recovery failed, throw original error
         }
@@ -1119,8 +1187,19 @@ route('POST','/api/compliance/certificate/migrate',async()=>{
       throw new OnboardingGatewayError('تعذر التحقق من الشهادة المستلمة أو حفظها محلياً. راجع حالة الوحدة في بوابة فاتورة قبل إعادة الطلب',502);
     }
   }
+  async function assertProductionKey(stored, keyId = stored?.key_id) {
+    if (!keyId) throw new HttpError(409, 'Production requires a non-exportable secp256k1 key');
+    const { getKeyMetadata, isKeyExportable } = await import('./zatca/windows-ksp.js');
+    let metadata;
+    try {
+      metadata = await getKeyMetadata(keyId);
+      if (metadata.keyCurve === 'secp256k1' && !await isKeyExportable(keyId)) return;
+    } catch { /* A provider failure prevents production use. */ }
+    throw new HttpError(409, 'Unable to verify the production key curve and export policy');
+  }
   async function saveOnboardingCredential(profile,stage,result,environment,renewal){
     const stored=await complianceSecretStore.load();
+    if (environment === 'production') await assertProductionKey(stored,renewal ? stored.renewal_key_id : stored.key_id);
     if(stored.issuer_id!==profile.local_id)throw new HttpError(409,'هوية مخزن الاعتماد غير مطابقة');
     // ZATCA issues a distinct production requestID; the compliance requestID is
     // supplied as compliance_request_id to /production/csids.
@@ -1134,6 +1213,10 @@ route('POST','/api/compliance/certificate/migrate',async()=>{
     }
     const pem = decoded.pem;
     const cert = decoded.certificate;
+    const validFrom = Date.parse(cert.validFrom);
+    const validTo = Date.parse(cert.validTo);
+    const now = Date.now();
+    if (!(validFrom <= now && now < validTo)) throw new HttpError(409,'شهادة خارج فترة صلاحيتها');
     
     // For renewal, verify against the NEW renewal key and atomically replace private_key_pem
     let newStored;
@@ -1150,7 +1233,6 @@ route('POST','/api/compliance/certificate/migrate',async()=>{
         throw new HttpError(409, 'مفتاح التجديد غير موجود في المخزن');
       }
       if(!renewalPub.equals(cert.publicKey.export({format:'der',type:'spki'})))throw new HttpError(409,'شهادة التجديد لا تطابق مفتاح التجديد الجديد');
-      if(Date.parse(cert.validFrom)>Date.now()||Date.parse(cert.validTo)<=Date.now())throw new HttpError(409,'شهادة التجديد خارج فترة صلاحيتها');
       
       // Atomic: replace private_key_pem with renewal_key and save certificate in single store.save()
       newStored = {
@@ -1158,6 +1240,16 @@ route('POST','/api/compliance/certificate/migrate',async()=>{
         private_key_pem: stored.renewal_key_id ? undefined : stored.renewal_key_pem,
         key_id: stored.renewal_key_id ? stored.renewal_key_id : undefined,
         key_generated_at: stored.renewal_key_generated_at,
+        key_provider: stored.renewal_key_provider,
+        key_algorithm: stored.renewal_key_algorithm,
+        key_curve: stored.renewal_key_curve,
+        key_fingerprint: stored.renewal_key_fingerprint,
+        public_key_pem: stored.renewal_public_key_pem,
+        renewal_key_provider: undefined,
+        renewal_key_algorithm: undefined,
+        renewal_key_curve: undefined,
+        renewal_key_fingerprint: undefined,
+        renewal_public_key_pem: undefined,
         renewal_key_pem: undefined,
         renewal_key_id: undefined,
         renewal_key_generated_at: undefined,
@@ -1216,10 +1308,10 @@ route('POST','/api/compliance/certificate/migrate',async()=>{
     };
   },{owner:true});
 
-  route('POST','/api/compliance/onboarding/resume',async({user})=>{
+  route('POST','/api/compliance/onboarding/resume',({user})=>onboardingExclusive(async()=>{
     if (user.role !== 'owner') throw new HttpError(403, 'استئناف التسجيل للمالك فقط');
     const profile = issuerProfile();
-    if (!profile) throw new HttpError(409, 'أنشئ ملف وحدة الإصدار المحلي أولاً');
+    if (!profile?.company_vat_matches) throw new HttpError(409, 'أنشئ ملف وحدة الإصدار المحلي أولاً');
     if (!complianceSecretStore) throw new HttpError(503, 'مخزن DPAPI غير متاح');
     if (!complianceSecretStore.has()) throw new HttpError(409, 'لا توجد بيانات اعتماد محفوظة للاستئناف');
 
@@ -1244,7 +1336,7 @@ route('POST','/api/compliance/certificate/migrate',async()=>{
       if (error instanceof HttpError) throw error;
       throw new HttpError(409, `فشل استئناف التسجيل: ${error.message}`);
     }
-  },{owner:true,external:true});
+  }),{owner:true,external:true});
 
   // ---------- CSID Management (Task 08) ----------
   route('GET','/api/compliance/csid',async()=>{
@@ -1281,6 +1373,7 @@ route('POST','/api/compliance/certificate/migrate',async()=>{
     }
     return {
       environment,
+      requiredKeys: currentComplianceDocumentKeys(),
       checks,
       samples,
       compliance: complianceCsid ? (({csid,status,requested_at,environment})=>({csid,status,requested_at,environment}))(JSON.parse(complianceCsid)) : null,
@@ -1290,6 +1383,13 @@ route('POST','/api/compliance/certificate/migrate',async()=>{
       certificate_expires_at: certStatus.certificate_expires_at || null,
     };
   },{owner:true});
+
+  function currentComplianceDocumentKeys() {
+    try {
+      const config=JSON.parse(complianceValue('csr_config')||'null');
+      return getRequiredComplianceKeys(config?.invoiceType || '1100');
+    } catch { return []; }
+  }
 
   // Both onboarding entry points use the same context validation and certificate request.
   route('POST','/api/compliance/csid/compliance',async({body,user})=>{
@@ -1404,7 +1504,7 @@ route('POST','/api/compliance/certificate/migrate',async()=>{
       const updated={...profile,registration_status:'not_registered',official_identifier:null};
       delete updated.company_vat_matches;
       db.prepare("UPDATE compliance_state SET value=? WHERE key='issuer_profile'").run(JSON.stringify(updated));
-      db.prepare("DELETE FROM compliance_state WHERE key IN ('csid_compliance','csid_production','csr_pem','csr_fingerprint','onboarding_checks','issuer_reset_pending') OR key GLOB 'credential_*'").run();
+      db.prepare("DELETE FROM compliance_state WHERE key IN ('csid_compliance','csid_production','csr_pem','csr_fingerprint','csr_config','onboarding_checks','issuer_reset_pending') OR key GLOB 'credential_*' OR key GLOB 'onboarding_request_*'").run();
       appendAudit(db,{actor:user.id,event:'compliance.issuer_reinitialized',entity_type:'issuer_profile',entity_id:profile.local_id,details:{}});
     });
     return {ok:true};
@@ -1421,9 +1521,18 @@ route('POST','/api/compliance/certificate/migrate',async()=>{
     if(!profile.company_vat_matches||stored.certificate_revoked||!credentials||
       !['simulation','production','sandbox'].includes(environment)||credentials.environment!==environment||
       !credentials.binarySecurityToken||!credentials.secret)throw new HttpError(409,'شهادة تشغيل الوحدة غير مهيأة للبيئة الحالية');
+    if (unresolvedRenewal.has(stored.renewal?.status)) {
+      const previous = await complianceSecretStore.loadRawResponse?.('renewal');
+      if (previous?.requestID && previous.environment === environment && previous.issuerId === profile.local_id &&
+          previous.vat === profile.company_vat_number && stored.renewal.csrFingerprint && previous.csrFingerprint === stored.renewal.csrFingerprint) {
+        const saved = await saveOnboardingCredential(profile,'production',previous,environment,stored.renewal);
+        appendAudit(db,{actor:user.id,event:'compliance.certificate_renewed',entity_type:'certificate',entity_id:profile.local_id,details:{environment,recovered:true}});
+        return saved;
+      }
+      throw new HttpError(409,'نتيجة المحاولة السابقة غير مؤكدة؛ راجع حالة الوحدة في بوابة فاتورة');
+    }
     if(!/^\d{6}$/.test(body.otp||''))throw new HttpError(400,'أدخل رمز التجديد من بوابة فاتورة');
-    if(stored.renewal?.status==='pending_confirmation')throw new HttpError(409,'نتيجة المحاولة السابقة غير مؤكدة؛ راجع حالة الوحدة في بوابة فاتورة');
-    
+
     // Generate a NEW key pair for renewal
     const { generateAndStoreRenewalKey } = await import('./zatca/keys.js');
     const renewalKeyResult = await generateAndStoreRenewalKey(complianceSecretStore, profile.local_id, environment);
@@ -1433,7 +1542,8 @@ route('POST','/api/compliance/certificate/migrate',async()=>{
     
     // Create CSR from the NEW renewal key (KSP or PEM)
     const company=getSetting(db,'company');
-    const config=buildCsrConfig(company, profile, {});
+    const savedConfig=JSON.parse(complianceValue('csr_config')||'null');
+    const config=buildCsrConfig(company, profile, savedConfig || {});
     let csrResult;
     if (storedAfterKeyGen.renewal_key_id) {
       const { createZatcaCsrWithKsp } = await import('./zatca/csr.js');
@@ -1445,7 +1555,7 @@ route('POST','/api/compliance/certificate/migrate',async()=>{
     }
     const csr = csrResult.csrPem;
     
-    const renewal={status:'pending_confirmation',requested_at:new Date().toISOString()};
+    const renewal={status:'pending_confirmation',requested_at:new Date().toISOString(),csrFingerprint:computeCsrFingerprint(csr)};
     await complianceSecretStore.save({...storedAfterKeyGen,renewal});
     let result;
     try {
@@ -1468,11 +1578,15 @@ route('POST','/api/compliance/certificate/migrate',async()=>{
       }
       
       // For definitive rejections (400,401,403,409,422), clean up renewal key
-      await complianceSecretStore.save({...storedAfterKeyGen,renewal:{...renewal,status:'rejected',http_status:errStatus},renewal_key_pem:undefined,renewal_key_generated_at:undefined});
+      await complianceSecretStore.save({...storedAfterKeyGen,renewal:{...renewal,status:'rejected',http_status:errStatus},renewal_key_pem:undefined,renewal_key_id:undefined,renewal_key_generated_at:undefined,renewal_key_provider:undefined,renewal_key_algorithm:undefined,renewal_key_curve:undefined,renewal_key_fingerprint:undefined,renewal_public_key_pem:undefined});
+      if (storedAfterKeyGen.renewal_key_id) {
+        const { deleteKey } = await import('./zatca/windows-ksp.js');
+        await deleteKey(storedAfterKeyGen.renewal_key_id).catch(() => {});
+      }
       throw error;
     }
     try {
-      // Atomic: saveOnboardingCredential now handles key replacement + certificate save together
+      await complianceSecretStore.saveRawResponse?.({ ...result, environment, issuerId: profile.local_id, vat: profile.company_vat_number, csrFingerprint: computeCsrFingerprint(csr) }, 'renewal');
       const saved=await saveOnboardingCredential(profile,'production',result,environment,renewal);
       appendAudit(db,{actor:user.id,event:'compliance.certificate_renewed',entity_type:'certificate',entity_id:profile.local_id,details:{environment}});
       return saved;
@@ -1512,26 +1626,27 @@ route('POST','/api/compliance/certificate/migrate',async()=>{
     
     // Check if csr_config already exists and is locked
     const existingConfigRow = db.prepare("SELECT value FROM compliance_state WHERE key='csr_config'").get();
-    if (existingConfigRow) {
-      const existingConfig = JSON.parse(existingConfigRow.value);
+    const existingConfig = existingConfigRow ? JSON.parse(existingConfigRow.value) : null;
+    if (existingConfig) {
       // csr_config is locked after first CSR generation - reject any modification attempt
-      if (body && typeof body.invoiceType === 'string' && body.invoiceType.length === 4 && body.invoiceType !== existingConfig.invoiceType) {
+      if (body && body.invoiceType !== undefined && body.invoiceType !== existingConfig.invoiceType) {
         throw new HttpError(409, 'نوع الفوترة (invoiceType) مربوط ببصمة CSR ولا يمكن تغييره بعد التوليد');
       }
       // Only invoiceType is security-bound to the CSR fingerprint; other fields (industry, commonName) may be regenerated.
     }
     
     const company=getSetting(db,'company');
-    const config=buildCsrConfig(company, profile, body || {});
+    const config=buildCsrConfig(company, profile, { ...body, invoiceType: body?.invoiceType ?? existingConfig?.invoiceType });
     const storedCreds = await complianceSecretStore.load();
+    if (onboardingEnvironment() === 'production') await assertProductionKey(storedCreds);
 
     let result;
     if (storedCreds.key_id) {
       // KSP-backed non-exportable key
       const keyName = storedCreds.key_id;
       result = await createZatcaCsrWithKsp({ keyName, config });
-    } else if (storedCreds.private_key_pem) {
-      // Legacy exportable key (migration only)
+    } else if (storedCreds.private_key_pem && onboardingEnvironment() !== 'production') {
+      // Development and simulation can use the protected software key.
       const { createZatcaCsr } = await import('./zatca/csr.js');
       result = createZatcaCsr({ privateKeyPem: storedCreds.private_key_pem, config });
     } else {
@@ -1540,26 +1655,25 @@ route('POST','/api/compliance/certificate/migrate',async()=>{
 
     // Lock csr_config by storing it with the CSR fingerprint binding
     // The invoiceType is now permanently bound to this CSR fingerprint
+    const csrFingerprint = computeCsrFingerprint(result.csrPem);
     const lockedConfig = {
       ...config,
-      csrFingerprint: result.fingerprint,
+      csrFingerprint,
+      publicKeyFingerprint: result.fingerprint,
       lockedAt: new Date().toISOString(),
       locked: true
     };
     
     tx(db,()=>{
       db.prepare("INSERT INTO compliance_state(key,value) VALUES('csr_pem',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value").run(result.csrPem);
-      db.prepare("INSERT INTO compliance_state(key,value) VALUES('csr_fingerprint',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value").run(result.fingerprint);
-      // Always write locked config on first generation; subsequent generations are rejected above
-      if (!existingConfigRow) {
-        db.prepare("INSERT INTO compliance_state(key,value) VALUES('csr_config',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value").run(JSON.stringify(lockedConfig));
-      }
+      db.prepare("INSERT INTO compliance_state(key,value) VALUES('csr_fingerprint',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value").run(csrFingerprint);
+      db.prepare("INSERT INTO compliance_state(key,value) VALUES('csr_config',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value").run(JSON.stringify(lockedConfig));
     });
     for (const [uid, otp] of otpMemoryStore) {
       if (otp.profileLocalId === profile.local_id) otpMemoryStore.delete(uid);
     }
-    appendAudit(db,{actor:user.id,event:'compliance.csr_generated',entity_type:'csr',entity_id:profile.local_id,details:{template:config.template, invoiceType: config.invoiceType, csrFingerprint: result.fingerprint}});
-    return { csrPem: result.csrPem, fingerprint: result.fingerprint, subject: result.subject, invoiceType: config.invoiceType };
+    appendAudit(db,{actor:user.id,event:'compliance.csr_generated',entity_type:'csr',entity_id:profile.local_id,details:{template:config.template, invoiceType: config.invoiceType, csrFingerprint}});
+    return { csrPem: result.csrPem, fingerprint: result.fingerprint, csrFingerprint, subject: result.subject, invoiceType: config.invoiceType };
   }),{owner:true,external:true});
 
   route('POST','/api/compliance/csr/delete',({user})=>onboardingExclusive(async()=>{
@@ -1708,7 +1822,8 @@ route('POST','/api/compliance/certificate/migrate',async()=>{
     if (complianceChecks) {
       try {
         const checks = JSON.parse(complianceChecks);
-        checksStatus = ['388:01','381:01','383:01','388:02','381:02','383:02'].every(k => checks[k]?.passed && checks[k]?.requestID === complianceCredRequestID) ? 'passed' : 'failed';
+        const requiredKeys=currentComplianceDocumentKeys();
+        checksStatus = requiredKeys.length > 0 && requiredKeys.every(k => checks[k]?.passed && checks[k]?.requestID === complianceCredRequestID) ? 'passed' : 'failed';
       } catch {}
     }
     if (checksStatus !== 'passed') {
@@ -1742,13 +1857,11 @@ route('POST','/api/compliance/certificate/migrate',async()=>{
     const hasProductionCsid = productionCsid ? JSON.parse(productionCsid).status === 'active' : false;
     const engineReady = Boolean(complianceIssuanceInstance && stored.has_certificate && stored.has_private_key && stored.issuer_matches);
     const acceptancePassed = acceptance.pending === 0 && acceptance.passed === acceptance.total;
-    // For simulation environment, production mode is not required; for production environment, it is
-    const isProductionEnv = onboardingEnv === 'production';
-    const productionReady = (isProductionEnv ? mode === 'production' : true) && hasProductionCsid && engineReady && acceptancePassed;
+    const issuanceReady = mode === onboardingEnv && hasProductionCsid && engineReady && acceptancePassed;
 
-    if (!productionReady) {
+    if (!issuanceReady) {
       step = 10; stepStatus = 'current';
-      if (isProductionEnv && mode !== 'production') errors.push('فعّل وضع الإنتاج في الإعدادات.');
+      if (mode !== onboardingEnv) errors.push('فعّل بيئة الإصدار المسجلة في الإعدادات.');
       if (!hasProductionCsid) errors.push('CSID الإنتاج غير موجود.');
       if (!engineReady) errors.push('محرك الإصدار غير جاهز (مفتاح/شهادة/مخزن DPAPI).');
       if (!acceptancePassed) errors.push('اختبارات القبول غير مكتملة.');
@@ -1784,10 +1897,10 @@ route('POST','/api/compliance/certificate/migrate',async()=>{
         otp: { status: otpStatus },
         complianceCsid: complianceCsid ? JSON.parse(complianceCsid) : null,
         complianceChecks: complianceChecks ? JSON.parse(complianceChecks) : null,
-        acceptance: { total: acceptance.total, passed: acceptance.passed, pending: acceptance.pending },
+        acceptance: { total: acceptance.total, passed: acceptance.passed, pending: acceptance.pending, failed: acceptance.failed },
         productionCsid: productionCsid ? JSON.parse(productionCsid) : null,
         production: data.productionRejection ? { rejection: data.productionRejection } : undefined,
-        productionReady: step === 10 && stepStatus === 'completed',
+        productionReady: onboardingEnv === 'production' && step === 10 && stepStatus === 'completed',
       }
     };
   }
@@ -1826,10 +1939,9 @@ const environment = await getOnboardingEnvironment(db, releaseEnvironment);
     if (!hasIssuedCertificate(profile, stored)) requireSavedCsrActivity(csrPem);
     const csrFingerprint = db.prepare("SELECT value FROM compliance_state WHERE key='csr_fingerprint'").get()?.value || '';
 
-    // Check for duplicate OTP submission in memory store
     const existingOtp = otpMemoryStore.get(user.id);
-    if(existingOtp && existingOtp.code === otpCode && existingOtp.environment === environment && existingOtp.profileLocalId === profile.local_id){
-      throw new HttpError(409,'تم استخدام هذا الرمز مسبقاً. احصل على رمز جديد من بوابة فاتورة.');
+    if(existingOtp?.code === otpCode && existingOtp.environment === environment && existingOtp.profileLocalId === profile.local_id && existingOtp.csrFingerprint === csrFingerprint && existingOtp.vat === profile.company_vat_number && Date.now() - Date.parse(existingOtp.entered_at) <= 10 * 60 * 1000){
+      return {ok:true};
     }
 
     // Store OTP in memory only (not persisted to database), bound to onboarding context
@@ -1893,6 +2005,8 @@ const environment = await getOnboardingEnvironment(db, releaseEnvironment);
     if(!csrPem)throw new HttpError(409,'يجب إنشاء CSR أولاً');
     if(existingCsid)requireSavedCsrActivity(csrPem);
 
+    if (environment === 'production') await assertProductionKey(await complianceSecretStore.load());
+
     // Use the shared function which handles both simulation and production
     // Pass OTP from memory. Clear OTP on successful ZATCA response and on definitive
     // authority rejections (OTP is single-use/invalid). Keep it only for unknown external
@@ -1911,8 +2025,7 @@ const environment = await getOnboardingEnvironment(db, releaseEnvironment);
       otpMemoryStore.delete(user.id);
       return result;
     } catch (error) {
-      const errStatus = error?.httpStatus ?? error?.status;
-      const definitiveRejection = [400,401,403,409,422].includes(errStatus);
+      const definitiveRejection = error instanceof OnboardingGatewayError && [400,401,403,409,422].includes(error.httpStatus);
       if (definitiveRejection) {
         otpMemoryStore.delete(user.id);
       }
@@ -1954,12 +2067,15 @@ const environment = await getOnboardingEnvironment(db, releaseEnvironment);
       const currentChecks = JSON.parse(complianceValue('onboarding_checks') || '{}');
       const storedCredentials = await complianceSecretStore.load();
       const complianceRequestID = storedCredentials.compliance_credential?.requestID;
+      const environment = storedCredentials.compliance_credential?.environment;
+      const requiresVerifiedEvidence = environment === 'simulation' || environment === 'production';
       const checkResults = [];
       for (const doc of samples.documents) {
         const existing = currentChecks[doc.key];
         const sameIdentity = existing?.passed
           && complianceRequestID
           && existing.requestID === complianceRequestID
+          && (!requiresVerifiedEvidence || (existing.environment === environment && existing.sdk?.invoiceHash === doc.invoiceHash))
           && typeof existing.invoiceHash === 'string' && existing.invoiceHash
           && existing.invoiceHash === doc.invoiceHash
           && typeof existing.uuid === 'string' && existing.uuid

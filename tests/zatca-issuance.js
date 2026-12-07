@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { openDb } from '../server/db.js';
-import { archiveSignedComplianceDocument, createCreditNote, createDebitNote, createInvoice, getInvoice, recoverInterruptedComplianceWork, seedCompany, setSetting } from '../server/core.js';
+import { archiveSignedComplianceDocument, claimComplianceWork, createCreditNote, createDebitNote, createInvoice, getInvoice, recoverInterruptedComplianceWork, seedCompany, setSetting } from '../server/core.js';
 import { createComplianceIssuance } from '../server/zatca/issuance.js';
 
 const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'almuhtariz-zatca-issuance-'));
@@ -56,7 +56,7 @@ try {
             httpStatus: 200,
             result: {
               clearanceStatus: 'CLEARED',
-              clearedInvoice: Buffer.from('<cleared-invoice/>', 'utf8').toString('base64'),
+              clearedInvoice: Buffer.from(withQr(request.xml, finalQr), 'utf8').toString('base64'),
             },
             warnings:clearanceWarnings,
           };
@@ -127,7 +127,8 @@ try {
   assert.equal(retryIdentities.length,1,'an API replay during backoff does not submit again');
   const retryDelay=Date.parse(retryQueue.next_attempt_at)-Date.now();
   assert.ok(retryDelay>0&&retryDelay<=30000,'transient failures use the initial capped exponential backoff');
-  db.prepare("UPDATE regulatory_queue SET state='sending',next_attempt_at=NULL WHERE invoice_id=?").run(retryInvoice);
+  db.prepare('UPDATE regulatory_queue SET next_attempt_at=NULL WHERE invoice_id=?').run(retryInvoice);
+  claimComplianceWork(db,retryInvoice,'clearance');
   assert.equal(recoverInterruptedComplianceWork(db),1);
   assert.equal(db.prepare('SELECT state FROM regulatory_queue WHERE invoice_id=?').get(retryInvoice).state,'retry');
   db.prepare("UPDATE regulatory_queue SET next_attempt_at='2000-01-01T00:00:00.000Z' WHERE invoice_id=?").run(retryInvoice);
@@ -159,6 +160,7 @@ try {
   credential={state:'valid',expiresAt:'2099-12-31T23:59:59.000Z'};
   await flow.issue(db,expiredInvoice);
   assert.equal(getInvoice(db,expiredInvoice).status,'issued');
+  console.log('PASS: expired and revoked certificates block issuance before transport');
 
   clearanceState = 'rejected';
   const rejected = createInvoice(db, 1, {
@@ -174,7 +176,12 @@ try {
   assert.equal(db.prepare('SELECT state FROM regulatory_queue WHERE invoice_id=?').get(rejected).state, 'rejected');
   assert.ok(clearanceCalls >= 3);
   const following=createInvoice(db,1,{draft:true,lines:[{description:'بعد الرفض',qty:1,unit_price:'10.00',vat_rate:15}]});
-  await assert.rejects(()=>flow.issue(db,following),/إصدار امتثال غير مكتمل/);
+  const rejectedInvoice = getInvoice(db, rejected);
+  assert.equal((await flow.issue(db, following)).state, 'issued');
+  const followingInvoice = getInvoice(db, following);
+  assert.notEqual(followingInvoice.uuid, rejectedInvoice.uuid);
+  assert.equal(followingInvoice.icv, rejectedInvoice.icv + 1);
+  assert.equal(followingInvoice.pih, rejectedInvoice.hash);
   const mismatchedQr=Buffer.from('different-qr','utf8').toString('base64');
   db.prepare("UPDATE regulatory_queue SET operation='reporting',state='sending' WHERE invoice_id=?").run(rejected);
   const candidate=db.prepare("SELECT content FROM invoice_documents WHERE invoice_id=? AND kind='xml_candidate'").get(rejected).content;

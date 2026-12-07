@@ -19,8 +19,14 @@ assert.equal((await submit()).httpStatus,401);
 
 response={status:503,json:async()=>({validationResults:{warningMessages:['تأخير مؤقت']}})};
 const unavailable=await submit();
-assert.equal(unavailable.state,'retry');
+assert.equal(unavailable.state,'blocked');
+assert.match(unavailable.reason,/^transport: /);
 assert.deepEqual(unavailable.warnings,['تأخير مؤقت']);
+assert.equal((await submit('reporting')).state,'retry');
+
+response={status:200,json:async()=>null};
+assert.equal((await submit()).state,'blocked');
+assert.equal((await submit('reporting')).state,'retry');
 
 response={status:400,json:async()=>({validationResults:{errorMessages:[{message:'XML مرفوض'}]}})};
 const rejected=await submit();
@@ -57,8 +63,9 @@ assert.match(network.reason,/انقطع الاتصال/);
 
 assert.throws(()=>createTransport({environment:'production',binarySecurityToken:'',secret:'local-test-secret'}),/غير مهيأة/);
 assert.throws(()=>createTransport({environment:'production',binarySecurityToken:'local-test-token',secret:'',allowProduction:true}),/غير مهيأة/);
-const production=createTransport({environment:'production',binarySecurityToken:'local-test-token',secret:'local-test-secret',fetchImpl:async(url)=>{
+const production=createTransport({environment:'production',binarySecurityToken:'local-test-token',secret:'local-test-secret',fetchImpl:async(url,options)=>{
  assert.equal(url,'https://gw-fatoora.zatca.gov.sa/e-invoicing/core/invoices/clearance/single');
+ assert.equal(options.redirect,'manual');
  return {status:403,json:async()=>({})};
 }});
 assert.equal((await production.submit({operation:'clearance',uuid:'test-uuid',invoiceHash:'test-hash',xml,officialValidation})).state,'blocked');
@@ -92,6 +99,9 @@ const logJson=JSON.stringify(log);
 assert.ok(!logJson.includes('local-test-token'),'السجل لا يجب أن يحتوي على التوكن');
 assert.ok(!logJson.includes('local-test-secret'),'السجل لا يجب أن يحتوي على السر');
 assert.ok(!logJson.includes('Authorization'),'السجل لا يجب أن يحتوي على رأس التفويض');
+const clearanceConflict=await logTransport.submit({operation:'clearance',uuid:'test-uuid',invoiceHash:'test-hash',xml,officialValidation});
+assert.equal(clearanceConflict.state,'blocked');
+assert.match(clearanceConflict.reason,/^transport: /);
 
 // اختبار قراءة صيغة خطأ بديلة (error_code / error_message)
 const altTransport=createTransport({
