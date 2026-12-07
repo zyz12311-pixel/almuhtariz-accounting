@@ -409,6 +409,9 @@ export function createApp({ dbFile, licensePath, tls, complianceIssuance = null,
   // ---------- CSR configuration (unified field sources) ----------
   function buildCsrConfig(company, profile, overrides = {}) {
     const vat = String(company.vat_number || '');
+    if (overrides.organizationIdentifier !== undefined && String(overrides.organizationIdentifier).trim() !== vat) {
+      throw new HttpError(400, 'الرقم الضريبي في CSR يجب أن يطابق المنشأة');
+    }
     const isVatGroup = vat.length >= 11 && vat[10] === '1';
     const organizationName = String(overrides.organizationName || company.name_ar || '').trim();
     if (!organizationName) {
@@ -436,7 +439,7 @@ export function createApp({ dbFile, licensePath, tls, complianceIssuance = null,
     return {
       commonName,
       serialNumber: overrides.serialNumber || defaultSerialNumber,
-      organizationIdentifier: overrides.organizationIdentifier || company.vat_number,
+      organizationIdentifier: vat,
       organizationUnitName: defaultUnitName,
       organizationName,
       countryName: overrides.countryName || 'SA',
@@ -980,16 +983,25 @@ export function createApp({ dbFile, licensePath, tls, complianceIssuance = null,
     const profile=issuerProfile();
     return getIssuerKeyStatus(complianceSecretStore,profile?.local_id);
   },{owner:true});
-  route('POST','/api/compliance/issuer/key/generate',async()=>{
+  async function generateIssuerKey(user) {
     const profile=issuerProfile();
     if(!profile)throw new HttpError(409,'أنشئ ملف وحدة الإصدار المحلي قبل توليد المفتاح');
     if(!profile.company_vat_matches)throw new HttpError(409,'الرقم الضريبي لا يطابق ملف وحدة الإصدار؛ لم يُنشأ مفتاح');
     if(legacyComplianceCredentialsExist())throw new HttpError(409,'رحّل بيانات الاعتماد القديمة أو عالجها قبل توليد مفتاح جديد');
     if(!complianceSecretStore)throw new HttpError(503,'مخزن DPAPI غير متاح على هذا الخادم؛ لم يُنشأ المفتاح');
-    const environment=getSetting(db,'compliance').mode;
-    const result=await generateAndStoreIssuerKey(complianceSecretStore,profile.local_id,environment);
-    return{generated:true,...result};
-  },{owner:true,external:true});
+    let result;
+    try {
+      result=await generateAndStoreIssuerKey(complianceSecretStore,profile.local_id,onboardingEnvironment());
+    } catch(error) {
+      if(error instanceof IssuerKeyConflict)throw new HttpError(409,error.message);
+      throw error;
+    }
+    appendAudit(db,{actor:user.id,event:'compliance.issuer_key_generated',entity_type:'issuer_key',entity_id:profile.local_id,details:{fingerprint:result.fingerprint,algorithm:result.algorithm}});
+    return result;
+  }
+  route('POST','/api/compliance/issuer/key/generate',async({user})=>({
+    generated:true,...await generateIssuerKey(user),
+  }),{owner:true,external:true});
   route('GET','/api/compliance/certificate',async()=>{
     const profile=issuerProfile(),stored=await storedCredentialState(profile?.local_id);
     const configured=stored.issuer_matches&&stored.has_certificate;
@@ -1048,7 +1060,8 @@ route('POST','/api/compliance/certificate/migrate',async()=>{
   },{owner:true,external:true});
 
   // Onboarding credentials remain in the issuer-bound DPAPI store.
-  const onboardingEnvironment=()=>['simulation','production','sandbox'].includes(releaseEnvironment)?releaseEnvironment:complianceValue('onboarding_environment')||'simulation';
+  const fixedOnboardingEnvironment=['simulation','production','sandbox'].includes(releaseEnvironment)?releaseEnvironment:null;
+  const onboardingEnvironment=()=>fixedOnboardingEnvironment||complianceValue('onboarding_environment')||'simulation';
   async function acceptanceForCurrentIssuer(){
     const profile=issuerProfile();
     const stored=profile && await complianceSecretStore?.load();
@@ -1602,8 +1615,8 @@ route('POST','/api/compliance/certificate/migrate',async()=>{
     const acceptance=await acceptanceForCurrentIssuer();
     const mode = getSetting(db,'compliance').mode;
     const onboardingEnvRow = db.prepare("SELECT value FROM compliance_state WHERE key='onboarding_environment'").get();
-    const onboardingEnvExplicit = Boolean(onboardingEnvRow);
-    const onboardingEnv = onboardingEnvRow?.value || 'simulation';
+    const onboardingEnvExplicit = Boolean(fixedOnboardingEnvironment || onboardingEnvRow);
+    const onboardingEnv = onboardingEnvironment();
 
     // Determine current step (1-10) - stop at first incomplete step
     let step = 1;
@@ -2049,21 +2062,7 @@ const environment = await getOnboardingEnvironment(db, releaseEnvironment);
   // The guided flow now calls PUT /api/settings/compliance with mode: 'production' and confirm: true
   // All validation is handled by the original gate in the settings route
 
-  route('POST','/api/compliance/key/generate',async({body,user})=>{
-    if(user.role!=='owner')throw new HttpError(403, 'إدارة مفاتيح وحدة الإصدار للمالك فقط');
-    if(!complianceSecretStore)throw new HttpError(503, 'مخزن أسرار Windows DPAPI غير مهيأ');
-    const profile=issuerProfile();
-    if(!profile)throw new HttpError(409, 'أنشئ ملف وحدة الإصدار المحلي أولاً');
-    const environment=getSetting(db,'compliance').mode;
-    try {
-      const result = await generateAndStoreIssuerKey(complianceSecretStore, profile.local_id, environment);
-      appendAudit(db,{actor:user.id,event:'compliance.issuer_key_generated',entity_type:'issuer_key',entity_id:profile.local_id,details:{fingerprint:result.fingerprint,algorithm:result.algorithm}});
-      return { fingerprint: result.fingerprint, generated_at: result.generated_at, algorithm: result.algorithm };
-    } catch(error) {
-      if(error instanceof IssuerKeyConflict)throw new HttpError(409, error.message);
-      throw error;
-    }
-  },{owner:true,external:true});
+  route('POST','/api/compliance/key/generate',({user})=>generateIssuerKey(user),{owner:true,external:true});
 
   route('POST','/api/invoices/:id/sign',async({params,user})=>{
     if(user.role!=='owner')throw new HttpError(403, 'للمالك فقط');

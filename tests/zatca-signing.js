@@ -86,6 +86,8 @@ try {
   ok('تخزين مفتاح ECDSA secp256k1 من SDK في مخزن DPAPI');
 
   // 5. إنشاء CSR لوحدة الإصدار
+  const mismatchedCsr = await call('POST', '/api/compliance/csr/generate', { organizationIdentifier: '399999999999993' }, cookie);
+  assert.equal(mismatchedCsr.st, 400);
   const csrGen = await call('POST', '/api/compliance/csr/generate', {}, cookie);
   console.log('CSR generate response:', csrGen.st, JSON.stringify(csrGen.j));
   assert.equal(csrGen.st, 200, 'CSR generation failed: ' + JSON.stringify(csrGen.j));
