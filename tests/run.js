@@ -16,6 +16,7 @@ await import('./zatca-issuance.js');
 await import('./zatca-transport.js');
 await import('./zatca-renewal-transport.js');
 await import('./zatca-recovery.js');
+await import('./zatca-failure-injection.js');
 await import('./zatca-idempotency.js');
 await import('./windows-dpapi.js');
 await import('./issuer-identity.js');

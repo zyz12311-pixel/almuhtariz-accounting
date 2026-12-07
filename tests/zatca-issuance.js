@@ -160,6 +160,7 @@ try {
   credential={state:'valid',expiresAt:'2099-12-31T23:59:59.000Z'};
   await flow.issue(db,expiredInvoice);
   assert.equal(getInvoice(db,expiredInvoice).status,'issued');
+  console.log('PASS: expired and revoked certificates block issuance before transport');
 
   clearanceState = 'rejected';
   const rejected = createInvoice(db, 1, {

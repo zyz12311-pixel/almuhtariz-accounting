@@ -2,6 +2,7 @@ import { createHash, createPublicKey, verify } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { INIT_HASH } from './core.js';
 
 const items = [
   ['standard-invoice', 'فاتورة ضريبية — 388', 'محلي ورسمي'],
@@ -115,39 +116,41 @@ export function complianceAcceptance({ db, credential, environment } = {}) {
   const sdkEvidence = (document, required) => {
     const check = checks[document.key];
     const sdk = check?.sdk;
-    if (!check?.passed || check.requestID !== requestID || check.uuid !== document.uuid ||
+    if (!check?.passed || check.environment !== environment || check.requestID !== requestID || check.uuid !== document.uuid ||
         check.invoiceHash !== document.invoiceHash || sdk?.invoiceHash !== document.invoiceHash ||
         typeof document.xml !== 'string' || !Number.isFinite(Date.parse(sdk?.validatedAt))) return false;
     const digest = createHash('sha256').update(document.xml,'utf8').digest('base64');
-    return sdk.xmlSha256 === digest && required.every(name=>sdk.checks?.some(row=>row.check===name && row.result==='PASSED'));
+    return sdk.xmlSha256 === digest && Array.isArray(sdk.checks) &&
+      required.every(name=>sdk.checks.some(row=>row.check===name && row.result==='PASSED'));
   };
   const sdkChecks = {'xml-hash':['XSD','EN','KSA'],'digital-signature':['SIGNATURE'],'qr-code':['QR'],'icv-pih':['PIH']};
-  const productionEngineering = environment === 'production' ? trustedEngineeringEvidence() : null;
-  const scopedItems = environment === 'production' && requiredKeys.length ? items.filter(item=>{
+  const requiresVerifiedEvidence = environment === 'production' || environment === 'simulation';
+  const engineeringEvidence = requiresVerifiedEvidence ? trustedEngineeringEvidence() : null;
+  const scopedItems = requiresVerifiedEvidence && requiredKeys.length ? items.filter(item=>{
     const key=documentKeys.get(item.id);
     return key ? requiredKeys.includes(key) : lockedScope !== '1000' || !['digital-signature','qr-code'].includes(item.id);
   }) : items;
   const evaluated = scopedItems.map(item => {
     const key = documentKeys.get(item.id);
     if (!key) {
-      if (environment === 'production' && sdkChecks[item.id]) {
+      if (requiresVerifiedEvidence && sdkChecks[item.id]) {
         const targets = ['digital-signature','qr-code'].includes(item.id)
           ? orderedDocuments.filter(doc=>doc.key.endsWith(':02')) : orderedDocuments;
         if (targets.length && targets.every((doc,index)=>sdkEvidence(doc,sdkChecks[item.id]) &&
-            (item.id !== 'icv-pih' || index === 0 || checks[doc.key].sdk.expectedPih === targets[index-1].invoiceHash))) {
+            (item.id !== 'icv-pih' || checks[doc.key].sdk.expectedPih === (index === 0 ? INIT_HASH : targets[index-1].invoiceHash)))) {
           return { ...item, status:'passed', evidence:{source:'official-sdk',environment,
             documents:targets.map(doc=>({uuid:doc.uuid,xmlSha256:checks[doc.key].sdk.xmlSha256,checkedAt:checks[doc.key].sdk.validatedAt}))} };
         }
         return item;
       }
-      const result = environment === 'production' ? productionEngineering?.[item.id] : testEvidence?.[item.id];
+      const result = requiresVerifiedEvidence ? engineeringEvidence?.[item.id] : testEvidence?.[item.id];
       if (!result || !['passed','failed'].includes(result.status) ||
           !Number.isFinite(Date.parse(result.checkedAt)) || typeof result.detail !== 'string' ||
           !Array.isArray(result.proofs) || !result.proofs.length ||
           !result.proofs.every(proof => typeof proof?.file === 'string' && /^[a-z0-9_.-]{1,120}$/i.test(proof.file) &&
             /^[a-f0-9]{64}$/i.test(proof.sha256))) return item;
       return { ...item, status: result.status, evidence: {
-        source: 'acceptance-test-run', environment: environment === 'production' ? 'isolated' : environment, checkedAt: result.checkedAt,
+        source: 'acceptance-test-run', environment: requiresVerifiedEvidence ? 'isolated' : environment, checkedAt: result.checkedAt,
         detail: result.detail, proofs: result.proofs,
       } };
     }
@@ -158,7 +161,8 @@ export function complianceAcceptance({ db, credential, environment } = {}) {
         !document.uuid || document.uuid !== check.uuid ||
         !document.invoiceHash || document.invoiceHash !== check.invoiceHash ||
         !Number.isFinite(Date.parse(check.checked_at))) return item;
-    if (environment === 'production' && check.passed && !sdkEvidence(document,['XSD','EN','KSA','PIH'])) return item;
+    if (requiresVerifiedEvidence && (check.environment !== environment ||
+        (check.passed && !sdkEvidence(document,['XSD','EN','KSA','PIH'])))) return item;
     const passed = check.passed === true && ['PASS', 'WARNING'].includes(check.status);
     return { ...item, status: passed ? 'passed' : 'failed', evidence: {
       source: 'zatca-onboarding-check', environment, checkedAt: check.checked_at,

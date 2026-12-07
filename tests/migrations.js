@@ -2,6 +2,8 @@ import { createHash } from 'node:crypto';
 import { createInvoice, INIT_HASH, prepareComplianceIssue, recoverInterruptedComplianceWork, seedCompany, setSetting } from '../server/core.js';
 import { migrate } from '../server/migrate.js';
 import { createComplianceIssuance } from '../server/zatca/issuance.js';
+import { getOfficialSdkRuntime, signWithOfficialSdk, validateWithOfficialSdk } from '../server/zatca/runtime-sdk.js';
+import { extractZatcaQr } from '../server/zatca/qr.js';
 import assert from 'node:assert/strict';import fs from 'node:fs';import os from 'node:os';import path from 'node:path';import {DatabaseSync} from 'node:sqlite';import {openDb} from '../server/db.js';
 const dir=fs.mkdtempSync(path.join(os.tmpdir(),'almuhtariz-migrate-')),file=path.join(dir,'legacy.db');let db=new DatabaseSync(file);
 db.exec(fs.readFileSync(new URL('../server/schema.sql',import.meta.url),'utf8'));
@@ -190,22 +192,36 @@ async function testPopulatedZatcaUpgrade() {
     db.close();
     db = null;
 
+    const useRealSdk = process.env.ZATCA_QA_REAL_MIGRATION === '1';
+    if (useRealSdk) assert.ok(process.env.ZATCA_XMLSEC_CLASSPATH, 'The migration SDK run requires Santuario');
+    const { sdkSettings } = useRealSdk ? await getOfficialSdkRuntime() : {};
+    const certificatePem = sdkSettings && fs.readFileSync(sdkSettings.certPath, 'utf8');
+    const privateKeyPem = sdkSettings && fs.readFileSync(sdkSettings.privateKeyPath, 'utf8');
     for (const [previousVersion, file] of process.env.ZATCA_XMLSEC_CLASSPATH ? [[28,source],[30,version30]] : []) {
       db = openDb(file);
       seedCompany(db, 'منشأة اختبار الترقية');
       setSetting(db, 'company', {
-        name_ar: 'منشأة اختبار الترقية', vat_number: '300000000000003', cr_number: '1234567890',
+        name_ar: 'منشأة اختبار الترقية', vat_number: useRealSdk ? '399999999900003' : '300000000000003', cr_number: '1234567890',
         street: 'شارع الاختبار', building_number: '1234', district: 'الحي', city: 'الرياض',
         postal_code: '12345', country_code: 'SA',
       });
       db.exec("INSERT INTO counters VALUES('inv:A',3),('entry',1); UPDATE regulatory_queue SET state='rejected' WHERE invoice_id=2");
       const qr = Buffer.from('synthetic migration QR').toString('base64');
       const flow = createComplianceIssuance({
-        signer: async ({ invoiceXml, invoiceHash }) => ({
+        signer: useRealSdk ? async ({ invoiceXml }) => {
+          const signed = await signWithOfficialSdk({ invoiceXml, privateKeyPem, certificatePem });
+          return { ...signed, qr: extractZatcaQr(signed.xml) };
+        } : async ({ invoiceXml, invoiceHash }) => ({
           xml: invoiceXml.replace('</Invoice>', `<cac:AdditionalDocumentReference><cbc:ID>QR</cbc:ID><cac:Attachment><cbc:EmbeddedDocumentBinaryObject>${qr}</cbc:EmbeddedDocumentBinaryObject></cac:Attachment></cac:AdditionalDocumentReference></Invoice>`),
           qr, invoiceHash,
         }),
-        validateXml: async xml => ({ passed: true, xmlSha256: digest(xml) }),
+        validateXml: useRealSdk ? async (xml, options) => {
+          const validated = await validateWithOfficialSdk(xml, { ...options, certificatePem, collectInvoiceHash: true });
+          for (const check of ['XSD','EN','KSA','PIH','QR','SIGNATURE']) {
+            assert.ok(validated.checks.some(result => result.check === check && result.result === 'PASSED'), check);
+          }
+          return validated;
+        } : async xml => ({ passed: true, xmlSha256: digest(xml) }),
         certificateStatus: async () => ({ state: 'valid', expiresAt: '2099-01-01' }),
         transport: { submit: async () => assert.fail('Migration tests must not submit invoices') },
       });
@@ -216,9 +232,10 @@ async function testPopulatedZatcaUpgrade() {
         const id = createInvoice(db, 1, { draft: true, lines: [{ description: 'خدمة بعد الترقية', qty: 1, unit_price: '100.00', vat_rate: 15 }] });
         assert.equal((await flow.issue(db, id)).state, 'issued');
         const invoice = db.prepare('SELECT environment,icv,pih,qr FROM invoices WHERE id=?').get(id);
-        assert.deepEqual(Object.values(invoice), [environment,icv,pih,qr]);
+        const signedXml = db.prepare("SELECT content FROM invoice_documents WHERE invoice_id=? AND kind='signed_xml'").get(id).content;
+        assert.deepEqual(Object.values(invoice), [environment,icv,pih,useRealSdk ? extractZatcaQr(signedXml) : qr]);
         assert.equal(db.prepare("SELECT COUNT(*) n FROM journal_entries WHERE source_type='invoice' AND source_id=?").get(id).n, 1);
-        console.log(`PASS: first ${environment} invoice after v${previousVersion} upgrade has ICV ${icv}, expected PIH and a journal entry`);
+        console.log(`PASS: first ${environment} invoice after v${previousVersion} upgrade has ICV ${icv}, expected PIH and a journal entry${useRealSdk ? ' (SDK XSD/EN/KSA/PIH/QR/SIGNATURE passed)' : ''}`);
       }
       db.close();
       db = null;

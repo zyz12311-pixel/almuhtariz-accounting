@@ -4,6 +4,9 @@ import crypto from 'node:crypto';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
+import { acceptanceRuntimeDigest, complianceAcceptance } from '../server/compliance-acceptance.js';
+import { createInvoice, seedCompany } from '../server/core.js';
+import { checkComplianceDocument } from '../server/zatca/onboarding.js';
 
 const isDirect = process.argv[1] && pathToFileURL(process.argv[1]).href === import.meta.url;
 
@@ -340,14 +343,20 @@ function setupMockSdk() {
   prevNodeEnv = process.env.NODE_ENV;
   process.env.NODE_ENV = 'test';
   process.env.ALLOW_ZATCA_TEST_HOOKS = '1';
+  const signedHashes = new Map();
   globalThis.__ZATCA_TEST_SIGN__ = async ({ invoiceXml }) => {
     const hash = crypto.createHash('sha256').update(invoiceXml).digest('base64');
     const signedXml = invoiceXml.includes('<ext:UBLExtensions>')
       ? invoiceXml
       : invoiceXml.replace('<cbc:ProfileID>', '<ext:UBLExtensions><ext:UBLExtension><ext:ExtensionURI>urn:oasis:names:specification:ubl:dsig:enveloped:xades</ext:ExtensionURI><ext:ExtensionContent><sig:UBLDocumentSignatures xmlns:sig="urn:oasis:names:specification:ubl:schema:xsd:CommonSignatureComponents-2" xmlns:sac="urn:oasis:names:specification:ubl:schema:xsd:SignatureAggregateComponents-2" xmlns:sbc="urn:oasis:names:specification:ubl:schema:xsd:SignatureBasicComponents-2"><sac:SignatureInformation><cbc:ID>urn:oasis:names:specification:ubl:signature:1</cbc:ID><sbc:ReferencedSignatureID>urn:oasis:names:specification:ubl:signature:Invoice</sbc:ReferencedSignatureID></sac:SignatureInformation></sig:UBLDocumentSignatures></ext:ExtensionContent></ext:UBLExtension></ext:UBLExtensions><cbc:ProfileID>');
+    signedHashes.set(signedXml, hash);
     return { xml: signedXml, invoiceHash: hash };
   };
-  globalThis.__ZATCA_TEST_VALIDATE__ = async () => ({ valid: true, warnings: [], errors: [] });
+  globalThis.__ZATCA_TEST_VALIDATE__ = async (xml, { collectInvoiceHash }) => ({
+    passed: true, xmlSha256: crypto.createHash('sha256').update(xml).digest('base64'),
+    invoiceHash: collectInvoiceHash ? signedHashes.get(xml) : null, validatedAt: new Date().toISOString(),
+    checks: ['XSD', 'EN', 'KSA', 'PIH', 'QR', 'SIGNATURE'].map(check => ({ check, result: 'PASSED' })),
+  });
   globalThis.__ZATCA_TEST_HASH__ = ({ invoice, company, buyer, taxes }) => {
     // Simple deterministic hash for testing (no C14N SDK needed)
     const payload = JSON.stringify({ number: invoice.number, uuid: invoice.uuid, icv: invoice.icv, pih: invoice.pih, subtotal: invoice.subtotal, vat: invoice.vat, total: invoice.total });
@@ -361,6 +370,111 @@ function teardownMockSdk() {
   delete globalThis.__ZATCA_TEST_SIGN__;
   delete globalThis.__ZATCA_TEST_VALIDATE__;
   delete globalThis.__ZATCA_TEST_HASH__;
+}
+
+async function verifySimulationActivation(db, complianceSecretStore, profile, current) {
+  const environment = 'simulation';
+  const activate = mode => postJson(`${baseUrl}/api/settings/compliance`, { mode }, 'PUT');
+  const readAcceptance = async () => (await getJson(`${baseUrl}/api/compliance/acceptance`)).data;
+  const updateState = db.prepare('INSERT INTO compliance_state(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value');
+  const checks = JSON.parse(db.prepare("SELECT value FROM compliance_state WHERE key='onboarding_checks'").get().value);
+  const batch = JSON.parse(db.prepare('SELECT value FROM compliance_state WHERE key=?').get(`compliance_batch_${current.requestID}_${environment}`).value);
+  const evidenceEnv = ['ZATCA_ACCEPTANCE_EVIDENCE', 'ZATCA_ACCEPTANCE_PUBLIC_KEY', 'ZATCA_JAVA', 'ZATCA_SDK_HOME'];
+  const previous = Object.fromEntries(evidenceEnv.map(name => [name, process.env[name]]));
+  try {
+    const { publicKey, privateKey } = crypto.generateKeyPairSync('ed25519');
+    const evidenceFile = path.join(testDir, 'qa-evidence.json');
+    const keyFile = path.join(testDir, 'qa-public.pem');
+    const proofFile = path.join(testDir, 'fixture.log');
+    const proof = 'isolated HTTP regression fixture only\n';
+    await fs.writeFile(proofFile, proof);
+    await fs.writeFile(keyFile, publicKey.export({ type: 'spki', format: 'pem' }));
+    process.env.ZATCA_ACCEPTANCE_EVIDENCE = evidenceFile;
+    process.env.ZATCA_ACCEPTANCE_PUBLIC_KEY = keyFile;
+    assert.match((await activate(environment)).data.error, /القبول غير مكتملة/);
+    assert.deepEqual((({ total, passed }) => [total, passed])(await readAcceptance()), [16,10]);
+
+    const ids = ['concurrent-issuance','network-interruption','certificate-expiry','backup-restore','entity-isolation','accounting-regression'];
+    const item = { status: 'passed', checkedAt: new Date().toISOString(), detail: 'Isolated fixture',
+      proofs: [{ file: 'fixture.log', sha256: crypto.createHash('sha256').update(proof).digest('hex') }] };
+    const report = { environment: 'isolated', runtimeDigest: acceptanceRuntimeDigest(), items: Object.fromEntries(ids.map(id => [id, item])) };
+    const seal = async changes => {
+      const payload = JSON.stringify({ ...report, ...changes });
+      const signature = crypto.sign(null, Buffer.from(payload), privateKey).toString('base64');
+      await fs.writeFile(evidenceFile, JSON.stringify({ payload, signature }));
+    };
+    await seal({ environment: 'sandbox' });
+    assert.equal((await readAcceptance()).passed, 10);
+    await seal({ runtimeDigest: '0'.repeat(64) });
+    assert.equal((await readAcceptance()).passed, 10);
+    await seal({});
+    await fs.appendFile(proofFile, 'tampered');
+    assert.equal((await readAcceptance()).passed, 10);
+    await fs.writeFile(proofFile, proof);
+    assert.equal((await readAcceptance()).passed, 16);
+
+    updateState.run(`compliance_batch_${current.requestID}_production`, JSON.stringify({ ...batch, environment: 'production' }));
+    const other = complianceAcceptance({ db, credential: { ...current, environment: 'production' }, environment: 'production' });
+    assert.deepEqual([other.total, other.passed], [16,6]);
+
+    const staleChecks = structuredClone(checks);
+    staleChecks['388:01'].environment = 'sandbox';
+    updateState.run('onboarding_checks', JSON.stringify(staleChecks));
+    assert.match((await activate(environment)).data.error, /القبول غير مكتملة/);
+    setupMockFetch([createCheckDocumentResponse(true, '388:01')]);
+    try {
+      assert.equal((await checkComplianceDocument({ profile, db, complianceSecretStore, releaseEnvironment: environment,
+        key: '388:01', validateWithOfficialSdk: globalThis.__ZATCA_TEST_VALIDATE__ })).passed, true);
+    } finally { restoreFetch(); }
+    assert.equal((await readAcceptance()).passed, 16);
+
+    if (!process.env.ZATCA_JAVA || !process.env.ZATCA_SDK_HOME) {
+      // Activation checks installed paths only. CI uses a path fixture when the SDK is absent.
+      const sdk = path.join(testDir, 'fixture-sdk');
+      await fs.mkdir(path.join(sdk, 'Apps'), { recursive: true });
+      await fs.mkdir(path.join(sdk, 'Configuration'));
+      await fs.writeFile(path.join(sdk, 'Configuration', 'defaults.json'), '{}');
+      await fs.writeFile(path.join(sdk, 'Apps', 'zatca-einvoicing-sdk-238-R3.4.8.jar'), 'QA fixture');
+      process.env.ZATCA_JAVA = process.execPath;
+      process.env.ZATCA_SDK_HOME = sdk;
+    }
+    seedCompany(db, 'منشأة اختبار');
+    const addInvoice = (draft) => createInvoice(db, 1, { draft, lines: [{ description: 'Upgrade QA', qty: 1, unit_price: '100', vat_rate: 15 }] });
+    const legacyId = addInvoice(false);
+    const snapshot = () => [
+      db.prepare('SELECT * FROM invoices WHERE id=?').get(legacyId),
+      db.prepare('SELECT * FROM invoice_documents WHERE invoice_id=?').all(legacyId),
+      db.prepare('SELECT * FROM journal_entries WHERE source_id=?').all(legacyId),
+      db.prepare('SELECT * FROM regulatory_queue WHERE invoice_id=?').get(legacyId),
+    ];
+    const before = snapshot();
+    assert.equal(before[0].environment, 'development');
+    db.exec('SAVEPOINT previous_submissions');
+    try {
+      db.prepare("UPDATE regulatory_queue SET last_error='auth: QA unresolved' WHERE invoice_id=?").run(legacyId);
+      assert.equal((await activate(environment)).status, 409);
+    } finally { db.exec('ROLLBACK TO previous_submissions; RELEASE previous_submissions'); }
+    for (const [status, historyEnv] of [['draft','development'], ['issued','production']]) {
+      db.exec('SAVEPOINT incompatible_history');
+      try {
+        db.prepare("UPDATE invoices SET number='QA-RESERVED',status=?,environment=? WHERE id=?").run(status, historyEnv, addInvoice(true));
+        const blocked = await activate(environment);
+        assert.equal(blocked.status, 409);
+        assert.match(blocked.data.error, /مستندات محجوزة أو سجل إصدار/);
+      } finally { db.exec('ROLLBACK TO incompatible_history; RELEASE incompatible_history'); }
+    }
+    const activated = await activate(environment);
+    assert.equal(activated.status, 200, JSON.stringify(activated.data));
+    assert.equal(activated.data.mode, environment);
+    assert.deepEqual(snapshot(), before);
+    assert.equal((await activate('production')).status, 409);
+    console.log('PASS: Simulation activation verifies scoped evidence, refuses foreign or reserved history, and preserves issued development invoices and journals');
+  } finally {
+    for (const [name, value] of Object.entries(previous)) {
+      if (value === undefined) delete process.env[name];
+      else process.env[name] = value;
+    }
+  }
 }
 
 async function runIntegrationTest() {
@@ -636,6 +750,7 @@ async function runIntegrationTest() {
     status = await getJson(`${baseUrl}/api/compliance/flow/status`);
     assert.equal(status.status, 200);
     console.log('✓ Final step:', status.data.step, status.data.stepStatus);
+    if (testEnvironment === 'simulation') await verifySimulationActivation(db, complianceSecretStore, profile, current);
 
     // Verify no double-lock occurred
     console.log('\n✓ No double-lock detected - all sequential requests succeeded');

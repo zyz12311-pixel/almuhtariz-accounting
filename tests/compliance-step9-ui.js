@@ -7,8 +7,9 @@ for (const [environment, step, label, rejectionSaved, activeCertificate] of [
   ['sandbox', 10, 'طلب شهادة تشغيل Sandbox', false, true],
   ['production', 9, 'طلب CSID الإنتاج'],
   ['production', 8, 'طلب CSID الإنتاج'],
+  ['simulation', 10, 'طلب CSID الإنتاج', false, true],
 ]) {
-  const acceptance = { passed: 6, total: 16, pending: 10, items: [] };
+  const acceptance = { passed: environment === 'simulation' ? 16 : 6, total: 16, pending: environment === 'simulation' ? 0 : 10, items: [] };
   const complianceCsid = { environment, status: 'active' };
   const rejection = 'أعادت Sandbox شهادة تشغيل بمفتاح عام مختلف عن مفتاح الوحدة.';
   const flow = {
@@ -26,7 +27,7 @@ for (const [environment, step, label, rejectionSaved, activeCertificate] of [
     'compliance/lists/queue': { rows: [] },
     'compliance/attempts': { rows: [] },
     'compliance/acceptance': acceptance,
-    'compliance/csid': { samples, compliance: complianceCsid, production: activeCertificate ? { environment, status: 'active', csid: 'fixture' } : null },
+    'compliance/csid': { environment, samples, compliance: complianceCsid, production: activeCertificate ? { environment, status: 'active', csid: 'fixture' } : null },
   };
   const captured = Symbol('captured markup before binding browser events');
   let html;
@@ -53,9 +54,10 @@ for (const [environment, step, label, rejectionSaved, activeCertificate] of [
   assert.match(html, /<input id="onboarding-check-xml"[^>]+\bhidden\b/);
   const trialSucceeded = 'نجح اختبار طلب الشهادة في Sandbox';
   const operatingInactive = 'شهادة التشغيل غير مفعّلة للوحدة.';
-  assert.equal(html.includes(trialSucceeded), Boolean(rejectionSaved || activeCertificate));
+  assert.equal(html.includes(trialSucceeded), environment === 'sandbox' && Boolean(rejectionSaved || activeCertificate));
   assert.equal(html.includes(operatingInactive), environment === 'sandbox' && !activeCertificate);
   assert.equal(html.includes(rejection), Boolean(rejectionSaved));
-  assert.equal(html.includes('شهادة التشغيل محفوظة ونشطة في Sandbox'), Boolean(activeCertificate));
+  assert.equal(html.includes('شهادة التشغيل محفوظة ونشطة في Sandbox'), environment === 'sandbox' && Boolean(activeCertificate));
+  if (environment === 'simulation') assert.match(html, /<button class="p" id="flow-prod-activate" >تفعيل المحاكاة/);
 }
-console.log('Compliance Step 9 panel renders in Sandbox and production');
+console.log('Compliance Step 9 panel renders in Sandbox and production; Simulation activation is available after acceptance');

@@ -3,7 +3,7 @@ import { DOMParser } from '@xmldom/xmldom';
 import { requestOnboarding, OnboardingGatewayError } from './transport.js';
 import { buildInvoiceXml, regulatoryCandidateHash } from '../zatca/xml.js';
 import { nowRiyadh } from '../lib.js';
-import { INIT_HASH } from '../core.js';
+import { getSetting as readSetting, INIT_HASH } from '../core.js';
 import { signWithOfficialSdk } from './runtime-sdk.js';
 import { validateWithOfficialSdk } from './runtime-sdk.js';
 import { getOfficialSdkRuntime, checkOfficialSdkConfiguration } from './runtime-sdk.js';
@@ -545,10 +545,8 @@ export async function checkComplianceDocument({ profile, xml, key, db, complianc
     throw new Error('بيانات الامتثال غير مطابقة');
   }
 
-  if (db.prepare("SELECT value FROM compliance_state WHERE key='csid_production'").get()?.value) {
-    throw new Error('اكتمل تسجيل الوحدة');
-  }
-
+  const hasOperatingCredential = Boolean(db.prepare("SELECT 1 FROM compliance_state WHERE key='csid_production'").get());
+  const requiresVerifiedEvidence = environment === 'production' || environment === 'simulation';
   // Load batch to get requiredKeys and invoiceType for validation
   const batchKey = `compliance_batch_${credentials.requestID}_${environment}`;
   const batchRow = db.prepare("SELECT value FROM compliance_state WHERE key=?").get(batchKey);
@@ -562,7 +560,7 @@ export async function checkComplianceDocument({ profile, xml, key, db, complianc
 
   // If key is provided, try to load from saved batch for resume capability
   if (key) {
-    if (batch && batch.complianceRequestID === credentials.requestID) {
+    if (batch?.complianceRequestID === credentials.requestID && batch.environment === environment) {
       const doc = batch.documents.find(d => d.key === key);
       if (doc) {
         signed = { xml: doc.xml, invoiceHash: doc.invoiceHash };
@@ -570,6 +568,10 @@ export async function checkComplianceDocument({ profile, xml, key, db, complianc
         invoiceHash = doc.invoiceHash;
       }
     }
+  }
+
+  if (hasOperatingCredential && (!signed || !requiresVerifiedEvidence || readSetting(db, 'compliance').mode !== 'development')) {
+    throw new Error('اكتمل تسجيل الوحدة');
   }
 
     // Fallback: sign the provided XML (for custom documents or if no batch)
@@ -622,21 +624,23 @@ export async function checkComplianceDocument({ profile, xml, key, db, complianc
   const checks = JSON.parse(db.prepare("SELECT value FROM compliance_state WHERE key='onboarding_checks'").get()?.value || '{}');
   const previous = checks[order[order.indexOf(docKey) - 1]];
   const expectedPih = docKey === order[0] ? INIT_HASH :
-    previous?.passed && previous.requestID === credentials.requestID ? previous.invoiceHash : null;
+    previous?.passed && previous.requestID === credentials.requestID &&
+      (!requiresVerifiedEvidence || previous.environment === environment) ? previous.invoiceHash : null;
 
   if (!expectedPih) {
     throw new Error('تحقق من العينة السابقة أولاً لإثبات تسلسل البصمات');
   }
 
   const sdk = await validateFn(signed.xml, {
-    operation: 'onboarding-check', expectedPih, certificatePem: stored.certificate_pem,
-    collectInvoiceHash: environment === 'production',
+    operation: 'onboarding-check', expectedPih,
+    certificatePem: hasOperatingCredential ? decodeZatcaCertificate(credentials.binarySecurityToken).pem : stored.certificate_pem,
+    collectInvoiceHash: requiresVerifiedEvidence,
   });
   const xmlSha256 = crypto.createHash('sha256').update(signed.xml,'utf8').digest('base64');
-  if (environment === 'production' &&
+  if (requiresVerifiedEvidence &&
       (!sdk?.passed || sdk.xmlSha256 !== xmlSha256 || sdk.invoiceHash !== invoiceHash ||
        (docKey.endsWith(':02') && !['QR','SIGNATURE'].every(name=>sdk.checks?.some(check=>check.check===name && check.result==='PASSED'))))) {
-    throw new Error('Production XML failed the SDK hash, QR or signature evidence check');
+    throw new Error('XML failed the official SDK hash, QR or signature evidence check');
   }
 
   const result = await requestOnboarding({
@@ -663,6 +667,7 @@ export async function checkComplianceDocument({ profile, xml, key, db, complianc
 
   checks[docKey] = {
     requestID: credentials.requestID,
+    environment,
     passed,
     invoiceHash,
     uuid,

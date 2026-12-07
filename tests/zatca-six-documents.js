@@ -73,7 +73,9 @@ async function mockRegulatoryCandidateHash({ invoice, company, buyer, taxes }) {
 // Mock validation function - always returns passed
 async function mockValidateWithOfficialSdk(xml, { operation, expectedPih } = {}) {
   const digest = createHash('sha256').update(xml, 'utf8').digest('base64');
-  return { passed: true, xmlSha256: digest, operation, validatedAt: new Date().toISOString() };
+  return { passed: true, xmlSha256: digest, invoiceHash: digest, operation, validatedAt: new Date().toISOString(),
+    checks: ['XSD', 'EN', 'KSA', 'PIH', 'QR', 'SIGNATURE'].map(check => ({ check, result: 'PASSED' })),
+  };
 }
 
 function verifyXmlStructure(xml, docType) {

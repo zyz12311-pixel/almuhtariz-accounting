@@ -25,7 +25,13 @@ export async function renderCompliance({api,shell,esc,loadSignal}){
   };
   const samples = csid.samples || [];
   const requiredDocumentKeys=csid.requiredKeys || [];
-  const checksAvailable = csid.compliance?.status === 'active' && !csid.production;
+  const canRefreshArchivedChecks = state.mode === 'development' && samples.length > 0 &&
+    ['simulation','production'].includes(csid.environment);
+  const checksAvailable = csid.compliance?.status === 'active' && (!csid.production || canRefreshArchivedChecks);
+  const canActivate = state.mode === 'development' && csid.production?.status === 'active' &&
+    csid.production.environment === csid.environment && acceptance.passed === acceptance.total;
+  const activationLabel = csid.environment === 'simulation' ? 'تفعيل المحاكاة' :
+    csid.environment === 'production' ? 'تفعيل الإنتاج' : 'تفعيل بيئة الإصدار';
   const credentialState=state.certificate_configured?(credentialLabels[state.credential.state]||'غير معروفة'):'غير مهيأة';
   const issuer=state.issuer_profile;
   const issuerKey=state.issuer_key;
@@ -529,10 +535,10 @@ export async function renderCompliance({api,shell,esc,loadSignal}){
   const activateIssuance=document.querySelector('#activate-issuance');
   if(activateIssuance)activateIssuance.onclick=async()=>{
     const result=document.querySelector('#activate-issuance-result');
-    if(!confirm('تفعيل بيئة الإصدار المسجلة يتطلب قاعدة إصدار مستقلة وإعادة تشغيل التطبيق. متابعة؟'))return;
+    if(!confirm('تفعيل بيئة الإصدار المسجلة قد يتطلب إعادة تشغيل التطبيق. متابعة؟'))return;
     activateIssuance.disabled=true;
     try{
-      const outcome=await api('settings/compliance',{method:'PUT',body:{mode:csid.environment}});
+      const outcome=await api('settings/compliance',{method:'PUT',body:{mode:csid.environment,confirm:true}});
       await renderCompliance({api,shell,esc});
       document.querySelector('#activate-issuance-result').textContent=outcome.restart_required?'تم حفظ البيئة. أغلق التطبيق وافتحه مجدداً.':'تم حفظ بيئة الإصدار';
     }catch(error){result.textContent=error.message;activateIssuance.disabled=false;}
@@ -799,7 +805,7 @@ export async function renderCompliance({api,shell,esc,loadSignal}){
         let outcome = await api('compliance/readiness/check', {method:'POST', body:{}});
         await renderCompliance({api,shell,esc});
         if (outcome.ready) {
-          updateStep(10, 'النظام جاهز للتفعيل. اضغط "تفعيل الإنتاج" للمتابعة.');
+          updateStep(10, `النظام جاهز للتفعيل. اضغط «${activationLabel}» للمتابعة.`);
         } else {
           const failed = outcome.checks.filter(c => c.required && !c.passed).map(c => c.name).join('، ');
           updateStep(10, 'متطلبات ناقصة: ' + failed, true);
@@ -944,21 +950,21 @@ export async function renderCompliance({api,shell,esc,loadSignal}){
     };
   }
 
-  // Flow production activate
+  // Guided issuance activation uses the registered environment.
   const flowProdActivate = document.querySelector('#flow-prod-activate');
   if (flowProdActivate) {
     flowProdActivate.onclick = async () => {
       let result = document.querySelector('#flow-readiness-result');
-      if (!confirm('تأكيد تفعيل وضع الإنتاج؟ هذا الإجراء نهائي ويجعل النظام يصدر فواتير رسمية للهيئة.')) return;
-      flowProdActivate.disabled = true; result.textContent = 'جاري تفعيل الإنتاج...';
+      if (!canActivate || !confirm(csid.environment === 'production'
+        ? 'تأكيد تفعيل وضع الإنتاج؟ هذا الإجراء نهائي ويجعل النظام يصدر فواتير رسمية للهيئة.'
+        : `تأكيد ${activationLabel}؟`)) return;
+      flowProdActivate.disabled = true; result.textContent = 'جارٍ تفعيل بيئة الإصدار...';
       try {
-        // Use original activation gate: PUT /api/settings/compliance with mode: production
-        // This goes through all the same validation as the original gate
-        const outcome = await api('settings/compliance', {method:'PUT', body:{mode: 'production', confirm: true}});
+        const outcome = await api('settings/compliance', {method:'PUT', body:{mode: csid.environment, confirm: true}});
         await renderCompliance({api,shell,esc});
         result = document.querySelector('#flow-readiness-result');
         if (result) {
-          result.textContent = outcome.restart_required ? 'تم تفعيل الإنتاج. يلزم إعادة تشغيل التطبيق.' : outcome.message || 'تم تفعيل وضع الإنتاج.';
+          result.textContent = outcome.restart_required ? 'حُفظت البيئة. يلزم إعادة تشغيل التطبيق.' : 'تم تفعيل بيئة الإصدار.';
           result.className = 'hint success';
         }
       } catch (error) {
@@ -1310,7 +1316,7 @@ export async function renderCompliance({api,shell,esc,loadSignal}){
               ${checks.map(c=>`<div class="check ${c.passed?'passed':'failed'}"><span class="check-name">${esc(c.name)}</span><span class="check-status">${c.passed?'✓':'✗'}</span><span class="check-msg">${esc(c.message)}</span></div>`).join('')}
             </div>
             <button class="p" id="flow-readiness-check" ${flowState.step===10?'':'disabled'}>إعادة فحص الجاهزية</button>
-            <button class="p" id="flow-prod-activate" ${flowState.ready?'':'disabled'}>تفعيل الإنتاج (تأكيد المالك)</button>
+            <button class="p" id="flow-prod-activate" ${canActivate?'':'disabled'}>${esc(activationLabel)} (تأكيد المالك)</button>
             <p id="flow-readiness-result" role="status"></p>
           </div>`;
       }

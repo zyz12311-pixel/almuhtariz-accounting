@@ -101,6 +101,14 @@ export function createApp({ dbFile, licensePath, tls, complianceIssuance = null,
   const lic = () => evaluate(licensePath, getSetting(db, 'company').vat_number);
   const legacyComplianceCredentials=()=>{const settings=getSetting(db,'compliance');return {certificatePem:settings.certificate_pem||'',privateKeyPem:settings.private_key_pem||''};};
   const legacyComplianceCredentialsExist=()=>{const credentials=legacyComplianceCredentials();return Boolean(credentials.certificatePem||credentials.privateKeyPem);};
+  const hasIncompatibleIssuanceHistory = (mode) => Boolean(db.prepare(`SELECT 1 FROM invoices i
+    LEFT JOIN regulatory_queue q ON q.invoice_id=i.id
+    WHERE (i.status='issued' AND (?=0 OR i.environment NOT IN ('legacy','development')
+          OR q.state IN ('ready','sending','retry') OR (q.state='blocked' AND
+            (q.last_error LIKE 'auth:%' OR q.last_error LIKE 'credential:%'))))
+       OR (i.status<>'issued' AND (NULLIF(i.number,'') IS NOT NULL OR i.icv IS NOT NULL OR i.hash IS NOT NULL
+           OR q.invoice_id IS NOT NULL)) LIMIT 1`)
+    .get(['simulation','production'].includes(mode) ? 1 : 0));
   const storedCredentialState=async issuerId=>{
     if(!complianceSecretStore)return{available:false,issuer_matches:false,has_private_key:false,has_certificate:false,certificate_expires_at:null,revoked:false,revocation_type:null,revoked_at:null};
     if(!complianceSecretStore.has())return{available:true,issuer_matches:false,has_private_key:false,has_certificate:false,certificate_expires_at:null};
@@ -618,9 +626,9 @@ export function createApp({ dbFile, licensePath, tls, complianceIssuance = null,
       const current=getSetting(db,'compliance').mode;
       if(!['development','simulation','production','sandbox'].includes(body.mode))throw new HttpError(400,'بيئة الإصدار غير صالحة');
       if(body.mode!==current){
-        if(releaseEnvironment && body.mode!==releaseEnvironment)throw new HttpError(409,'بيئة الإصدار لا تطابق مسار البيانات المحدد');
+        if((releaseEnvironment && body.mode!==releaseEnvironment) || body.mode!==onboardingEnvironment())throw new HttpError(409,'بيئة الإصدار لا تطابق مسار البيانات المحدد');
         if(current!=='development')throw new HttpError(409,'لا يمكن تبديل بيئة إصدار مفعلة');
-        if(db.prepare("SELECT 1 FROM invoices WHERE status='issued' OR number IS NOT NULL AND number<>'' LIMIT 1").get())throw new HttpError(409,'يلزم قاعدة إصدار مستقلة خالية من المستندات المحجوزة أو الصادرة لتفعيل البيئة');
+        if(hasIncompatibleIssuanceHistory(body.mode))throw new HttpError(409,'تحتوي القاعدة على مستندات محجوزة أو سجل إصدار لا يتوافق مع البيئة المطلوبة');
         if(body.mode === 'production' && body.confirm !== true)throw new HttpError(400,'يجب تأكيد التفعيل بإرسال confirm: true');
         const profile=issuerProfile();
         const stored=await complianceSecretStore?.load();
@@ -629,7 +637,7 @@ export function createApp({ dbFile, licensePath, tls, complianceIssuance = null,
         const lockedCsr=JSON.parse(complianceValue('csr_config')||'null');
         if(!lockedCsr?.invoiceType)throw new HttpError(409,'The issuer CSR invoicing scope is missing');
         const requiredChecks=getRequiredComplianceKeys(lockedCsr.invoiceType);
-        if(!profile?.company_vat_matches||stored?.issuer_id!==profile.local_id||credential?.environment!==body.mode||!credential?.binarySecurityToken||!credential?.secret||!requiredChecks.every(k=>checks[k]?.passed&&checks[k]?.requestID===stored.compliance_credential?.requestID))throw new HttpError(409,'أكمل تسجيل الوحدة وفحوصات الامتثال وشهادة التشغيل المطابقة');
+        if(!profile?.company_vat_matches||stored?.issuer_id!==profile.local_id||credential?.environment!==body.mode||stored.compliance_credential?.environment!==body.mode||!credential?.binarySecurityToken||!credential?.secret||!requiredChecks.every(k=>checks[k]?.passed&&checks[k]?.requestID===stored.compliance_credential?.requestID))throw new HttpError(409,'أكمل تسجيل الوحدة وفحوصات الامتثال وشهادة التشغيل المطابقة');
         if (body.mode === 'production') {
           await assertProductionKey(stored);
           const productionCsid = JSON.parse(complianceValue('csid_production') || 'null');
@@ -671,7 +679,7 @@ export function createApp({ dbFile, licensePath, tls, complianceIssuance = null,
       tx(db,()=>{
         const currentMode = getSetting(db,'compliance').mode;
         if(currentMode!=='development'&&body.mode!==currentMode)throw new HttpError(409,'لا يمكن تبديل بيئة إصدار مفعلة');
-        if(body.mode!==currentMode&&db.prepare("SELECT 1 FROM invoices WHERE status='issued' OR number IS NOT NULL AND number<>'' LIMIT 1").get())throw new HttpError(409,'تغيرت بيانات الإصدار أثناء التهيئة');
+        if(body.mode!==currentMode&&hasIncompatibleIssuanceHistory(body.mode))throw new HttpError(409,'تغيرت بيانات الإصدار أثناء التهيئة');
         if(body.mode === 'production' && currentMode !== 'production') {
           if(body.confirm !== true)throw new HttpError(400,'يجب تأكيد التفعيل بإرسال confirm: true');
         }
@@ -1849,13 +1857,11 @@ route('POST','/api/compliance/certificate/migrate',async()=>{
     const hasProductionCsid = productionCsid ? JSON.parse(productionCsid).status === 'active' : false;
     const engineReady = Boolean(complianceIssuanceInstance && stored.has_certificate && stored.has_private_key && stored.issuer_matches);
     const acceptancePassed = acceptance.pending === 0 && acceptance.passed === acceptance.total;
-    // For simulation environment, production mode is not required; for production environment, it is
-    const isProductionEnv = onboardingEnv === 'production';
-    const productionReady = (isProductionEnv ? mode === 'production' : true) && hasProductionCsid && engineReady && acceptancePassed;
+    const issuanceReady = mode === onboardingEnv && hasProductionCsid && engineReady && acceptancePassed;
 
-    if (!productionReady) {
+    if (!issuanceReady) {
       step = 10; stepStatus = 'current';
-      if (isProductionEnv && mode !== 'production') errors.push('فعّل وضع الإنتاج في الإعدادات.');
+      if (mode !== onboardingEnv) errors.push('فعّل بيئة الإصدار المسجلة في الإعدادات.');
       if (!hasProductionCsid) errors.push('CSID الإنتاج غير موجود.');
       if (!engineReady) errors.push('محرك الإصدار غير جاهز (مفتاح/شهادة/مخزن DPAPI).');
       if (!acceptancePassed) errors.push('اختبارات القبول غير مكتملة.');
@@ -1894,7 +1900,7 @@ route('POST','/api/compliance/certificate/migrate',async()=>{
         acceptance: { total: acceptance.total, passed: acceptance.passed, pending: acceptance.pending, failed: acceptance.failed },
         productionCsid: productionCsid ? JSON.parse(productionCsid) : null,
         production: data.productionRejection ? { rejection: data.productionRejection } : undefined,
-        productionReady: step === 10 && stepStatus === 'completed',
+        productionReady: onboardingEnv === 'production' && step === 10 && stepStatus === 'completed',
       }
     };
   }
@@ -2061,12 +2067,15 @@ const environment = await getOnboardingEnvironment(db, releaseEnvironment);
       const currentChecks = JSON.parse(complianceValue('onboarding_checks') || '{}');
       const storedCredentials = await complianceSecretStore.load();
       const complianceRequestID = storedCredentials.compliance_credential?.requestID;
+      const environment = storedCredentials.compliance_credential?.environment;
+      const requiresVerifiedEvidence = environment === 'simulation' || environment === 'production';
       const checkResults = [];
       for (const doc of samples.documents) {
         const existing = currentChecks[doc.key];
         const sameIdentity = existing?.passed
           && complianceRequestID
           && existing.requestID === complianceRequestID
+          && (!requiresVerifiedEvidence || (existing.environment === environment && existing.sdk?.invoiceHash === doc.invoiceHash))
           && typeof existing.invoiceHash === 'string' && existing.invoiceHash
           && existing.invoiceHash === doc.invoiceHash
           && typeof existing.uuid === 'string' && existing.uuid
