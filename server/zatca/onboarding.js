@@ -8,7 +8,6 @@ import { signWithOfficialSdk } from './runtime-sdk.js';
 import { validateWithOfficialSdk } from './runtime-sdk.js';
 import { getOfficialSdkRuntime, checkOfficialSdkConfiguration } from './runtime-sdk.js';
 import { decodeZatcaCertificate, computeCsrFingerprint } from './node-crypto.js';
-import { getPublicKeySpki } from './windows-ksp.js';
 
 export async function getOnboardingEnvironment(db, releaseEnvironment) {
   return ['simulation', 'production', 'sandbox'].includes(releaseEnvironment)
@@ -53,7 +52,7 @@ export function getRequiredComplianceKeys(invoiceType) {
 }
 
 export async function recordOnboardingRequestState(db, complianceSecretStore, stage, environment, csrPem, requestId) {
-  const fingerprint = csrPem ? await computeCsrFingerprint(csrPem) : null;
+  const fingerprint = csrPem ? computeCsrFingerprint(csrPem) : null;
   const state = {
     stage,
     environment,
@@ -108,23 +107,24 @@ export async function checkPendingOnboardingRequests(db, complianceSecretStore) 
   return pendingRequests;
 }
 
-export async function resolvePendingOnboardingRequest(db, complianceSecretStore, stage, environment) {
-  const key = `onboarding_request_${stage}_${environment}`;
-  
-  // Mark as failed in SQLite
-  db.prepare("UPDATE compliance_state SET value=? WHERE key=?")
-    .run(JSON.stringify({ status: 'failed', resolvedAt: new Date().toISOString() }), key);
-  
-  // Mark as failed in DPAPI
-  if (complianceSecretStore && complianceSecretStore.has()) {
-    try {
-      const stored = await complianceSecretStore.load();
-      const requests = stored.onboarding_requests || {};
-      if (requests[key]) {
-        requests[key] = { ...requests[key], status: 'failed', resolvedAt: new Date().toISOString() };
-        await complianceSecretStore.save({ ...stored, onboarding_requests: requests });
-      }
-    } catch {}
+function readOnboardingState(db, key) {
+  const row = db.prepare('SELECT value FROM compliance_state WHERE key=?').get(key);
+  return row ? JSON.parse(row.value) : null;
+}
+
+async function resolvePendingOnboardingRequest(db, store, stage, environment, status = 'failed') {
+  const key = 'onboarding_request_' + stage + '_' + environment;
+  const state = readOnboardingState(db, key);
+  const resolution = { status, resolvedAt: new Date().toISOString() };
+  if (store?.has()) {
+    const stored = await store.load();
+    const pending = stored.onboarding_requests?.[key];
+    if (pending?.status === 'pending') {
+      await store.save({ ...stored, onboarding_requests: { ...stored.onboarding_requests, [key]: { ...pending, ...resolution } } });
+    }
+  }
+  if (state?.status === 'pending') {
+    db.prepare('UPDATE compliance_state SET value=? WHERE key=?').run(JSON.stringify({ ...state, ...resolution }), key);
   }
 }
 
@@ -133,16 +133,30 @@ export async function handleUnknownOnboardingResult({ profile, db, complianceSec
   const raw = await complianceSecretStore.loadRawResponse?.(stage);
   const activeEnvironment = await getOnboardingEnvironment(db, releaseEnvironment);
   const csr = db.prepare("SELECT value FROM compliance_state WHERE key='csr_pem'").get()?.value;
-  const requestMatches = stage === 'compliance'
-    ? csr && raw?.csrFingerprint === computeCsrFingerprint(csr)
-    : raw?.complianceRequestId && String(raw.complianceRequestId) === String(stored.compliance_credential?.requestID);
-  if (raw?.requestID && environment === activeEnvironment && raw.environment === environment &&
-      stored.issuer_id === profile.local_id && raw.issuerId === profile.local_id && profile.company_vat_matches &&
-      raw.vat === profile.company_vat_number && requestMatches) {
-    return saveNewOnboardingCredential(profile,stage,raw,environment);
+  const fingerprint = csr ? computeCsrFingerprint(csr) : null;
+  const stateKey = 'onboarding_request_' + stage + '_' + environment;
+  const pending = [readOnboardingState(db, stateKey), stored.onboarding_requests?.[stateKey]];
+  const compliance = stored.compliance_credential;
+  const matchingRequestIds = [String(raw?.requestID)];
+  if (stage === 'production' && compliance?.environment === environment && raw?.complianceRequestId &&
+      String(raw.complianceRequestId) === String(compliance.requestID)) {
+    matchingRequestIds.push(String(compliance.requestID));
   }
-  throw new OnboardingGatewayError('Saved response does not match the pending authority request',409);
+  if (!raw?.requestID || environment !== activeEnvironment || raw.environment !== environment ||
+      stored.issuer_id !== profile.local_id || raw.issuerId !== profile.local_id || !profile.company_vat_matches ||
+      raw.vat !== profile.company_vat_number || !fingerprint || raw.csrFingerprint !== fingerprint ||
+      (stage === 'production' && matchingRequestIds.length !== 2) ||
+      pending.some(state => state?.status === 'pending' && (
+        (state.csrFingerprint && state.csrFingerprint !== fingerprint) ||
+        (state.requestId && !matchingRequestIds.includes(String(state.requestId)))
+      ))) {
+    throw new OnboardingGatewayError('تعذر التحقق من الاستجابة المحفوظة للطلب المعلق. راجع حالة الطلب في بوابة فاتورة قبل إعادة الطلب.', 409);
+  }
+  const result = await saveNewOnboardingCredential(profile, stage, raw, environment);
+  await resolvePendingOnboardingRequest(db, complianceSecretStore, stage, environment, 'resolved');
+  return result;
 }
+
 export async function syncSqliteFromDpapi(db, complianceSecretStore, profile) {
   if (!complianceSecretStore || !complianceSecretStore.has()) return;
   
@@ -263,227 +277,29 @@ export async function resumeOnboarding({ profile, db, complianceSecretStore, rel
   const detection = detectIncompleteOnboarding(db);
   if (!detection.incomplete) return { resumed: false };
 
+  const { stage, message } = detection;
   const environment = await getOnboardingEnvironment(db, releaseEnvironment);
-  const stored = await complianceSecretStore.load();
-  if (detection.stage === 'compliance' && stored.issuer_id === profile.local_id) {
-    const raw = await complianceSecretStore.loadRawResponse?.('compliance');
-    const csr = db.prepare("SELECT value FROM compliance_state WHERE key='csr_pem'").get()?.value;
-    if (raw?.requestID && csr && raw.environment === environment && raw.issuerId === profile.local_id &&
-      raw.vat === profile.company_vat_number && raw.csrFingerprint === computeCsrFingerprint(csr)) {
-      await saveNewOnboardingCredential(profile, 'compliance', raw, environment);
-      return { resumed: true, stage: 'compliance', environment, message: detection.message };
-    }
-  }
-  const credentials = stored.compliance_credential;
-
-  // Accept both KSP-backed keys (key_id) and exportable keys (private_key_pem)
-  if ((!stored.key_id && !stored.private_key_pem) || !stored.certificate_pem) {
-    throw new Error('مفتاح أو شهادة وحدة الإصدار مفقودان؛ لا يمكن استئناف التسجيل');
-  }
-
-  if (stored.issuer_id !== profile.local_id) {
-    throw new Error('هوية مخزن الاعتماد لا تطابق وحدة الإصدار الحالية');
-  }
-
-  if (credentials?.environment !== environment) {
-    throw new Error('بيئة الاعتماد المحفوظة لا تطابق بيئة التسجيل الحالية');
-  }
-
-  if (typeof complianceSecretStore.loadRawResponse !== 'function') {
-    throw new Error('مخزن الاعتماد لا يدعم استعادة الاستجابات الخام؛ لا يمكن استئناف التسجيل');
-  }
-
-  // Get current CSR and verify fingerprint matches pending request
-  const csrPem = db.prepare("SELECT value FROM compliance_state WHERE key='csr_pem'").get()?.value;
-  if (!csrPem) {
-    throw new Error('CSR الحالي مفقود؛ لا يمكن التحقق من بصمة CSR');
-  }
-  const currentFingerprint = await computeCsrFingerprint(csrPem);
-  const pendingKey = `onboarding_request_${detection.stage}_${environment}`;
-  let storedFingerprint = null;
-  
-  // Check SQLite for stored fingerprint
-  const sqliteState = db.prepare("SELECT value FROM compliance_state WHERE key=?").get(pendingKey);
-  if (sqliteState?.value) {
-    try {
-      const parsed = JSON.parse(sqliteState.value);
-      storedFingerprint = parsed.csrFingerprint;
-    } catch {}
-  }
-  
-  // Check DPAPI for stored fingerprint (fallback)
-  if (!storedFingerprint && complianceSecretStore && complianceSecretStore.has()) {
-    try {
-      const dpapiStored = await complianceSecretStore.load();
-      const requests = dpapiStored.onboarding_requests || {};
-      if (requests[pendingKey]?.csrFingerprint) {
-        storedFingerprint = requests[pendingKey].csrFingerprint;
-      }
-    } catch {}
-  }
-  
-  if (storedFingerprint && storedFingerprint !== currentFingerprint) {
-    throw new Error('بصمة CSR الحالية لا تطابق بصمة الطلب المعلق؛ تم تغيير CSR، لا يمكن استئناف التسجيل');
-  }
-
-  if (detection.stage === 'compliance') {
-    if (!credentials?.requestID) {
-      throw new Error('معرف طلب الامتثال مفقود؛ لا يمكن استئناف التسجيل');
-    }
-    const rawResponse = await complianceSecretStore.loadRawResponse('compliance');
-    if (!rawResponse) {
-      throw new Error('استجابة ZATCA الخام مفقودة؛ لا يمكن استئناف تسجيل الامتثال');
-    }
-    return { resumed: true, stage: 'compliance', environment, credentials, rawResponse, message: detection.message };
-  }
-
-  if (detection.stage === 'production') {
-    if (!credentials?.requestID) {
-      throw new Error('معرف طلب الامتثال مفقود؛ لا يمكن استئناف تسجيل الإنتاج');
+  if (stage === 'production') {
+    const stored = await complianceSecretStore.load();
+    const credentials = stored.compliance_credential;
+    if ((!stored.key_id && !stored.private_key_pem) || !stored.certificate_pem || !credentials?.requestID) {
+      throw new Error('مفتاح الوحدة أو شهادة الامتثال مفقودان؛ لا يمكن استئناف التسجيل');
     }
     const checks = JSON.parse(db.prepare("SELECT value FROM compliance_state WHERE key='onboarding_checks'").get()?.value || '{}');
-    const config=JSON.parse(db.prepare("SELECT value FROM compliance_state WHERE key='csr_config'").get()?.value||'null');
-    const requiredKeys=getRequiredComplianceKeys(config?.invoiceType || '1100');
-    const allPassed = requiredKeys.every(k => checks[k]?.requestID === credentials.requestID && checks[k]?.passed === true);
-    if (!allPassed) {
-      throw new Error('فحوصات الامتثال الستة غير مكتملة؛ لا يمكن استئناف تسجيل الإنتاج');
-    }
-    const rawResponse = await complianceSecretStore.loadRawResponse('production');
-    if (!rawResponse) {
-      throw new Error('استجابة ZATCA الخام للإنتاج مفقودة؛ لا يمكن استئناف تسجيل الإنتاج');
-    }
-    return { resumed: true, stage: 'production', environment, credentials, rawResponse, message: detection.message };
-  }
-
-  return { resumed: false };
-}
-
-export async function handleZatca409Error(error, stage, { profile, db, complianceSecretStore, releaseEnvironment, credentials }) {
-  const zatcaDetails = error.details || {};
-  const errorMessage = zatcaDetails.errorMessage || '';
-  const errorCode = zatcaDetails.zatcaErrorCode || zatcaDetails.errorCode || '';
-
-  const isExternal409 = /CSID.*already exists|requestID.*already|certificate.*already|duplicate/i.test(errorMessage) ||
-                        /CSID.*already exists|requestID.*already|certificate.*already|duplicate/i.test(errorCode);
-
-  if (!isExternal409) {
-    throw error;
-  }
-
-  if (typeof complianceSecretStore.loadRawResponse !== 'function') {
-    throw error;
-  }
-
-  if (stage === 'compliance') {
-    if (!credentials?.requestID) {
-      // For first certificate, we may not have credentials yet - try to recover from raw response
-      const rawResponse = await complianceSecretStore.loadRawResponse('compliance');
-      if (rawResponse?.requestID) {
-        const decoded = decodeZatcaCertificate(rawResponse.binarySecurityToken);
-        const pem = decoded.pem;
-        const cert = decoded.certificate;
-        // For first cert, we may not have stored private key yet - try to use stored private key if available
-        const stored = await complianceSecretStore.load();
-        if (stored.key_id) {
-          const pubKeySpki = await getPublicKeySpki(stored.key_id);
-          const storedPubKeyDer = Buffer.from(pubKeySpki, 'base64');
-          const certPubKeyDer = cert.publicKey.export({ format: 'der', type: 'spki' });
-          if (!storedPubKeyDer.equals(certPubKeyDer)) {
-            throw new Error('الشهادة المستعادة لا تطابق مفتاح وحدة الإصدار');
-          }
-        } else if (stored.private_key_pem) {
-          const pub = crypto.createPublicKey(stored.private_key_pem).export({ format: 'der', type: 'spki' });
-          if (!pub.equals(cert.publicKey.export({ format: 'der', type: 'spki' }))) {
-            throw new Error('الشهادة المستعادة لا تطابق مفتاح وحدة الإصدار');
-          }
-        } else {
-          throw new Error('لا يمكن التحقق من مطابقة المفتاح: لا يوجد مفتاح مخزن');
-        }
-        const metadata = { csid: String(rawResponse.requestID), status: 'active', requested_at: rawResponse.received_at, environment: rawResponse.environment };
-        await complianceSecretStore.save({
-          ...stored,
-          certificate_revoked: false,
-          revocation_type: null,
-          revoked_at: null,
-          certificate_pem: pem,
-          compliance_credential: {
-            binarySecurityToken: rawResponse.binarySecurityToken,
-            secret: rawResponse.secret,
-            requestID: rawResponse.requestID,
-            environment: rawResponse.environment,
-          },
-        });
-        db.prepare("INSERT INTO compliance_state(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value")
-          .run('csid_compliance', JSON.stringify(metadata));
-        return { recovered: true, csid: metadata, message: 'تم استعادة شهادة الامتثال الموجودة من استجابة ZATCA المحفوظة' };
-      }
-      throw new Error('معرف طلب الامتثال مفقود لاستعادة CSID الموجودة');
+    const config = readOnboardingState(db, 'csr_config');
+    const requiredKeys = getRequiredComplianceKeys(config?.invoiceType || '1100');
+    if (!requiredKeys.every(key => checks[key]?.requestID === credentials.requestID && checks[key]?.passed === true)) {
+      throw new Error('فحوصات الامتثال المطلوبة غير مكتملة؛ لا يمكن استئناف تسجيل الإنتاج');
     }
   }
-
-  if (stage === 'production') {
-    if (!credentials?.requestID) {
-      throw new Error('معرف طلب الامتثال مفقود لاستعادة CSID الإنتاج الموجودة');
-    }
-    const rawResponse = await complianceSecretStore.loadRawResponse('production');
-    const stored = await complianceSecretStore.load();
-    if (!rawResponse) {
-      // Try to recover from compliance credential if production response lost
-      const complianceCred = stored.compliance_credential;
-      if (complianceCred?.requestID && complianceCred.requestID === credentials.requestID) {
-        // We have compliance cred but lost production response - cannot auto-recover production
-        throw new Error('استجابة ZATCA الخام للإنتاج مفقودة؛ لا يمكن استئناف تسجيل الإنتاج. يرجى إعادة طلب شهادة الإنتاج من بوابة فاتورة.');
-      }
-      throw new Error('استجابة ZATCA الخام للإنتاج مفقودة؛ لا يمكن استئناف تسجيل الإنتاج');
-    }
-      if (rawResponse?.requestID && rawResponse.requestID !== credentials.requestID) {
-      const decoded = decodeZatcaCertificate(rawResponse.binarySecurityToken);
-      const pem = decoded.pem;
-      const cert = decoded.certificate;
-      // Use key_id for KSP or private_key_pem for legacy keys
-      let certPubKeyDer = cert.publicKey.export({ format: 'der', type: 'spki' });
-      let storedPubKeyDer;
-      if (stored.key_id) {
-        const pubKeySpki = await getPublicKeySpki(stored.key_id);
-        const pubKeyDer = Buffer.from(pubKeySpki, 'base64');
-        // Convert to SPKI DER format for comparison
-        const pubKeyObj = crypto.createPublicKey({ key: pubKeyDer, format: 'der', type: 'spki' });
-        storedPubKeyDer = pubKeyObj.export({ format: 'der', type: 'spki' });
-      } else if (stored.private_key_pem) {
-        storedPubKeyDer = crypto.createPublicKey(stored.private_key_pem).export({ format: 'der', type: 'spki' });
-      } else {
-        throw new Error('لا يمكن التحقق من مطابقة المفتاح: لا يوجد مفتاح مخزن');
-      }
-      if (!storedPubKeyDer.equals(certPubKeyDer)) {
-        throw new Error('شهادة الإنتاج المستعادة لا تطابق مفتاح وحدة الإصدار');
-      }
-      const metadata = { csid: String(rawResponse.requestID), status: 'active', requested_at: rawResponse.received_at, environment: rawResponse.environment };
-      await complianceSecretStore.save({
-        ...stored,
-        certificate_revoked: false,
-        revocation_type: null,
-        revoked_at: null,
-        certificate_pem: pem,
-        production_credential: {
-          binarySecurityToken: rawResponse.binarySecurityToken,
-          secret: rawResponse.secret,
-          requestID: rawResponse.requestID,
-          environment: rawResponse.environment,
-        },
-      });
-      db.prepare("INSERT INTO compliance_state(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value")
-        .run('csid_production', JSON.stringify(metadata));
-      return { recovered: true, csid: metadata, message: 'تم استعادة شهادة الإنتاج الموجودة من استجابة ZATCA المحفوظة' };
-    }
-  }
-
-  throw error;
+  await handleUnknownOnboardingResult({ profile, db, complianceSecretStore, releaseEnvironment, saveNewOnboardingCredential, stage, environment });
+  return { resumed: true, stage, environment, message };
 }
 
 async function submitCertificateRequest({ db, complianceSecretStore, environment, stage, csrPem, requestId, send }) {
   const key = "onboarding_request_" + stage + "_" + environment;
-  const pending = db.prepare("SELECT value FROM compliance_state WHERE key=?").get(key)?.value;
-  if (pending && JSON.parse(pending).status === 'pending') {
+  const stored = await complianceSecretStore.load();
+  if (readOnboardingState(db, key)?.status === 'pending' || stored.onboarding_requests?.[key]?.status === 'pending') {
     throw new OnboardingGatewayError('A previous authority request is unresolved',409);
   }
   await recordOnboardingRequestState(db,complianceSecretStore,stage,environment,csrPem,requestId);
@@ -504,12 +320,13 @@ export async function requestComplianceCsid({ profile, otp, csrPem, db, complian
   }
 
   const csrFingerprint = computeCsrFingerprint(csrPem);
-  const previous = await complianceSecretStore.loadRawResponse?.('compliance');
-  if (previous) {
-    const matches = previous.environment === environment && previous.issuerId === profile.local_id &&
-      previous.vat === profile.company_vat_number && previous.csrFingerprint === csrFingerprint;
-    if (!matches) throw new OnboardingGatewayError('\u0631\u062f \u0627\u0644\u0627\u0645\u062a\u062b\u0627\u0644 \u0627\u0644\u0645\u062d\u0641\u0648\u0638 \u0644\u0627 \u064a\u0637\u0627\u0628\u0642 \u0637\u0644\u0628 CSR \u0627\u0644\u062d\u0627\u0644\u064a', 409);
-    return saveNewOnboardingCredential(profile, 'compliance', previous, environment);
+  if (await complianceSecretStore.loadRawResponse?.('compliance')) {
+    const currentCsr = db.prepare("SELECT value FROM compliance_state WHERE key='csr_pem'").get()?.value;
+    if (!currentCsr || csrFingerprint !== computeCsrFingerprint(currentCsr)) {
+      throw new OnboardingGatewayError('طلب CSR لا يطابق طلب الوحدة الحالي', 409);
+    }
+    return handleUnknownOnboardingResult({ profile, db, complianceSecretStore, releaseEnvironment,
+      saveNewOnboardingCredential, stage: 'compliance', environment });
   }
 
   const result = await submitCertificateRequest({ db,complianceSecretStore,environment,stage:'compliance', csrPem,
@@ -912,10 +729,11 @@ export async function requestProductionCsid({ profile, db, complianceSecretStore
   // the six compliance documents; authoritative checks are validated above.
   // Do not block requesting the production CSID on the static catalog.
 
+  const csrPem = db.prepare("SELECT value FROM compliance_state WHERE key='csr_pem'").get()?.value;
   const savedResponse = await complianceSecretStore.loadRawResponse?.('production');
   if (savedResponse) return handleUnknownOnboardingResult({profile,db,complianceSecretStore,releaseEnvironment,saveNewOnboardingCredential,stage:'production',environment});
 
-  const result = await submitCertificateRequest({ db,complianceSecretStore,environment,stage:'production', requestId: credentials.requestID,
+  const result = await submitCertificateRequest({ db,complianceSecretStore,environment,stage:'production', csrPem, requestId: credentials.requestID,
     send: () => requestOnboarding({
     environment,
     stage: 'production',
@@ -927,11 +745,11 @@ export async function requestProductionCsid({ profile, db, complianceSecretStore
 
   // Save raw ZATCA response BEFORE updating state (crash-safe)
   if (typeof complianceSecretStore.saveRawResponse === 'function') {
-    await complianceSecretStore.saveRawResponse({ ...result, environment, issuerId: profile.local_id, vat: profile.company_vat_number, complianceRequestId: credentials.requestID }, 'production');
+    await complianceSecretStore.saveRawResponse({ ...result, environment, issuerId: profile.local_id, vat: profile.company_vat_number, csrFingerprint: csrPem ? computeCsrFingerprint(csrPem) : null, complianceRequestId: credentials.requestID }, 'production');
   }
 
   // Update request state with ZATCA production requestID (may differ from compliance requestID)
-  await recordOnboardingRequestState(db, complianceSecretStore, 'production', environment, null, result.requestID);
+  await recordOnboardingRequestState(db, complianceSecretStore, 'production', environment, csrPem, result.requestID);
 
   return saveNewOnboardingCredential(profile, 'production', result, environment);
 }

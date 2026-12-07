@@ -59,7 +59,6 @@ import {
   getOnboardingEnvironment,
   detectIncompleteOnboarding,
   resumeOnboarding,
-  handleZatca409Error,
   checkPendingOnboardingRequests,
   handleUnknownOnboardingResult,
   syncSqliteFromDpapi,
@@ -1168,20 +1167,11 @@ route('POST','/api/compliance/certificate/migrate',async()=>{
     } catch(error) {
       if(error instanceof HttpError)throw error;
       if (error instanceof OnboardingGatewayError && error.isExternalConflict) {
-        // External 409 from ZATCA - attempt recovery
         try {
-          const stored = await complianceSecretStore.load();
-          const credentials = stage === 'compliance' ? stored.compliance_credential : stored.production_credential;
-          const recovery = await handleZatca409Error(error, stage, {
-            profile,
-            db,
-            complianceSecretStore,
-            releaseEnvironment,
-            credentials,
+          return await handleUnknownOnboardingResult({
+            profile, db, complianceSecretStore, releaseEnvironment, stage, environment,
+            saveNewOnboardingCredential: saveOnboardingCredential,
           });
-          if (recovery.recovered) {
-            return { ok: true, csid: recovery.csid, recovered: true, message: recovery.message };
-          }
         } catch (recoveryError) {
           // Recovery failed, throw original error
         }

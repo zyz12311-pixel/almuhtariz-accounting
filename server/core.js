@@ -258,7 +258,8 @@ export function prepareComplianceIssue(db,id) { return tx(db,()=>{
 
 export function claimComplianceWork(db,id,operation) { return tx(db,()=>{
   const now=new Date().toISOString();
-  const result=db.prepare("UPDATE regulatory_queue SET state='sending',last_error='',next_attempt_at=NULL,updated_at=? WHERE invoice_id=? AND operation=? AND state IN ('ready','retry') AND (next_attempt_at IS NULL OR next_attempt_at<=?)").run(now,id,operation,now);
+  const marker = operation === 'clearance' ? 'transport:preparing' : '';
+  const result=db.prepare("UPDATE regulatory_queue SET state='sending',last_error=?,next_attempt_at=NULL,updated_at=? WHERE invoice_id=? AND operation=? AND state IN ('ready','retry') AND (next_attempt_at IS NULL OR next_attempt_at<=?)").run(marker,now,id,operation,now);
   if(!result.changes)throw Error('طلب الامتثال غير جاهز أو قيد المعالجة');
   const invoice=db.prepare('SELECT * FROM invoices WHERE id=?').get(id);
   const candidate=db.prepare("SELECT content,sha256 FROM invoice_documents WHERE invoice_id=? AND kind='xml_candidate'").get(id);
@@ -304,13 +305,14 @@ export function recoverInterruptedComplianceWork(db,{now=new Date().toISOString(
   const sending=db.prepare("SELECT invoice_id,operation,updated_at,attempts,last_error FROM regulatory_queue WHERE state='sending' ORDER BY invoice_id").all();
   for(const item of sending){
     const finishedAt=new Date(now).toISOString(),startedAt=new Date(item.updated_at).toISOString(),delay=Math.min(3600,30*2**Math.min(item.attempts,7));
-    const submitted = item.operation === 'clearance' && item.last_error === 'transport:submitted';
-    const state = submitted ? 'blocked' : 'retry';
-    const reason=submitted?'transport: authority result requires reconciliation':'أعيدت بعد انقطاع الخادم؛ ستستخدم المحاولة UUID والبصمة نفسيهما دون إنشاء فاتورة جديدة';
+    // Older versions could send clearance without marking the start of transmission.
+    const clearanceUncertain = item.operation === 'clearance' && item.last_error !== 'transport:preparing';
+    const state = clearanceUncertain ? 'blocked' : 'retry';
+    const reason=clearanceUncertain?'transport: authority result requires reconciliation':'أعيدت بعد انقطاع الخادم؛ ستستخدم المحاولة UUID والبصمة نفسيهما دون إنشاء فاتورة جديدة';
     db.prepare('INSERT INTO regulatory_attempts(invoice_id,started_at,finished_at,outcome,response_code,response_summary) VALUES(?,?,?,?,?,?)')
       .run(item.invoice_id,startedAt,finishedAt,state,null,reason);
     db.prepare("UPDATE regulatory_queue SET state=?,attempts=attempts+1,next_attempt_at=?,last_error=?,updated_at=? WHERE invoice_id=? AND state='sending'")
-      .run(state,submitted?null:new Date(Date.parse(finishedAt)+delay*1000).toISOString(),reason,finishedAt,item.invoice_id);
+      .run(state,clearanceUncertain?null:new Date(Date.parse(finishedAt)+delay*1000).toISOString(),reason,finishedAt,item.invoice_id);
   }
   return sending.length;
 });}

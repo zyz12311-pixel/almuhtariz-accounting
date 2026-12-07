@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { openDb } from '../server/db.js';
-import { archiveSignedComplianceDocument, createCreditNote, createDebitNote, createInvoice, getInvoice, recoverInterruptedComplianceWork, seedCompany, setSetting } from '../server/core.js';
+import { archiveSignedComplianceDocument, claimComplianceWork, createCreditNote, createDebitNote, createInvoice, getInvoice, recoverInterruptedComplianceWork, seedCompany, setSetting } from '../server/core.js';
 import { createComplianceIssuance } from '../server/zatca/issuance.js';
 
 const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'almuhtariz-zatca-issuance-'));
@@ -127,7 +127,8 @@ try {
   assert.equal(retryIdentities.length,1,'an API replay during backoff does not submit again');
   const retryDelay=Date.parse(retryQueue.next_attempt_at)-Date.now();
   assert.ok(retryDelay>0&&retryDelay<=30000,'transient failures use the initial capped exponential backoff');
-  db.prepare("UPDATE regulatory_queue SET state='sending',next_attempt_at=NULL WHERE invoice_id=?").run(retryInvoice);
+  db.prepare('UPDATE regulatory_queue SET next_attempt_at=NULL WHERE invoice_id=?').run(retryInvoice);
+  claimComplianceWork(db,retryInvoice,'clearance');
   assert.equal(recoverInterruptedComplianceWork(db),1);
   assert.equal(db.prepare('SELECT state FROM regulatory_queue WHERE invoice_id=?').get(retryInvoice).state,'retry');
   db.prepare("UPDATE regulatory_queue SET next_attempt_at='2000-01-01T00:00:00.000Z' WHERE invoice_id=?").run(retryInvoice);
