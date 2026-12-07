@@ -83,8 +83,11 @@ try{
  exportXml('mixed-tax-categories.xml',categoriesXml);
 
  const before=db.prepare('SELECT COUNT(*) n FROM invoices').get().n;
- for(const unsupported of [{discount:5},{allowances:[{amount:5}]},{charges:[{amount:5}]},{prepayment:5}]){
+ for(const unsupported of [{discount:5},{allowances:[{amount:5}]},{charges:[{amount:5}]},{prepayment:5},
+   {currency:'USD'},{document_currency_code:'USD'},{invoice_type_flags:'0110000'},{payable_rounding_amount:1}]){
   assert.throws(()=>createInvoice(db,1,{party_id:party,invoice_kind:'standard',supply_date:'2026-11-26',lines:[{description:'غير مدعوم',qty:1,unit_price:10}],...unsupported}),/مسارًا ضريبيًا لم يكتمل/);
+  assert.throws(()=>createCreditNote(db,1,discountedId,{reason:'اختبار',...unsupported}),/مسارًا ضريبيًا لم يكتمل/);
+  assert.throws(()=>createDebitNote(db,1,discountedId,{reason:'اختبار',...unsupported}),/مسارًا ضريبيًا لم يكتمل/);
   assert.equal(db.prepare('SELECT COUNT(*) n FROM invoices').get().n,before);
  }
 }finally{db.close();}

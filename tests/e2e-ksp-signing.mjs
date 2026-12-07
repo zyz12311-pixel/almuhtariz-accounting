@@ -1,8 +1,12 @@
-import { generateKey, getPublicKeySpki, sign, deleteKey, isKeyExportable } from '../server/zatca/windows-ksp.js';
+import assert from 'node:assert/strict';
+import { generateKey, getPublicKeySpki, sign, deleteKey, isKeyExportable, getKeyMetadata } from '../server/zatca/windows-ksp.js';
 import { signInvoiceXmlWithKsp } from '../server/zatca/signature.js';
-import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
+import { spawnSync } from 'node:child_process';
+import { DOMParser, XMLSerializer } from '@xmldom/xmldom';
+import { extractZatcaQr } from '../server/zatca/qr.js';
+import { getOfficialSdkRuntime, validateWithOfficialSdk } from '../server/zatca/runtime-sdk.js';
 
 // DER helpers
 function derLen(len){ if(len<0x80)return Buffer.from([len]); const b=[]; let v=len; while(v>0){b.unshift(v&0xff);v>>=8;} return Buffer.from([0x80|b.length,...b]); }
@@ -14,7 +18,6 @@ function derPrintable(s){const b=Buffer.from(s,'ascii');return Buffer.concat([Bu
 function derInt(n){let h=n.toString(16);if(h.length%2)h='0'+h;let b=Buffer.from(h,'hex');if(b[0]&0x80)b=Buffer.concat([Buffer.from([0x00]),b]);return Buffer.concat([Buffer.from([0x02]),derLen(b.length),b]);}
 function derTime(d){const p=n=>String(n).padStart(2,'0');const s=p(d.getUTCFullYear()%100)+p(d.getUTCMonth()+1)+p(d.getUTCDate())+p(d.getUTCHours())+p(d.getUTCMinutes())+p(d.getUTCSeconds())+'Z';return Buffer.concat([Buffer.from([0x17]),derLen(s.length),Buffer.from(s,'ascii')]);}
 function derBitString(b){return Buffer.concat([Buffer.from([0x03]),derLen(b.length+1),Buffer.from([0x00]),b]);}
-function rawSigToDer(raw){const intEnc=buf=>{let i=0;while(i<buf.length-1&&buf[i]===0)i++;let t=buf.subarray(i);if(t[0]&0x80)t=Buffer.concat([Buffer.from([0x00]),t]);return Buffer.concat([Buffer.from([0x02,t.length]),t]);};return derSeq(intEnc(raw.subarray(0,32)),intEnc(raw.subarray(32,64)));}
 
 async function buildSelfSignedCertKsp(keyName, spkiDer) {
   const now=new Date();
@@ -24,40 +27,146 @@ async function buildSelfSignedCertKsp(keyName, spkiDer) {
   const validity=derSeq(derTime(nb),derTime(na));
   const algoId=derSeq(derOid('1.2.840.10045.4.3.2'));
   const tbs=derSeq(Buffer.concat([Buffer.from([0xa0,0x03,0x02,0x01,0x02])]),derInt(1),algoId,name,validity,name,spkiDer);
-  const digest=createHash('sha256').update(tbs).digest();
-  const rawSig=await sign(keyName, digest); // raw R||S
-  const sigDer=rawSigToDer(rawSig);
+  const sigDer=await sign(keyName, tbs);
   const cert=derSeq(tbs,algoId,derBitString(sigDer));
   const b64=cert.toString('base64').match(/.{1,64}/g).join('\n');
   return `-----BEGIN CERTIFICATE-----\n${b64}\n-----END CERTIFICATE-----\n`;
 }
 
 const keyName=`ZATCA-KSP-E2E-${Date.now()}`;
-const outDir='C:\\ZATCA-Tests\\SDK-Analysis\\app_signed';
-fs.mkdirSync(outDir,{recursive:true});
+const [output] = process.argv.slice(2);
+assert.ok(output && process.env.ZATCA_SDK_HOME && process.env.ZATCA_XMLSEC_HELPER_DIR && process.env.ZATCA_XMLSEC_CLASSPATH,
+  'Usage: node tests/e2e-ksp-signing.mjs <new-output-directory> with SDK and Java helpers configured');
+const outDir=path.resolve(output);
+fs.mkdirSync(outDir);
+const sdkRoot=path.join(process.env.ZATCA_SDK_HOME,'Data','Samples');
+const runtime=await getOfficialSdkRuntime();
+const ds='http://www.w3.org/2000/09/xmldsig#';
+const xades='http://uri.etsi.org/01903/v1.3.2#';
+const parse = xml => new DOMParser().parseFromString(xml,'application/xml');
+const serialize = doc => new XMLSerializer().serializeToString(doc);
 const samples=[
-  ['Standard_Invoice','C:\\ZATCA-SDK\\R3.4.8\\zatca-einvoicing-sdk-Java-238-R3.4.8\\Data\\Samples\\Standard\\Invoice\\Standard_Invoice.xml'],
-  ['Standard_Credit_Note','C:\\ZATCA-SDK\\R3.4.8\\zatca-einvoicing-sdk-Java-238-R3.4.8\\Data\\Samples\\Standard\\Credit\\Standard_Credit_Note.xml'],
-  ['Standard_Debit_Note','C:\\ZATCA-SDK\\R3.4.8\\zatca-einvoicing-sdk-Java-238-R3.4.8\\Data\\Samples\\Standard\\Debit\\Standard_Debit_Note.xml'],
-  ['Simplified_Invoice','C:\\ZATCA-SDK\\R3.4.8\\zatca-einvoicing-sdk-Java-238-R3.4.8\\Data\\Samples\\Simplified\\Invoice\\Simplified_Invoice.xml'],
-  ['Simplified_Credit_Note','C:\\ZATCA-SDK\\R3.4.8\\zatca-einvoicing-sdk-Java-238-R3.4.8\\Data\\Samples\\Simplified\\Credit\\Simplified_Credit_Note.xml'],
-  ['Simplified_Debit_Note','C:\\ZATCA-SDK\\R3.4.8\\zatca-einvoicing-sdk-Java-238-R3.4.8\\Data\\Samples\\Simplified\\Debit\\Simplified_Debit_Note.xml'],
+  ['Standard','Invoice','Standard_Invoice'], ['Standard','Credit','Standard_Credit_Note'], ['Standard','Debit','Standard_Debit_Note'],
+  ['Simplified','Invoice','Simplified_Invoice'], ['Simplified','Credit','Simplified_Credit_Note'], ['Simplified','Debit','Simplified_Debit_Note'],
 ];
+
+function reference(doc, id) {
+  return [...doc.documentElement.childNodes].find(node => node.localName==='AdditionalDocumentReference' &&
+    [...node.childNodes].some(child => child.localName==='ID' && child.textContent.trim()===id));
+}
+
+function qrFields(xml) {
+  const qr=extractZatcaQr(xml);
+  const bytes=Buffer.from(qr,'base64');
+  const fields=[];
+  for (let i=0; i<bytes.length;) {
+    const tag=bytes[i++], length=bytes[i++];
+    assert.ok(length && i+length<=bytes.length);
+    assert.equal(tag, fields.length+1);
+    fields.push(bytes.subarray(i,i+length));
+    i+=length;
+  }
+  return fields;
+}
+
+function independentCheck(file) {
+  const cp=process.env.ZATCA_XMLSEC_HELPER_DIR+path.delimiter+process.env.ZATCA_XMLSEC_CLASSPATH;
+  const execution=spawnSync(runtime.executable,['-cp',cp,'VerifyXades',file],{encoding:'utf8',timeout:30000,windowsHide:true});
+  if (execution.error) throw execution.error;
+  const result=JSON.parse(execution.stdout);
+  console.log('Independent',path.basename(file),`exit=${execution.status}`,execution.stdout.trim());
+  return result;
+}
+
+function checkStampFields(xml, qr, certificate) {
+  const doc=parse(xml);
+  const refs=[...doc.getElementsByTagNameNS(ds,'Reference')];
+  assert.equal(qr[5].toString(),refs.find(node=>node.getAttribute('URI')==='').getElementsByTagNameNS(ds,'DigestValue').item(0).textContent);
+  assert.equal(qr[6].toString(),doc.getElementsByTagNameNS(ds,'SignatureValue').item(0).textContent);
+  assert.ok(qr[7].equals(certificate.publicKey.export({format:'der',type:'spki'})));
+  if (qr.length===9) {
+    // The certificate signature is the final BIT STRING in the DER certificate.
+    const { fromBER }=certAsn1;
+    const signature=fromBER(certificate.raw).result.valueBlock.value[2].valueBlock;
+    assert.ok(qr[8].equals(Buffer.from(signature.valueHexView)));
+  }
+}
+
+function transforms(xml) {
+  const doc=parse(xml);
+  const invoiceRef=[...doc.getElementsByTagNameNS(ds,'Reference')].find(node=>node.getAttribute('URI')==='');
+  return [...invoiceRef.getElementsByTagNameNS(ds,'Transform')].map(node=>[
+    node.getAttribute('Algorithm'),node.textContent.trim().replace(/\s+/g,' '),
+  ]);
+}
+
+const certAsn1=await import('asn1js');
+const { X509Certificate }=await import('node:crypto');
 try{
-  await generateKey(keyName);
-  const exportable=await isKeyExportable(keyName);
-  console.log('Exportable:', exportable);
+  await generateKey(keyName,{production:true});
+  assert.equal(await isKeyExportable(keyName),false);
+  assert.equal((await getKeyMetadata(keyName)).keyCurve,'secp256k1');
+  console.log('PASS: real Windows KSP secp256k1; exportable=false');
   const spki=await getPublicKeySpki(keyName);
   const certPem=await buildSelfSignedCertKsp(keyName, spki);
+  const testCertificate=new X509Certificate(certPem);
+  assert.ok(testCertificate.verify(testCertificate.publicKey));
   fs.writeFileSync(path.join(outDir,'test_cert.pem'),certPem);
   console.log('Cert created, len', certPem.length);
-  for(const [name,p] of samples){
-    const invoiceXml=fs.readFileSync(p,'utf8');
-    const r=await signInvoiceXmlWithKsp({invoiceXml,keyName,certificatePem:certPem});
-    fs.writeFileSync(path.join(outDir,`${name}_signed.xml`),r.xml);
-    console.log('Signed', name, 'hash', r.invoiceHash);
+  let standardsFailures=0;
+  for(const [kind, folder, name] of samples){
+    const source=fs.readFileSync(path.join(sdkRoot,kind,folder,`${name}.xml`),'utf8');
+    const candidate=parse(source);
+    const qr=reference(candidate,'QR');
+    const expectedPih=reference(candidate,'PIH').getElementsByTagName('cbc:EmbeddedDocumentBinaryObject').item(0).textContent.trim();
+    for(const node of [...candidate.documentElement.childNodes]) {
+      if (node.localName==='UBLExtensions'||node.localName==='Signature'||node===qr) candidate.documentElement.removeChild(node);
+    }
+    const r=await signInvoiceXmlWithKsp({invoiceXml:serialize(candidate),keyName,certificatePem:certPem});
+    const file=path.join(outDir,`${name}_signed.xml`);
+    fs.writeFileSync(file,r.xml);
+    assert.equal(extractZatcaQr(r.xml),r.qr);
+    const officialQr=qrFields(source), actualQr=qrFields(r.xml);
+    const officialCert=new X509Certificate(Buffer.from(parse(source).getElementsByTagNameNS(ds,'X509Certificate').item(0).textContent,'base64'));
+    checkStampFields(source,officialQr,officialCert);
+    checkStampFields(r.xml,actualQr,testCertificate);
+    assert.deepEqual(actualQr.slice(0,6),officialQr.slice(0,6));
+    assert.equal(actualQr[5].length,44);
+    assert.equal(Buffer.from(actualQr[5].toString(),'base64').length,32);
+    console.log('QR tags',name,'SDK',officialQr.map(value=>value.length).join(','),'KSP',actualQr.map(value=>value.length).join(','));
+    console.log('Invoice transforms',name,JSON.stringify({ SDK:transforms(source), KSP:transforms(r.xml) }));
+    const independent=independentCheck(file);
+    assert.equal(independent.references.find(value=>value.uri==='')?.valid,true);
+    assert.equal(independent.invoiceDigestSignatureValid,false);
+    assert.equal(independent.hashedInvoiceDigestSignatureValid,true);
+    if (!independent.valid) standardsFailures++;
+    // The Authority stamps the standard clearance response. Local KSP validation of the full stamp applies to simplified documents.
+    if (kind==='Simplified') {
+      const options={operation:'onboarding-check',expectedPih,certificatePem:certPem,collectInvoiceHash:true};
+      const validation=await validateWithOfficialSdk(r.xml,options);
+      assert.equal(validation.invoiceHash,r.invoiceHash);
+      for (const check of ['XSD','EN','KSA','QR','SIGNATURE','PIH']) assert.ok(validation.checks.some(row=>row.check===check&&row.result==='PASSED'),check);
+      console.log('Official SDK',name,JSON.stringify(validation.checks));
+      if (folder==='Invoice') {
+        const documentMutations=[
+          ['document',doc=>{doc.getElementsByTagName('cbc:ID').item(0).textContent+='-QA';}],
+          ['signature',doc=>{const node=doc.getElementsByTagNameNS(ds,'SignatureValue').item(0);const bytes=Buffer.from(node.textContent,'base64');bytes[bytes.length-1]^=1;node.textContent=bytes.toString('base64');}],
+          ['properties',doc=>{doc.getElementsByTagNameNS(xades,'SigningTime').item(0).textContent='2026-01-01T00:00:00';}],
+        ];
+        for (const [target, mutate] of documentMutations) {
+          const changed=parse(r.xml);
+          mutate(changed);
+          await assert.rejects(()=>validateWithOfficialSdk(serialize(changed),options), error=>{
+            assert.match(error.message,/XML/);
+            console.log('Official SDK rejected tampered',target,error.message);
+            return true;
+          });
+        }
+      }
+    }
   }
-  console.log('=== APP KSP SIGNING DONE ===');
+  console.log(`Independent XAdES failures: ${standardsFailures}/${samples.length}`);
+  if (standardsFailures) process.exitCode=1;
 }finally{
   await deleteKey(keyName).catch(()=>{});
   console.log('Cleanup: deleted');

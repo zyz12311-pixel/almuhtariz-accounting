@@ -16,4 +16,16 @@ export function assertIssueData({company,party,invoice,now,lastTime,lines=[]}){
  if(lines.some(l=>['VATEX-SA-EDU','VATEX-SA-HEA'].includes(l.exemption_code))&&(!party?.name_ar||party.id_scheme!=='NAT'||!/^\d{10}$/.test(party.id_number||'')))errors.push('هذه المعاملة تتطلب اسم المستفيد ومعرفه الوطني');
  if(lastTime&&now+2000<Date.parse(lastTime))errors.push('ساعة الجهاز متراجعة عن آخر إصدار؛ صحح الوقت قبل المتابعة');if(errors.length)throw Error(errors.join('، '));
 }
-export function assertSupported(body){for(const key of ['discount','allowances','charges','prepayment','export','self_billed','third_party','summary'])if(body[key])throw Error('هذه المعاملة تحتاج مسارًا ضريبيًا لم يكتمل بعد: '+key);}
+export function assertSupported(body) {
+ const unsupported = ['discount','allowances','charges','prepayment','prepaid_amount','payable_rounding_amount',
+  'export','self_billed','third_party','summary','nominal'];
+ for (const key of unsupported) {
+  if (body[key]) throw Error('هذه المعاملة تحتاج مسارًا ضريبيًا لم يكتمل بعد: '+key);
+ }
+ for (const key of ['currency','currency_code','document_currency_code','tax_currency_code']) {
+  if (Object.hasOwn(body,key) && body[key] !== 'SAR') throw Error('هذه المعاملة تحتاج مسارًا ضريبيًا لم يكتمل بعد: '+key);
+ }
+ for (const key of ['invoice_type_flags','transaction_flags']) {
+  if (Object.hasOwn(body,key)) throw Error('هذه المعاملة تحتاج مسارًا ضريبيًا لم يكتمل بعد: '+key);
+ }
+}

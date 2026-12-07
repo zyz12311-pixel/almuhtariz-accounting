@@ -498,7 +498,8 @@ export async function generateComplianceSamples({ profile, db, complianceSecretS
       signed = await signWithKsp({
         invoiceXml: doc.xml,
         keyName: stored.key_id,
-        certificatePem: stored.certificate_pem
+        certificatePem: stored.certificate_pem,
+        environment,
       });
     } else {
       // Fallback to SDK with private key PEM (for testing/legacy)
@@ -506,7 +507,8 @@ export async function generateComplianceSamples({ profile, db, complianceSecretS
       signed = await signFn({
         invoiceXml: doc.xml,
         privateKeyPem: stored.private_key_pem,
-        certificatePem: stored.certificate_pem
+        certificatePem: stored.certificate_pem,
+        environment,
       });
     }
     signedDocuments.push({
@@ -591,14 +593,16 @@ export async function checkComplianceDocument({ profile, xml, key, db, complianc
         signedResult = await signWithKsp({
           invoiceXml: xml,
           keyName: stored.key_id,
-          certificatePem: stored.certificate_pem
+          certificatePem: stored.certificate_pem,
+          environment,
         });
       } else {
         // Fallback to SDK with private key PEM (for testing/legacy)
         signedResult = await signFn({
           invoiceXml: xml,
           privateKeyPem: stored.private_key_pem,
-          certificatePem: stored.certificate_pem
+          certificatePem: stored.certificate_pem,
+          environment,
         });
       }
       signed = { xml: signedResult.xml, invoiceHash: signedResult.invoiceHash };

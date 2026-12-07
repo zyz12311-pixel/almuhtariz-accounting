@@ -112,6 +112,13 @@ try {
   console.log('PASS: concurrent invoice requests preserve consecutive ICV/PIH and a single journal entry per request');
 
   const requestId = crypto.randomUUID();
+  const beforeUnsupportedSale = db.prepare('SELECT COUNT(*) n FROM invoices').get().n;
+  const unsupportedSale = await call('POST', '/api/pos/sales', {
+    request_id: crypto.randomUUID(), pos_id: 1, currency: 'USD', lines: [{ item_id: item.json.id, qty: 1 }],
+  }, owner);
+  assert.equal(unsupportedSale.status, 400);
+  assert.match(unsupportedSale.json.error, /currency/);
+  assert.equal(db.prepare('SELECT COUNT(*) n FROM invoices').get().n, beforeUnsupportedSale);
   const sale = await call('POST', '/api/pos/sales', {
     request_id: requestId,
     pos_id: 1,

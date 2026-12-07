@@ -7,6 +7,7 @@ import { promisify } from 'node:util';
 import { fileURLToPath } from 'node:url';
 import { parseSdkResult } from './sdk-result.js';
 import { signInvoiceXmlWithKsp } from './signature.js';
+import { requireCertificateRevocationEvidence } from './revocation.js';
 
 const run = promisify(execFile);
 export async function getOfficialSdkRuntime() {
@@ -106,11 +107,12 @@ export async function validateWithOfficialSdk(xml, { operation, expectedPih, cer
   }
 }
 
-export async function signWithOfficialSdk({ invoiceXml, privateKeyPem, certificatePem, keyName }) {
+export async function signWithOfficialSdk({ invoiceXml, privateKeyPem, certificatePem, keyName, environment }) {
   // If keyName is provided, use KSP-based signing (secure, no private key export)
   if (keyName) {
-    return signWithKsp({ invoiceXml, keyName, certificatePem });
+    return signWithKsp({ invoiceXml, keyName, certificatePem, environment });
   }
+  await requireCertificateRevocationEvidence(certificatePem, environment);
   
   // Fallback to SDK with private key (requires private key export)
   const runtime = await getOfficialSdkRuntime();
@@ -149,8 +151,9 @@ export async function signWithOfficialSdk({ invoiceXml, privateKeyPem, certifica
   }
 }
 
-export async function signWithKsp({ invoiceXml, keyName, certificatePem }) {
+export async function signWithKsp({ invoiceXml, keyName, certificatePem, environment }) {
   if (!keyName) throw new TypeError('معرف المفتاح في الوحدة الأمنية مطلوب');
+  await requireCertificateRevocationEvidence(certificatePem, environment);
   
   const certificate = new X509Certificate(certificatePem.startsWith('-----') 
     ? certificatePem 
