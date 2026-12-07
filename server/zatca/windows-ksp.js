@@ -1,4 +1,4 @@
-import { createHash } from 'node:crypto';
+import { createHash, createPublicKey, ECDH } from 'node:crypto';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import path from 'node:path';
@@ -66,7 +66,6 @@ try {
   $keyParams.KeyUsage = [System.Security.Cryptography.CngKeyUsages]::Signing
   $keyParams.ExportPolicy = [System.Security.Cryptography.CngExportPolicies]::None
   $keyParams.UIPolicy = [System.Security.Cryptography.CngUiPolicy]::new([System.Security.Cryptography.CngUIProtectionLevels]::None)
-  $keyParams.KeyCreationOptions = [System.Security.Cryptography.CngKeyCreationOptions]::OverwriteExistingKey
 
   $algorithm = '${algorithm}'
 
@@ -90,13 +89,17 @@ public class NcryptSecp {
       $prov=[IntPtr]::Zero; $key=[IntPtr]::Zero
       $r=[NcryptSecp]::NCryptOpenStorageProvider([ref]$prov, $providerName, 0)
       if ($r -ne 0) { throw "NCryptOpenStorageProvider failed: 0x$($r.ToString('X8'))" }
-      $r=[NcryptSecp]::NCryptCreatePersistedKey($prov, [ref]$key, "ECDSA", $keyName, 0, 0x80)
+      $r=[NcryptSecp]::NCryptCreatePersistedKey($prov, [ref]$key, "ECDSA", $keyName, 0, 0)
       if ($r -ne 0) { throw "NCryptCreatePersistedKey failed: 0x$($r.ToString('X8'))" }
       $curve=[System.Text.Encoding]::Unicode.GetBytes("secP256k1" + [char]0)
       $r=[NcryptSecp]::NCryptSetProperty($key, "ECCCurveName", $curve, $curve.Length, 0)
       if ($r -ne 0) { throw "NCryptSetProperty(ECCCurveName) failed: 0x$($r.ToString('X8'))" }
+      $usage=[BitConverter]::GetBytes([uint32]2) # NCRYPT_ALLOW_SIGNING_FLAG
+      $r=[NcryptSecp]::NCryptSetProperty($key, "Key Usage", $usage, $usage.Length, 0)
+      if ($r -ne 0) { throw "NCryptSetProperty(Key Usage) failed: 0x$($r.ToString('X8'))" }
       $exp=[BitConverter]::GetBytes([uint32]0)
-      [void][NcryptSecp]::NCryptSetProperty($key, "Export Policy", $exp, $exp.Length, 0)
+      $r=[NcryptSecp]::NCryptSetProperty($key, "Export Policy", $exp, $exp.Length, 0)
+      if ($r -ne 0) { throw "NCryptSetProperty(Export Policy) failed: 0x$($r.ToString('X8'))" }
       $r=[NcryptSecp]::NCryptFinalizeKey($key, 0)
       if ($r -ne 0) { throw "NCryptFinalizeKey failed: 0x$($r.ToString('X8'))" }
       $pubKey=[System.Security.Cryptography.CngKey]::Open($keyName, $provider)
@@ -125,11 +128,10 @@ public class NcryptSecp {
     [Console]::Out.Write('deleted')
   } elseif ($operation -eq 'test-export') {
     $key = [System.Security.Cryptography.CngKey]::Open($keyName, $provider)
-    try {
-      $privateBlob = $key.Export([System.Security.Cryptography.CngKeyBlobFormat]::EccPrivateBlob)
-      [Console]::Out.Write('EXPORTABLE:' + [Convert]::ToBase64String($privateBlob))
-    } catch {
+    if ($key.ExportPolicy -eq [System.Security.Cryptography.CngExportPolicies]::None) {
       [Console]::Out.Write('NOT_EXPORTABLE')
+    } else {
+      [Console]::Out.Write('EXPORTABLE')
     }
   } elseif ($operation -eq 'get-fingerprint') {
     $key = [System.Security.Cryptography.CngKey]::Open($keyName, $provider)
@@ -148,8 +150,10 @@ public class NcryptSecp {
 }
 `;
 
-async function runNcrypt(keyName, operation, extraArg) {
+async function runNcrypt(keyName, operation, extraArg, keyAlgorithm = algorithm) {
+  if (typeof keyName !== 'string' || !/^[\w.-]{1,160}$/.test(keyName)) throw new WindowsKspError('Invalid KSP key name');
   const scriptWithArgs = ncryptScript
+    .replace("$algorithm = '" + algorithm + "'", "$algorithm = '" + keyAlgorithm + "'")
     .replace('$keyName = $args[0]', `$keyName = '${keyName}'`)
     .replace('$operation = $args[1]', `$operation = '${operation}'`)
     .replace('$args\[2\]', extraArg ? `'${extraArg}'` : '""');
@@ -227,53 +231,28 @@ function rawSignatureToDer(rawSig) {
   return Buffer.concat([Buffer.from([0x30]), lenBytes, content]);
 }
 
-function publicKeyToSpki(eccPublicBlob) {
-  const view = new DataView(eccPublicBlob.buffer, eccPublicBlob.byteOffset, eccPublicBlob.byteLength);
-  const magic = view.getUint32(0, true);
-  const cbKey = view.getUint32(4, true);
-  
-  if (magic !== 0x314B4345 && magic !== 0x31534345 && magic !== 0x50444345) {
-    throw new Error(`Unexpected magic: 0x${magic.toString(16)}`);
-  }
-  
-  const keyBytes = eccPublicBlob.slice(8);
-  if (keyBytes.length !== 64) {
-    throw new Error(`Unexpected key length: ${keyBytes.length}`);
-  }
-  
-  const x = keyBytes.slice(0, 32);
-  const y = keyBytes.slice(32, 64);
-  const publicKeyPoint = Buffer.concat([Buffer.from([0x04]), x, y]);
-  
-  // Determine curve: try secp256k1 first for P-256 magic numbers, fall back to P-256 if invalid
-  const oidEcPublicKey = Buffer.from([0x06, 0x07, 0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x02, 0x01]);
-  const secp256k1Oid = Buffer.from([0x06, 0x05, 0x2B, 0x81, 0x04, 0x00, 0x0A]);
-  const p256Oid = Buffer.from([0x06, 0x08, 0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x03, 0x01, 0x07]);
-  
-  // Magic numbers: 0x314B4345 = "ECK1" = P-256 ECDH, 0x31534345 = "ECS1" = P-256 ECDSA
-  // Both are P-256 variants. Try secp256k1 first in case KSP stored secp256k1 with P-256 magic.
-  let curveOid = p256Oid;
-  if (magic === 0x31534345 || magic === 0x314B4345) {
-    const secp256k1Spki = encodeSequence([
-      encodeSequence([Buffer.from([0x06, 0x07, 0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x02, 0x01]), secp256k1Oid]),
-      encodeBitString(Buffer.concat([Buffer.from([0x04]), Buffer.from(keyBytes.slice(0, 32)), Buffer.from(keyBytes.slice(32, 64))]))
-    ]);
-    try {
-      const { createPublicKey } = require('node:crypto');
-      createPublicKey({ key: secp256k1Spki, format: 'der', type: 'spki' });
-      curveOid = secp256k1Oid;
-    } catch {
-      curveOid = p256Oid;
-    }
-  }
-  
-  const algorithmIdentifier = encodeSequence([Buffer.from([0x06, 0x07, 0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x02, 0x01]), curveOid]);
-  const subjectPublicKey = encodeBitString(publicKeyPoint);
-  const spki = encodeSequence([algorithmIdentifier, subjectPublicKey]);
-  
-  return spki;
+function publicKeyToSpki(blob) {
+  const bytes = Buffer.from(blob);
+  if (bytes.length !== 72 || bytes.readUInt32LE(4) !== 32) throw new Error('Invalid KSP EC public key blob');
+  const magic = bytes.readUInt32LE(0);
+  const point = Buffer.concat([Buffer.from([0x04]), bytes.subarray(8)]);
+  const curves = {
+    secp256k1: Buffer.from('06052b8104000a', 'hex'),
+    prime256v1: Buffer.from('06082a8648ce3d030107', 'hex'),
+  };
+  // Named P-256 blobs declare their curve. Generic EC blobs carry coordinates only.
+  const candidates = [0x314b4345, 0x31534345].includes(magic) ? ['prime256v1']
+    : [0x50444345, 0x504b4345].includes(magic) ? Object.keys(curves) : [];
+  const validCurves = candidates.filter(curve => {
+    try { ECDH.convertKey(point, curve); return true; } catch { return false; }
+  });
+  if (validCurves.length !== 1) throw new Error('KSP EC public key curve could not be established');
+  const ecPublicKeyOid = Buffer.from('06072a8648ce3d0201', 'hex');
+  return encodeSequence([
+    encodeSequence([ecPublicKeyOid, curves[validCurves[0]]]),
+    encodeBitString(point),
+  ]);
 }
-
 export class WindowsKspError extends Error {
   constructor(message, options = {}) {
     super(message);
@@ -282,11 +261,11 @@ export class WindowsKspError extends Error {
   }
 }
 
-export async function generateKey(keyName) {
+export async function generateKey(keyName, { production = false } = {}) {
   if (process.platform !== 'win32') {
     throw new WindowsKspError('Windows KSP is only available on Windows');
   }
-  const publicKeyB64 = await runNcrypt(keyName, 'create');
+  const publicKeyB64 = await runNcrypt(keyName, 'create', undefined, production ? 'ECDSA' : algorithm);
   return Buffer.from(publicKeyB64, 'base64');
 }
 
@@ -337,15 +316,13 @@ export async function isKeyExportable(keyName) {
     throw new WindowsKspError('Windows KSP is only available on Windows');
   }
   const result = await runNcrypt(keyName, 'test-export');
-  return result.startsWith('EXPORTABLE:');
+  if (!['EXPORTABLE','NOT_EXPORTABLE'].includes(result)) throw new WindowsKspError('KSP export policy could not be read');
+  return result === 'EXPORTABLE';
 }
 
 export async function getFingerprint(keyName) {
-  if (process.platform !== 'win32') {
-    throw new WindowsKspError('Windows KSP is only available on Windows');
-  }
-  const fingerprintB64 = await runNcrypt(keyName, 'get-fingerprint');
-  return Buffer.from(fingerprintB64, 'base64').toString('hex');
+  const spki = await getPublicKeySpki(keyName);
+  return createHash('sha256').update(spki).digest('hex');
 }
 
 export const kspConfig = {
@@ -355,40 +332,13 @@ export const kspConfig = {
   expectedCurveOid: process.env.ZATCA_KSP_CURVE === 'secp256k1' ? '1.3.132.0.10' : '1.2.840.10045.3.1.7',
 };
 
-function detectCurveFromBlob(eccPublicBlob) {
-  const view = new DataView(eccPublicBlob.buffer, eccPublicBlob.byteOffset, eccPublicBlob.byteLength);
-  const magic = view.getUint32(0, true);
-  const keyBytes = eccPublicBlob.slice(8);
-  if (keyBytes.length !== 64) return 'Unknown';
-  
-  // Magic numbers:
-  // 0x314B4345 = "ECK1" = BCRYPT_ECDH_PUBLIC_P256_MAGIC (P-256 ECDH)
-  // 0x31534345 = "ECS1" = BCRYPT_ECDSA_PUBLIC_P256_MAGIC (P-256 ECDSA)
-  // Both are P-256 variants. secp256k1 uses the same blob format but different curve.
-  
-  if (magic === 0x31534345 || magic === 0x314B4345) {
-    // P-256 magic - try secp256k1 first (in case KSP stored secp256k1 with P-256 magic)
-    const secp256k1Spki = encodeSequence([
-      encodeSequence([Buffer.from([0x06, 0x07, 0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x02, 0x01]), Buffer.from([0x06, 0x05, 0x2B, 0x81, 0x04, 0x00, 0x0A])]),
-      encodeBitString(Buffer.concat([Buffer.from([0x04]), Buffer.from(keyBytes.slice(0, 32)), Buffer.from(keyBytes.slice(32, 64))]))
-    ]);
-    try {
-      const { createPublicKey } = require('node:crypto');
-      createPublicKey({ key: secp256k1Spki, format: 'der', type: 'spki' });
-      return 'secp256k1';
-    } catch {
-      return 'P-256';
-    }
-  }
-  return 'Unknown';
-}
-
 export async function getKeyMetadata(keyName) {
   const publicKey = await getPublicKey(keyName);
-  const fingerprint = await getFingerprint(keyName);
   const spki = publicKeyToSpki(publicKey);
+  const fingerprint = createHash('sha256').update(spki).digest('hex');
   const publicKeyPem = `-----BEGIN PUBLIC KEY-----\n${spki.toString('base64').match(/.{1,64}/g).join('\n')}\n-----END PUBLIC KEY-----\n`;
-  const keyCurve = detectCurveFromBlob(publicKey);
+  const curve = createPublicKey({key:spki,format:'der',type:'spki'}).asymmetricKeyDetails.namedCurve;
+  const keyCurve = curve === 'prime256v1' ? 'P-256' : curve;
   return {
     keyId: keyName,
     keyProvider: kspConfig.provider,

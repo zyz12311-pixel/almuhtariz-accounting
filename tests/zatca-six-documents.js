@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import crypto from 'node:crypto';
+import { BitString, Constructed, Integer, ObjectIdentifier, Sequence, Set, UTCTime, Utf8String, fromBER } from 'asn1js';
 import { createHash, createPrivateKey, createPublicKey, generateKeyPairSync } from 'node:crypto';
 import { createApp } from '../server/index.js';
 import { nowRiyadh } from '../server/lib.js';
@@ -26,10 +27,26 @@ const complianceSecretStore = {
 // Generate a fresh key pair for testing
 const testKeyPair = generateKeyPairSync('ec', { namedCurve: 'secp256k1' });
 const testPrivateKeyPem = testKeyPair.privateKey.export({ type: 'pkcs8', format: 'pem' });
-// Dummy certificate PEM (not a real X.509 cert, but has valid PEM format)
-const testCertificatePem = `-----BEGIN CERTIFICATE-----
-MIIBqTCB+gIBAgIRAJ9T3V1aZ9l9e8z8V9oV9oMB4wIB4HBgUrDgMCGgUAMBMxETAPBgNVBAcMCFJpeWFkaDAXBgNVBAoMEU1hbHV0YXJ6IE1vdG9yb3J5MRAwDgYDVQQDAdcwTU9UT1JNWTAeFw0yNjAxMDEwMDAwMDBaFw0zMDAxMDEwMDAwMDBaMBcxFTASBgNVBAcMCFJpeWFkaDEWMBQGA1UECgwNTWFsdGFyeiBNb3Rvcm95MRAwDgYDVQQDAdcwTU9UT1JNWTB2MBAGByqGSM49AgEGBSuBBAAiA2IABJK2rF4j0L1f0Q2Z8KzYmRqN8jO3yL5jM1iP2hN5jL0kM7jN9iO2pP4rS6tU7vW8xX9yY0zA1bB2cD3eF4gG5hH6iI7jJ8kK9lL0mM1nN2oO3pP4qQ5rR6sT7uU8vV9wW0xX1yY2zZ3aA4bB5cC6dD7eF8gG9hH0iI1jJ2kK3lL4mM5nN6oO7pP8qQ9rR0sT1uU2vV3wW4xX5yY6zZ7aA8bB9cC0dD1eF2gG3hH4iI5jJ6kK7lL8mM9nN0oO1pP2qQ3rR4sT5uU6vV7wW8xX9yY0zZ1aA2bB3cC4dD5eF6gG7hH8iI9jJ0kK1lL2mM3nN4oO5pP6qQ7rR8sT9uU0vV1wW2xX3yY4zZ5aA6bB7cC8dD9eF0gG1hH2iI3jJ4kK5lL6mM7nN8oO9pP0qQ1rR2sT3uU4vV5wW6xX7yY8zZ9aAbB0cCdDeFfGgHhIiIjJkKlLmMnNoOpPqQrRsStTuUvVwWxXyYzZaAbBcCdDeEfFgGhHiIjJkKlLmMnNoOpPqQrRsStTuUvVwWxXyYzZaAbBcCdDeEfFgGhHiIjJkKlLmMnNoOpPqQrRsStTuUvVwWxXyYzZaAbBcCdE=
------END CERTIFICATE-----`;
+// Self-signed certificate for the offline authority fixture, bound to its generated key.
+function testCertificate(keyPair) {
+  const signatureAlgorithm = new Sequence({ value: [new ObjectIdentifier({ value: "1.2.840.10045.4.3.2" })] });
+  const name = new Sequence({ value: [new Set({ value: [new Sequence({ value: [
+    new ObjectIdentifier({ value: "2.5.4.3" }), new Utf8String({ value: "Isolated ZATCA QA" }),
+  ] })] })] });
+  const now = Date.now();
+  const validity = new Sequence({ value: [
+    new UTCTime({ valueDate: new Date(now - 60_000) }), new UTCTime({ valueDate: new Date(now + 86_400_000) }),
+  ] });
+  const publicKey = fromBER(keyPair.publicKey.export({ type: "spki", format: "der" })).result;
+  const version = new Constructed({ idBlock: { tagClass: 3, tagNumber: 0 }, value: [new Integer({ value: 2 })] });
+  const body = new Sequence({ value: [version, new Integer({ value: 1 }), signatureAlgorithm, name, validity, name, publicKey] });
+  const signature = crypto.sign("sha256", Buffer.from(body.toBER()), keyPair.privateKey);
+  const encoded = new Sequence({ value: [body, signatureAlgorithm, new BitString({ valueHex: signature })] });
+  return new crypto.X509Certificate(Buffer.from(encoded.toBER()));
+}
+const testCertificateValue = testCertificate(testKeyPair);
+const testCertificatePem = testCertificateValue.toString();
+const testCertificateToken = testCertificateValue.raw.toString("base64");
 
 function sha256b64(xml) {
   return createHash('sha256').update(xml, 'utf8').digest('base64');
@@ -114,12 +131,13 @@ function verifyAccountingPosted(db, invoiceId) {
 }
 
 async function main() {
+  const originalFetch = globalThis.fetch;
+  let server, db;
   try {
   console.log('\n=== مرحلة 5: اختبار أنواع المستندات الستة للامتثال ===\n');
   console.log('التحقق الفعلي باستخدام دوال التوقيع/التحقق الوهمية (بدون Java SDK خارجي)\n');
 
   // Mock globalThis.fetch to intercept ZATCA API calls only (returns fake success responses)
-  const originalFetch = globalThis.fetch;
   globalThis.fetch = async (url, options) => {
     const urlStr = typeof url === 'string' ? url : url?.url || '';
     // Only intercept ZATCA external API calls
@@ -172,11 +190,11 @@ async function main() {
   };
 
   // Setup
-  const { server, db } = createApp({
+  ({ server, db } = createApp({
     dbFile: path.join(dir, 'six-docs.db'),
     licensePath: path.join(dir, 'license.json'),
     complianceSecretStore,
-  });
+  }));
   await new Promise(r => server.listen(0, '127.0.0.1', r));
   const base = `http://127.0.0.1:${server.address().port}`;
   const call = async (m, p, body, ck = '') => {
@@ -237,13 +255,13 @@ async function main() {
 
   const csrGen = await call('POST', '/api/compliance/csr/generate', { invoiceType: '1100' }, cookie);
   assert.equal(csrGen.st, 200, JSON.stringify(csrGen.j));
-  const csrPem = csrGen.j.csrPem;
+  assert.ok(csrGen.j.csrFingerprint);
   ok('إنشاء CSR لوحدة الإصدار');
 
   // Insert compliance credential directly into DB (bypasses ZATCA HTTP call which isn't available in test env)
   const complianceRequestID = 'comp-req-' + crypto.randomUUID();
   const complianceCredential = {
-    binarySecurityToken: 'fake-token',
+    binarySecurityToken: testCertificateToken,
     secret: 'fake-secret',
     requestID: complianceRequestID,
     environment: 'simulation',
@@ -254,17 +272,14 @@ async function main() {
     compliance_credential: complianceCredential,
   });
   db.prepare("INSERT INTO compliance_state(key,value) VALUES('csid_compliance',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value").run(JSON.stringify({
+    csid: complianceRequestID,
     requestID: complianceRequestID,
     environment: 'simulation',
     status: 'active',
-    binarySecurityToken: 'fake-token',
+    binarySecurityToken: testCertificateToken,
     secret: 'fake-secret',
     createdAt: new Date().toISOString(),
   }));
-  db.prepare("INSERT INTO compliance_state(key,value) VALUES('csr_pem',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value").run(csrPem);
-  db.prepare("INSERT INTO compliance_state(key,value) VALUES('csr_fingerprint',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value").run(
-    createHash('sha256').update(createPublicKey(createPrivateKey(testPrivateKeyPem)).export({ format: 'der', type: 'spki' })).digest('hex')
-  );
   ok('إدراج اعتماد الامتثال وCSR في قاعدة البيانات ومخزن الأسرار');
 
   // Create customers
@@ -395,19 +410,11 @@ async function main() {
   console.log(`\n=== جميع اختبارات المستندات الستة نجحت (${n} تحقق) ===`);
   console.log('تم التحقق من: بنية XML، قواعد الضريبة، الهاشت، UUID، ICV/PIH، QR، الأرشفة، الترحيل المحاسبي، منع الإنتاج قبل اكتمال الامتثال.');
 
-  server.close();
-  db.close();
-  globalThis.fetch = originalFetch;
-} catch (e) {
-  console.error('Test failed:', e);
-  try { server.close(); } catch {}
-  try { db.close(); } catch {}
-  globalThis.fetch = originalFetch;
-  throw e;
-}
+  } finally {
+    globalThis.fetch = originalFetch;
+    if (server?.listening) await new Promise(resolve => server.close(resolve));
+    db?.close();
+  }
 }
 
-main().catch(e => {
-  console.error('Test failed:', e);
-  process.exit(1);
-});
+await main();

@@ -8,6 +8,8 @@ import { validDate } from './dates.js';
 import { appendAudit } from './audit.js';
 import { buildInvoiceXml, candidateHash, regulatoryCandidateHash } from './zatca/xml.js';
 import { extractZatcaQr } from './zatca/qr.js';
+import { DOMParser, XMLSerializer } from '@xmldom/xmldom';
+import { hashZatcaInvoiceC14n11 } from './zatca/c14n.js';
 import { DEFAULTS, CHART } from './defaults.js';
 import {prepareItemLines,postInvoiceStock,baseQuantity} from './inventory.js';
 
@@ -122,9 +124,9 @@ function issueInvoiceAtomic(db, id) {
   // استخدام سلسلة ICV/PIH لكل وحدة EGS
   let egsChain = null;
   if (issuerProfileId) {
-    egsChain = db.prepare('SELECT * FROM egs_unit_chain WHERE issuer_profile_id=?').get(issuerProfileId);
+    egsChain = db.prepare('SELECT * FROM egs_environment_chain WHERE issuer_profile_id=? AND environment=?').get(issuerProfileId,'development');
     if (!egsChain) {
-      db.prepare('INSERT INTO egs_unit_chain(issuer_profile_id,icv,last_hash) VALUES(?,0,?)').run(issuerProfileId, INIT_HASH);
+      db.prepare('INSERT INTO egs_environment_chain(issuer_profile_id,environment,icv,last_hash) VALUES(?,?,0,?)').run(issuerProfileId,'development',INIT_HASH);
       egsChain = { icv: 0, last_hash: INIT_HASH };
     }
   } else {
@@ -145,7 +147,7 @@ function issueInvoiceAtomic(db, id) {
   db.prepare('INSERT INTO invoice_documents VALUES(?,?,?,?,?,?)').run(id,'xml_candidate',xml,sha256b64(xml),nowIso,nowIso);
   db.prepare('INSERT INTO regulatory_queue(invoice_id,operation,state,last_error,updated_at) VALUES(?,?,?,?,?)').run(id,inv.invoice_kind==='standard'?'clearance':'reporting','blocked','development: لم يتحقق SDK ولم تهيأ شهادة الجهاز أو التوقيع',new Date(now).toISOString());
   if (issuerProfileId) {
-    db.prepare('UPDATE egs_unit_chain SET icv=?, last_hash=? WHERE issuer_profile_id=?').run(icv, hash, issuerProfileId);
+    db.prepare('UPDATE egs_environment_chain SET icv=?, last_hash=? WHERE issuer_profile_id=? AND environment=?').run(icv, hash, issuerProfileId,'development');
   } else {
     db.prepare('UPDATE chain SET icv=?, last_hash=? WHERE branch_id=?').run(icv, hash, inv.branch_id);
   }
@@ -199,22 +201,31 @@ export function prepareComplianceIssue(db,id) { return tx(db,()=>{
   const now=Date.now(),lastTime=db.prepare("SELECT value FROM compliance_state WHERE key='last_issue_utc'").get()?.value;
   const lines=db.prepare('SELECT * FROM invoice_lines WHERE invoice_id=? ORDER BY line_no').all(id);
   assertIssueData({company,party:buyer,invoice:inv,now,lastTime,lines});
-  const pending=db.prepare(`SELECT i.id FROM invoices i JOIN regulatory_queue q ON q.invoice_id=i.id
-    WHERE i.branch_id=? AND i.status='draft' AND i.id<>? LIMIT 1`).get(inv.branch_id,id);
-  if(pending)throw Error('يوجد إصدار امتثال غير مكتمل في هذا الفرع؛ أكمله أو عالجه قبل إصدار المستند التالي');
-  const number=`${pos.prefix}-${String(nextCounter(db,'inv:'+pos.prefix)).padStart(6,'0')}`;
-
-  // الحصول على معرف وحدة EGS (issuer profile)
   const issuerProfileRaw = db.prepare("SELECT value FROM compliance_state WHERE key='issuer_profile'").get();
-  const issuerProfile = issuerProfileRaw ? JSON.parse(issuerProfileRaw.value) : null;
-  const issuerProfileId = issuerProfile?.local_id || null;
-
-  // استخدام سلسلة ICV/PIH لكل وحدة EGS
+  const issuerProfileId = issuerProfileRaw ? JSON.parse(issuerProfileRaw.value)?.local_id : null;
+  if (issuanceEnvironment === 'production') {
+    const config = db.prepare("SELECT value FROM compliance_state WHERE key='csr_config'").get();
+    const scope = config ? JSON.parse(config.value)?.invoiceType : null;
+    const requiredIndex = inv.invoice_kind === 'standard' ? 0 : 1;
+    if (!issuerProfileId || !/^(1000|0100|1100)$/.test(scope) || scope[requiredIndex] !== '1') {
+      throw new Error('Invoice type is outside the production issuer CSR scope');
+    }
+  }
+  const pending = issuerProfileId
+    ? db.prepare("SELECT i.id FROM invoices i JOIN regulatory_queue q ON q.invoice_id=i.id WHERE i.issuer_profile_id=? AND i.environment=? AND i.status='draft' AND q.state<>'rejected' AND i.id<>? LIMIT 1").get(issuerProfileId,issuanceEnvironment,id)
+    : db.prepare("SELECT i.id FROM invoices i JOIN regulatory_queue q ON q.invoice_id=i.id WHERE i.branch_id=? AND i.status='draft' AND q.state<>'rejected' AND i.id<>? LIMIT 1").get(inv.branch_id,id);
+  if (pending)throw Error('يوجد إصدار امتثال غير مكتمل في هذا الفرع؛ أكمله أو عالجه قبل إصدار المستند التالي');
+  const number=`${pos.prefix}-${String(nextCounter(db,'inv:'+pos.prefix)).padStart(6,'0')}`;
   let egsChain = null;
   if (issuerProfileId) {
-    egsChain = db.prepare('SELECT * FROM egs_unit_chain WHERE issuer_profile_id=?').get(issuerProfileId);
+    egsChain = db.prepare('SELECT * FROM egs_environment_chain WHERE issuer_profile_id=? AND environment=?').get(issuerProfileId,issuanceEnvironment);
+    if (issuanceEnvironment === 'production') {
+      const legacy = db.prepare('SELECT icv,last_hash FROM egs_unit_chain WHERE issuer_profile_id=?').get(issuerProfileId);
+      const archived = legacy?.icv > 0 && db.prepare('SELECT 1 FROM invoices WHERE issuer_profile_id=? AND icv=? AND hash=?').get(issuerProfileId,legacy.icv,legacy.last_hash);
+      if (legacy?.icv > 0 && !archived) throw new Error('Production issuance requires reconciliation of the previous issuer chain');
+    }
     if (!egsChain) {
-      db.prepare('INSERT INTO egs_unit_chain(issuer_profile_id,icv,last_hash) VALUES(?,0,?)').run(issuerProfileId, INIT_HASH);
+      db.prepare('INSERT INTO egs_environment_chain(issuer_profile_id,environment,icv,last_hash) VALUES(?,?,0,?)').run(issuerProfileId,issuanceEnvironment,INIT_HASH);
       egsChain = { icv: 0, last_hash: INIT_HASH };
     }
   } else {
@@ -235,7 +246,7 @@ export function prepareComplianceIssue(db,id) { return tx(db,()=>{
   db.prepare('INSERT INTO invoice_documents VALUES(?,?,?,?,?,?)').run(id,'xml_candidate',xml,sha256b64(xml),createdAt,createdAt);
   db.prepare('INSERT INTO regulatory_queue(invoice_id,operation,state,last_error,updated_at) VALUES(?,?,?,?,?)').run(id,operation,'ready','',createdAt);
   if (issuerProfileId) {
-    db.prepare('UPDATE egs_unit_chain SET icv=?,last_hash=? WHERE issuer_profile_id=?').run(icv,hash,issuerProfileId);
+    db.prepare('UPDATE egs_environment_chain SET icv=?,last_hash=? WHERE issuer_profile_id=? AND environment=?').run(icv,hash,issuerProfileId,issuanceEnvironment);
   } else {
     db.prepare('UPDATE chain SET icv=?,last_hash=? WHERE branch_id=?').run(icv,hash,inv.branch_id);
   }
@@ -254,6 +265,12 @@ export function claimComplianceWork(db,id,operation) { return tx(db,()=>{
   if(!invoice||!candidate||sha256b64(candidate.content)!==candidate.sha256)throw Error('تعذر قراءة مرشح الامتثال');
   return {invoice,candidate,startedAt:new Date().toISOString()};
 });}
+
+export function markComplianceSubmissionStarted(db,id) {
+  const updated = db.prepare("UPDATE regulatory_queue SET last_error=?,updated_at=? WHERE invoice_id=? AND state='sending'")
+    .run('transport:submitted',new Date().toISOString(),id);
+  if (!updated.changes) throw new Error('Compliance work is no longer claimed');
+}
 
 export function recordComplianceOutcome(db,id,{state,startedAt,reason='',responseCode=null,responseSummary='',retryAfter=null}) { return tx(db,()=>{
   if(!['accepted','retry','rejected','blocked'].includes(state))throw Error('نتيجة محاولة الامتثال غير صالحة');
@@ -284,14 +301,16 @@ export function recordComplianceCredentialStatus(db,{state,expiresAt=null,messag
 });}
 
 export function recoverInterruptedComplianceWork(db,{now=new Date().toISOString()}={}) { return tx(db,()=>{
-  const sending=db.prepare("SELECT invoice_id,updated_at,attempts FROM regulatory_queue WHERE state='sending' ORDER BY invoice_id").all();
+  const sending=db.prepare("SELECT invoice_id,operation,updated_at,attempts,last_error FROM regulatory_queue WHERE state='sending' ORDER BY invoice_id").all();
   for(const item of sending){
     const finishedAt=new Date(now).toISOString(),startedAt=new Date(item.updated_at).toISOString(),delay=Math.min(3600,30*2**Math.min(item.attempts,7));
-    const reason='أعيدت بعد انقطاع الخادم؛ ستستخدم المحاولة UUID والبصمة نفسيهما دون إنشاء فاتورة جديدة';
+    const submitted = item.operation === 'clearance' && item.last_error === 'transport:submitted';
+    const state = submitted ? 'blocked' : 'retry';
+    const reason=submitted?'transport: authority result requires reconciliation':'أعيدت بعد انقطاع الخادم؛ ستستخدم المحاولة UUID والبصمة نفسيهما دون إنشاء فاتورة جديدة';
     db.prepare('INSERT INTO regulatory_attempts(invoice_id,started_at,finished_at,outcome,response_code,response_summary) VALUES(?,?,?,?,?,?)')
-      .run(item.invoice_id,startedAt,finishedAt,'retry',null,reason);
-    db.prepare("UPDATE regulatory_queue SET state='retry',attempts=attempts+1,next_attempt_at=?,last_error=?,updated_at=? WHERE invoice_id=? AND state='sending'")
-      .run(new Date(Date.parse(finishedAt)+delay*1000).toISOString(),reason,finishedAt,item.invoice_id);
+      .run(item.invoice_id,startedAt,finishedAt,state,null,reason);
+    db.prepare("UPDATE regulatory_queue SET state=?,attempts=attempts+1,next_attempt_at=?,last_error=?,updated_at=? WHERE invoice_id=? AND state='sending'")
+      .run(state,submitted?null:new Date(Date.parse(finishedAt)+delay*1000).toISOString(),reason,finishedAt,item.invoice_id);
   }
   return sending.length;
 });}
@@ -318,12 +337,37 @@ export function archiveSignedComplianceDocument(db,id,{content,qr}) { return tx(
   return {id:Number(id),state:'ready'};
 });}
 
-export function recordClearanceAccepted(db,id,{startedAt,responseCode=null,responseSummary='',clearedXml}) { return tx(db,()=>{
+function developmentClearancePayload(root) {
+  const elements = Array.from(root.childNodes).filter(node => node.nodeType === 1);
+  for (const node of elements) {
+    const aggregate = node.namespaceURI === 'urn:oasis:names:specification:ubl:schema:xsd:CommonAggregateComponents-2';
+    const extension = node.namespaceURI === 'urn:oasis:names:specification:ubl:schema:xsd:CommonExtensionComponents-2';
+    const qr = aggregate && node.localName === 'AdditionalDocumentReference' &&
+      node.getElementsByTagNameNS('urn:oasis:names:specification:ubl:schema:xsd:CommonBasicComponents-2', 'ID').item(0)?.textContent === 'QR';
+    if (qr || aggregate && node.localName === 'Signature' || extension && node.localName === 'UBLExtensions') root.removeChild(node);
+  }
+  return new XMLSerializer().serializeToString(root);
+}
+
+export function recordClearanceAccepted(db,id,{startedAt,responseCode=null,responseSummary='',clearedXml,reconciliation=false}) { return tx(db,()=>{
   const invoice=db.prepare("SELECT * FROM invoices WHERE id=? AND status='draft'").get(id);
-  const queue=db.prepare("SELECT attempts FROM regulatory_queue WHERE invoice_id=? AND operation='clearance' AND state='sending'").get(id);
+  const queue=db.prepare("SELECT attempts FROM regulatory_queue WHERE invoice_id=? AND operation='clearance' AND state=? AND (?=0 OR last_error LIKE 'transport:%')").get(id,reconciliation?'blocked':'sending',reconciliation?1:0);
   if(!invoice||!queue||typeof clearedXml!=='string'||!clearedXml.trim())throw Error('استجابة التخليص المقبولة غير مكتملة');
   const candidate=db.prepare("SELECT content,sha256 FROM invoice_documents WHERE invoice_id=? AND kind='xml_candidate'").get(id);
   if(!candidate||sha256b64(candidate.content)!==candidate.sha256)throw Error('مرشح التخليص غير صالح');
+  const parse = xml => new DOMParser({onError:(_level,message)=>{throw new Error(message)}}).parseFromString(xml,'application/xml').documentElement;
+  const root = parse(clearedXml);
+  const uuids = Array.from(root.childNodes).filter(node=>node.localName==='UUID' && node.namespaceURI==='urn:oasis:names:specification:ubl:schema:xsd:CommonBasicComponents-2');
+  if (uuids.length !== 1 || uuids[0].textContent.trim() !== invoice.uuid) {
+    throw new Error('Cleared XML does not match the submitted invoice UUID and hash');
+  }
+  const matches = invoice.environment === 'development'
+    ? developmentClearancePayload(root) === developmentClearancePayload(parse(candidate.content))
+    : hashZatcaInvoiceC14n11(clearedXml) === invoice.hash;
+  if (!matches) {
+    throw new Error('Cleared XML does not match the submitted invoice UUID and hash');
+  }
+  extractZatcaQr(clearedXml);
   const now=new Date().toISOString();
   db.prepare('INSERT INTO invoice_documents VALUES(?,?,?,?,?,?)').run(id,'cleared_xml',clearedXml,sha256b64(clearedXml),now,now);
   db.prepare('INSERT INTO regulatory_attempts(invoice_id,started_at,finished_at,outcome,response_code,response_summary) VALUES(?,?,?,?,?,?)')
@@ -365,7 +409,7 @@ export function finalizeComplianceIssue(db,id,{documentKind,content,qr=null}={})
   const entryLines=[side(pay,inv.total,!cn),side(ACC.sales,inv.subtotal,cn)];
   if(inv.vat>0)entryLines.push(side(ACC.vatOut,inv.vat,cn));
   if(stockCost.cost>0)entryLines.push(side('5101',stockCost.cost,!cn),side('1401',stockCost.cost,cn));
-  db.prepare("UPDATE invoices SET status='issued',qr=? WHERE id=?").run(queue.operation==='reporting'?qr:null,id);
+  db.prepare("UPDATE invoices SET status='issued',qr=? WHERE id=?").run(queue.operation==='reporting'?qr:extractZatcaQr(content),id);
   postEntry(db,{date:inv.issue_date,description:`${cn?'إشعار دائن':'فاتورة'} ${inv.number}`,source_type:'invoice',source_id:id,branch_id:inv.branch_id,lines:entryLines});
   appendAudit(db,{actor:inv.created_by,event:'invoice.issued.'+inv.environment,entity_type:'invoice',entity_id:id,details:{uuid:inv.uuid,number:inv.number,document_code:inv.document_code,invoice_kind:inv.invoice_kind,hash:inv.hash,delivery:queue.operation==='reporting'?'signed_pending_reporting':'cleared',validation:'official'}});
   const installation=db.prepare('SELECT id FROM installation LIMIT 1').get().id,payload=getInvoice(db,id);
@@ -457,6 +501,12 @@ export function getInvoice(db, id) {
   const inv = db.prepare(`SELECT i.*, p.name_ar AS party_name, p.vat_number AS party_vat, p.phone AS party_phone, r.number AS ref_number
     FROM invoices i LEFT JOIN parties p ON p.id=i.party_id LEFT JOIN invoices r ON r.id=i.ref_invoice_id WHERE i.id=?`).get(id);
   if (!inv) return null;
+  if (!inv.qr && inv.status === 'issued' && inv.invoice_kind === 'standard') {
+    const cleared = db.prepare("SELECT content,sha256 FROM invoice_documents WHERE invoice_id=? AND kind='cleared_xml'").get(id);
+    if (cleared && sha256b64(cleared.content) === cleared.sha256) {
+      try { inv.qr = extractZatcaQr(cleared.content); } catch { /* Legacy archived XML may lack a QR. */ }
+    }
+  }
   const snapshot = db.prepare('SELECT company,party FROM invoice_snapshots WHERE invoice_id=?').get(id);
   if (snapshot) {
     inv.company_snapshot = JSON.parse(snapshot.company);inv.party_snapshot=JSON.parse(snapshot.party);

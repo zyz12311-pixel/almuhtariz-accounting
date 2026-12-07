@@ -17,10 +17,10 @@ const flow = createComplianceIssuance({
   validateXml: async xml => ({ passed: true, xmlSha256: xmlDigest(xml) }),
   certificateStatus: async () => ({ state: 'valid', expiresAt: '2099-12-31T23:59:59.000Z' }),
   transport: {
-    async submit({ operation }) {
+    async submit({ operation, xml }) {
       if (operation === 'clearance') {
         if(blockNextClearance)return {state:'blocked',httpStatus:401,reason:'auth: رفضت الهيئة المصادقة'};
-        return { state: 'accepted', httpStatus: 200, result: { clearanceStatus: 'CLEARED', clearedInvoice: Buffer.from('<cleared-api/>').toString('base64') } };
+        return { state: 'accepted', httpStatus: 200, result: { clearanceStatus: 'CLEARED', clearedInvoice: Buffer.from(withQr(xml, apiQr)).toString('base64') } };
       }
       return { state: 'accepted', httpStatus: 200, result: { reportingStatus: 'REPORTED' } };
     },
@@ -29,6 +29,7 @@ const flow = createComplianceIssuance({
 const { server, db } = createApp({
   dbFile: path.join(dir, 'api.db'),
   licensePath: path.join(dir, 'license.json'),
+  complianceCredentialsPath: path.join(dir, 'credentials.dpapi'),
   complianceIssuance: flow,
 });
 await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
@@ -124,7 +125,11 @@ try {
     lines: [{ description: 'بيع قياسي', qty: 1, unit_price: '100.00', vat_rate: 15 }],
   }, owner);
   assert.equal(standard.status, 200);
-  assert.equal((await call('GET', `/api/invoices/${standard.json.id}/xml`, undefined, owner)).json.content, '<cleared-api/>');
+  const clearedXml = (await call('GET', `/api/invoices/${standard.json.id}/xml`, undefined, owner)).json.content;
+  assert.ok(clearedXml.includes(apiQr));
+  const download = await call('GET', `/api/compliance/queue/${standard.json.id}/cleared-xml`, undefined, owner);
+  assert.equal(download.status, 200);
+  assert.match(download.response.headers.get('content-disposition'), /attachment; filename="cleared-invoice-/);
 
   const credit = await call('POST', `/api/invoices/${standard.json.id}/credit-note`, {
     request_id: crypto.randomUUID(),

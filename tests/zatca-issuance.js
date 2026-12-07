@@ -56,7 +56,7 @@ try {
             httpStatus: 200,
             result: {
               clearanceStatus: 'CLEARED',
-              clearedInvoice: Buffer.from('<cleared-invoice/>', 'utf8').toString('base64'),
+              clearedInvoice: Buffer.from(withQr(request.xml, finalQr), 'utf8').toString('base64'),
             },
             warnings:clearanceWarnings,
           };
@@ -174,7 +174,12 @@ try {
   assert.equal(db.prepare('SELECT state FROM regulatory_queue WHERE invoice_id=?').get(rejected).state, 'rejected');
   assert.ok(clearanceCalls >= 3);
   const following=createInvoice(db,1,{draft:true,lines:[{description:'بعد الرفض',qty:1,unit_price:'10.00',vat_rate:15}]});
-  await assert.rejects(()=>flow.issue(db,following),/إصدار امتثال غير مكتمل/);
+  const rejectedInvoice = getInvoice(db, rejected);
+  assert.equal((await flow.issue(db, following)).state, 'issued');
+  const followingInvoice = getInvoice(db, following);
+  assert.notEqual(followingInvoice.uuid, rejectedInvoice.uuid);
+  assert.equal(followingInvoice.icv, rejectedInvoice.icv + 1);
+  assert.equal(followingInvoice.pih, rejectedInvoice.hash);
   const mismatchedQr=Buffer.from('different-qr','utf8').toString('base64');
   db.prepare("UPDATE regulatory_queue SET operation='reporting',state='sending' WHERE invoice_id=?").run(rejected);
   const candidate=db.prepare("SELECT content FROM invoice_documents WHERE invoice_id=? AND kind='xml_candidate'").get(rejected).content;

@@ -9,7 +9,7 @@ import {
   XmlDsigC14NTransform,
   setNodeDependencies,
 } from 'xmldsigjs';
-import { createNodeCryptoProvider, createKspCryptoProvider, wrapKspPrivateKey, loadKspPublicKey, loadEcdsaCertificate, loadEcdsaPrivateKey } from './node-crypto.js';
+import { createNodeCryptoProvider, wrapKspPrivateKey, loadKspPublicKey, loadEcdsaCertificate, loadEcdsaPrivateKey } from './node-crypto.js';
 import { buildZatcaQr } from './qr.js';
 import {
   canonicalizeZatcaSignedInfo,
@@ -182,7 +182,7 @@ function qrFields(document, signatureResult) {
     sellerName: xmlText(supplier, UBL.cbc, 'RegistrationName'),
     vatNumber: xmlText(supplier, UBL.cbc, 'CompanyID'),
     timestamp: time,
-    total: xmlText(monetaryTotal, UBL.cbc, 'PayableAmount'),
+    total: xmlText(monetaryTotal, UBL.cbc, 'TaxInclusiveAmount'),
     vat: xmlText(taxTotal, UBL.cbc, 'TaxAmount'),
     invoiceHash: signatureResult.invoiceHash,
     signatureValue: signatureResult.signatureValue,
@@ -305,16 +305,6 @@ export async function createXadesSignature({ invoiceXml, privateKeyPem, certific
   };
 }
 
-let kspEngineInitialized = false;
-
-function initializeKspXmlSignature(keyName) {
-  if (kspEngineInitialized) return;
-  setNodeDependencies({ DOMParser, XMLSerializer, DOMImplementation, xpath });
-  CryptoConfig.RegisterTransform(C14N11, C14N11Transform);
-  Application.setEngine('Almuhtariz KSP ECDSA', createKspCryptoProvider(keyName));
-  kspEngineInitialized = true;
-}
-
 export async function createXadesSignatureWithKsp({ invoiceXml, keyName, certificatePem, signingTime = new Date() }) {
   if (typeof invoiceXml !== 'string' || !invoiceXml.trim()) throw new TypeError('XML الفاتورة مطلوب');
   if (!(signingTime instanceof Date) || !Number.isFinite(signingTime.getTime())) throw new TypeError('وقت التوقيع غير صالح');
@@ -331,7 +321,7 @@ export async function createXadesSignatureWithKsp({ invoiceXml, keyName, certifi
   const kspPublicKey = publicKey.nodeKey.export({ format: 'der', type: 'spki' });
   if (!certKey.equals(kspPublicKey)) throw new Error('مفتاح الوحدة الأمنية لا يطابق الشهادة');
 
-  initializeKspXmlSignature(keyName);
+  initializeXmlSignature();
   const document = xadesjs.Parse(invoiceXml);
   if (document.documentElement?.localName !== 'Invoice') throw new Error('المستند ليس فاتورة UBL');
   if (document.getElementsByTagNameNS(UBL.ext, 'UBLExtensions').length ||

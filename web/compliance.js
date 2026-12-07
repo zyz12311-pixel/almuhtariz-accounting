@@ -24,6 +24,7 @@ export async function renderCompliance({api,shell,esc,loadSignal}){
     '388:02':'فاتورة مبسطة','381:02':'إشعار دائن مبسط','383:02':'إشعار مدين مبسط',
   };
   const samples = csid.samples || [];
+  const requiredDocumentKeys=csid.requiredKeys || [];
   const checksAvailable = csid.compliance?.status === 'active' && !csid.production;
   const credentialState=state.certificate_configured?(credentialLabels[state.credential.state]||'غير معروفة'):'غير مهيأة';
   const issuer=state.issuer_profile;
@@ -68,6 +69,11 @@ export async function renderCompliance({api,shell,esc,loadSignal}){
     let evidence = recorded?.source === 'zatca-onboarding-check'
       ? esc([modeLabels[recorded.environment], recorded.result, dateLabel(recorded.checkedAt)].join(' · '))
       : recorded ? esc(recorded) : 'لا يوجد دليل مسجل';
+    if (recorded?.source === 'official-sdk') {
+      evidence = '<details><summary>SDK 3.4.8</summary><ul>'+
+        recorded.documents.map(doc=>'<li><bdi>'+esc(doc.uuid)+'</bdi><br><code dir="ltr">'+esc(doc.xmlSha256)+'</code><br>'+esc(dateLabel(doc.checkedAt))+'</li>').join('')+
+        '</ul></details>';
+    }
     if (recorded?.source === 'acceptance-test-run') {
       evidence = esc([modeLabels[recorded.environment], recorded.detail, dateLabel(recorded.checkedAt)].join(' · '))+
         '<details><summary>ملفات الدليل وبصماتها</summary><ul>'+
@@ -93,7 +99,7 @@ export async function renderCompliance({api,shell,esc,loadSignal}){
     ${metric('الفواتير المعتمدة',Number(state.counts.cleared)+Number(state.counts.reported),'تخليص وإبلاغ مقبولان')}
     ${metric('الفواتير المعلقة',state.counts.pending,'جاهزة أو قيد الإرسال أو إعادة المحاولة')}
     ${metric('مرفوضة أو محجوبة',Number(state.counts.rejected)+Number(state.counts.blocked),'تحتاج مراجعة المالك')}
-    ${metric('اختبارات القبول',acceptance.passed+' / '+acceptance.total, acceptance.pending > 0 ? acceptance.pending+' قيد التنفيذ' : 'مكتملة')}
+    ${metric('اختبارات القبول',acceptance.passed+' / '+acceptance.total, acceptance.passed !== acceptance.total ? (acceptance.total - acceptance.passed)+' قيد التنفيذ' : 'مكتملة')}
   </section>
 
   <section class="grid compliance-two">
@@ -146,17 +152,17 @@ export async function renderCompliance({api,shell,esc,loadSignal}){
       ${csid.csid_renewal?'<div class="compliance-alert"><strong>طلب تجديد معلق</strong><span>تم طلب التجديد في '+esc(dateLabel(csid.csid_renewal.requested_at))+' — يجب إنشاء CSR جديد وتقديمه للهيئة.</span></div>':''}
       <div class="compliance-actions">
         <label for="compliance-otp">رمز الربط أو التجديد من منصة فاتورة</label><input id="compliance-otp" type="text" inputmode="numeric" autocomplete="off" maxlength="6" pattern="[0-9]{6}" style="pointer-events:auto;user-select:text;-webkit-user-select:text;" /><button type="button" class="p" id="compliance-request-csid-compliance" ${state.csr_generated && !csid.compliance && issuer && issuer.registration_status==='not_registered'?'':'disabled'} title="طلب CSID الامتثال">طلب CSID الامتثال</button>
-        <button type="button" class="p" id="compliance-request-csid-production" ${csid.compliance && csid.compliance.status==='active' && !csid.production && ['388:01','381:01','383:01','388:02','381:02','383:02'].every(k=>csid.checks?.[k]?.passed && csid.checks?.[k]?.valid_for_current_credential)?'':'disabled'} title="طلب شهادة التشغيل للبيئة المختارة">طلب CSID الإنتاج</button>
+        <button type="button" class="p" id="compliance-request-csid-production" ${csid.compliance && csid.compliance.status==='active' && !csid.production && requiredDocumentKeys.length > 0 && requiredDocumentKeys.every(k=>csid.checks?.[k]?.passed && csid.checks?.[k]?.valid_for_current_credential)?'':'disabled'} title="طلب شهادة التشغيل للبيئة المختارة">طلب CSID الإنتاج</button>
         <button type="button" class="p" id="compliance-renew-csid" ${csid.production?.environment===state.mode&&!csid.certificate_revoked?'':'disabled'}>طلب تجديد</button>
       </div>
       <button type="button" id="activate-issuance" ${!csid.production||state.mode!=='development'?'disabled':''}>تفعيل بيئة الإصدار المسجلة</button>
       <p id="activate-issuance-result" role="status"></p>
-      <h4>فحوصات مستندات الامتثال الستة (الرسمية)</h4>
+      <h4>فحوصات مستندات الامتثال المطلوبة (الرسمية)</h4>
       <div class="table-scroll"><table><thead><tr><th>المستند</th><th>النتيجة</th><th>مطابقة للاعتماد الحالي</th></tr></thead><tbody>
       ${Object.entries(documentLabels).map(([k,label])=>'<tr><td>'+esc(label)+'</td><td>'+ (csid.checks?.[k]?.passed?'مقبول':esc(csid.checks?.[k]?.status||'لم يفحص'))+'</td><td>'+ (csid.checks?.[k]?.valid_for_current_credential ? '✓' : '✗') +'</td></tr>').join('')}
       </tbody></table></div>
-      <button type="button" id="generate-compliance-samples" ${!csid.compliance||csid.production?'disabled':''}>توليد مستندات الامتثال الستة</button>
-      <button type="button" id="submit-compliance-samples" ${checksAvailable && samples.length === 6 ? '' : 'disabled'}>توقيع وفحص المستندات الستة</button>
+      <button type="button" id="generate-compliance-samples" ${!csid.compliance||csid.production?'disabled':''}>توليد مستندات الامتثال المطلوبة</button>
+      <button type="button" id="submit-compliance-samples" ${checksAvailable && requiredDocumentKeys.length > 0 && samples.length === requiredDocumentKeys.length ? '' : 'disabled'}>توقيع وفحص المستندات المطلوبة</button>
       <p id="compliance-samples-result" role="status"></p>
       <label for="onboarding-check-source">مصدر مستند الامتثال</label>
       <select id="onboarding-check-source" ${checksAvailable ? '' : 'disabled'}>
@@ -572,6 +578,10 @@ export async function renderCompliance({api,shell,esc,loadSignal}){
       button.disabled=false;
       return;
     }
+    if (path === 'compliance/csid/compliance') {
+      const otpInput = document.querySelector('#compliance-otp');
+      if (otpInput) otpInput.value = '';
+    }
     const confirmation=success+outcome.csid.csid;
     result.textContent=confirmation;
     if(!result.isConnected)return;
@@ -594,7 +604,6 @@ export async function renderCompliance({api,shell,esc,loadSignal}){
       document.querySelector('#compliance-csid-result').textContent='أدخل رمز الربط المكون من ستة أرقام';
       return;
     }
-    otpInput.value='';
     return submitCsid(requestCsidCompliance,'compliance/csid/compliance',{otp},
       'يجري طلب CSID الامتثال…','تم الحصول على CSID الامتثال: ');
   };
@@ -631,7 +640,7 @@ export async function renderCompliance({api,shell,esc,loadSignal}){
     }catch(error){sampleResult.textContent=error.message;}finally{generateSamples.disabled=false;}
   };
   if(submitSamples)submitSamples.onclick=async()=>{
-    if(sampleKeys.length!==6||!confirm('إرسال المستندات الستة إلى الهيئة في بيئة التسجيل المختارة؟'))return;
+    if(!requiredDocumentKeys.length || sampleKeys.length!==requiredDocumentKeys.length || !requiredDocumentKeys.every(key=>sampleKeys.includes(key))||!confirm('إرسال المستندات المطلوبة إلى الهيئة في بيئة التسجيل المختارة؟'))return;
     submitSamples.disabled=true;generateSamples.disabled=true;
     let passed=0;const failures=[];
     try{
@@ -760,11 +769,11 @@ export async function renderCompliance({api,shell,esc,loadSignal}){
 
       // Step 8: Run 6 compliance checks
       if (startStep <= 8) {
-        updateStep(8, 'جاري تشغيل فحوصات الامتثال الستة...');
+        updateStep(8, 'جاري تشغيل فحوصات الامتثال المطلوبة...');
         let outcome = await api('compliance/checks/run', {method:'POST', body:{}});
         await renderCompliance({api,shell,esc});
         if (outcome.allPassed) {
-          updateStep(8, 'اجتازت جميع فحوصات الامتثال الستة ✓');
+          updateStep(8, 'اجتازت جميع فحوصات الامتثال المطلوبة ✓');
           startStep = 9;
         } else {
           const failed = outcome.results.filter(r => !r.passed).map(r => r.document).join('، ');
@@ -984,9 +993,51 @@ export async function renderCompliance({api,shell,esc,loadSignal}){
     }
   };
 
+  const queueAction = row => {
+    const base='/api/compliance/queue/'+encodeURIComponent(row.invoice_id);
+    if(row.operation==='clearance'&&row.accounting_status==='issued'&&row.has_cleared_xml)return '<a href="'+base+'/cleared-xml" download>تنزيل XML المعتمد</a>';
+    if (row.state !== 'blocked') return '';
+    const reason = String(row.last_error || '');
+    if (reason.startsWith('auth:')) return '<button type="button" class="compliance-retry" data-retry="'+esc(row.invoice_id)+'">إعادة للطابور</button>';
+    if (row.operation !== 'clearance' || !reason.startsWith('transport:')) return '';
+    const saved=row.has_clearance_response
+      ? '<button type="submit" name="outcome" value="saved" formnovalidate>التحقق من رد الهيئة المحفوظ وإكمال التخليص</button>'
+      : '<p>رد التخليص غير محفوظ في البرنامج. نزّل تفاصيل الطلب وأرسلها إلى الهيئة للاستعلام عن النتيجة.</p>'+
+        '<a href="'+base+'/clearance-details" download>تنزيل تفاصيل الطلب</a> · '+
+        '<a href="https://zatca.gov.sa/ar/E-Invoicing/FailureNotifications/Pages/VerifyTaxpayer.aspx" target="_blank" rel="noopener noreferrer">إخطار هيئة الزكاة والضريبة والجمارك بالتعطل</a>';
+    return '<details><summary>تسوية التخليص</summary><form data-clearance-reconciliation="'+esc(row.invoice_id)+'">'+saved+
+      '<label>مرجع الرد من الهيئة<input name="reference" maxlength="160" required></label>'+
+      '<label>ملف XML المعتمد<input type="file" name="clearedXml" accept=".xml,application/xml,text/xml"></label>'+
+      '<button type="submit" name="outcome" value="cleared">اعتماد الرد المحفوظ</button>'+
+      '<button type="submit" name="outcome" value="not_received">تأكيد عدم استلام الهيئة وإعادة الطلب</button>'+
+      '<p role="status"></p></form></details>';
+  };
+
   // Initialize paged views
-  pagedView({api,listId:'compliance-queue-list',fetchFn:()=>api('compliance/queue'),renderRow:r=>'<tr><td>'+esc(r.number||'—')+'</td><td>'+(r.operation==='clearance'?'تخليص':'إبلاغ')+'</td><td><span class="status '+(r.state==='accepted'?'issued':r.state==='rejected'?'compliance-failed':'draft')+'">'+esc(stateLabels[r.state]||r.state)+'</span><small class="compliance-substatus">محاسبي: '+esc(r.accounting_status)+'</small></td><td>'+esc(r.last_error||'—')+'</td><td>'+(r.state==='blocked'&&String(r.last_error||'').startsWith('auth:')?'<button type="button" class="compliance-retry" data-retry="'+esc(r.invoice_id)+'">إعادة للطابور</button>':'')+'</td></tr>'});
+  pagedView({api,listId:'compliance-queue-list',fetchFn:()=>api('compliance/queue'),renderRow:r=>'<tr><td>'+esc(r.number||'—')+'</td><td>'+(r.operation==='clearance'?'تخليص':'إبلاغ')+'</td><td><span class="status '+(r.state==='accepted'?'issued':r.state==='rejected'?'compliance-failed':'draft')+'">'+esc(stateLabels[r.state]||r.state)+'</span><small class="compliance-substatus">محاسبي: '+esc(r.accounting_status)+'</small></td><td>'+esc(r.last_error||'—')+'</td><td>'+queueAction(r)+'</td></tr>'});
   pagedView({api,listId:'compliance-attempt-list',fetchFn:()=>api('compliance/attempts'),renderRow:r=>'<tr><td>'+esc(r.number||'—')+'</td><td>'+(r.operation==='clearance'?'تخليص':'إبلاغ')+'</td><td>'+esc(stateLabels[r.outcome]||r.outcome)+'</td><td>'+esc(r.response_code??'—')+'</td><td>'+esc(dateLabel(r.finished_at))+'</td><td><details><summary>عرض التفاصيل</summary><pre class="compliance-response" dir="auto">'+esc(r.response_summary)+'</pre></details></tr>'});
+
+  document.querySelector('#compliance-queue-list')?.addEventListener('submit',async event=>{
+    const form=event.target.closest('form[data-clearance-reconciliation]');
+    if(!form)return;
+    event.preventDefault();
+    const outcome=event.submitter?.value;
+    if(!['saved','cleared','not_received'].includes(outcome))return;
+    const status=form.querySelector('[role=status]');
+    const button=event.submitter;
+    const file=form.elements.clearedXml.files[0];
+    if(outcome==='cleared'&&!file){status.textContent='أرفق ملف XML المعتمد.';return;}
+    if(outcome==='not_received'&&!window.confirm('هل أكدت الهيئة أن الطلب لم يصل؟'))return;
+    button.disabled=true;
+    try{
+      const body={outcome:outcome==='saved'?'cleared':outcome,reference:form.elements.reference.value.trim()};
+      if(outcome==='saved')body.useSaved=true;
+      if(outcome==='cleared')body.clearedXml=await file.text();
+      if(outcome==='not_received')body.confirm=true;
+      await api('compliance/queue/'+form.dataset.clearanceReconciliation+'/reconcile-clearance',{method:'POST',body});
+      await renderCompliance({api,shell,esc});
+    }catch(error){status.textContent=error.message;button.disabled=false;}
+  });
 
   // Retry buttons delegation
   document.body.addEventListener('click', async e => {
@@ -1041,8 +1092,7 @@ export async function renderCompliance({api,shell,esc,loadSignal}){
       const compliance = details.complianceCsid;
       const production = details.productionCsid;
       const checks = details.complianceChecks || {};
-      const requiredChecks = ['388:01', '381:01', '383:01', '388:02', '381:02', '383:02'];
-      const matchedChecks = requiredChecks.every(k => checks[k]?.passed === true);
+      const matchedChecks = requiredDocumentKeys.length > 0 && requiredDocumentKeys.every(k => checks[k]?.passed === true);
       const stepData = details[step.key] || {};
       let statusClass = step.id < flowState.step ? 'completed' : step.id === flowState.step ? 'current' : 'pending';
       let statusText = step.id < flowState.step ? 'مكتمل محليًا' : step.id === flowState.step ? 'الحالي' : 'غير مهيأة';
@@ -1065,7 +1115,7 @@ export async function renderCompliance({api,shell,esc,loadSignal}){
       }
       if (step.id === 8 && matchedChecks && step.id < flowState.step) {
         statusClass = 'completed';
-        statusText = 'فحوصات المستندات الستة مكتملة';
+        statusText = 'فحوصات المستندات المطلوبة مكتملة';
       }
       if (step.id === 9 && production?.status === 'active') {
         statusClass = 'completed';

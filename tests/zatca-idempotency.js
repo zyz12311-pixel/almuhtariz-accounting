@@ -13,13 +13,15 @@ const apiQr = Buffer.from('api-final-qr', 'utf8').toString('base64');
 const withQr = (xml, qr) => xml.replace('</Invoice>', '<cac:AdditionalDocumentReference><cbc:ID>QR</cbc:ID><cac:Attachment><cbc:EmbeddedDocumentBinaryObject>' + qr + '</cbc:EmbeddedDocumentBinaryObject></cac:Attachment></cac:AdditionalDocumentReference></Invoice>');
 
 let attemptCount = 0;
+const submissions = [];
 const flow = createComplianceIssuance({
   signer: async ({ invoiceXml, invoiceHash }) => ({ xml: withQr(invoiceXml, apiQr), invoiceHash, qr: apiQr }),
   validateXml: async xml => ({ passed: true, xmlSha256: xmlDigest(xml) }),
   certificateStatus: async () => ({ state: 'valid', expiresAt: '2099-12-31T23:59:59.000Z' }),
   transport: {
-    async submit({ operation }) {
+    async submit({ operation, xml, uuid, invoiceHash }) {
       attemptCount++;
+      submissions.push({ uuid, invoiceHash });
       if (attemptCount === 1 && operation === 'clearance') {
         throw new Error('NETWORK_ERROR: Connection timeout');
       }
@@ -29,7 +31,7 @@ const flow = createComplianceIssuance({
           httpStatus: 200,
           result: {
             clearanceStatus: 'CLEARED',
-            clearedInvoice: Buffer.from('<cleared-api/>').toString('base64')
+            clearedInvoice: Buffer.from(withQr(xml, apiQr)).toString('base64')
           }
         };
       }
@@ -47,6 +49,7 @@ const flow = createComplianceIssuance({
 const { server, db } = createApp({
   dbFile: path.join(dir, 'idempotency.db'),
   licensePath: path.join(dir, 'license.json'),
+  complianceCredentialsPath: path.join(dir, 'credentials.dpapi'),
   complianceIssuance: flow,
 });
 await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
@@ -117,12 +120,12 @@ try {
   assert.ok([400, 409, 500].includes(issue1.status));
   ok('المحاولة الأولى تفشل بسبب انقطاع الشبكة');
 
-  // التحقق من حالة الطابور - يجب أن تكون retry أو blocked
+  // نتيجة التخليص غير مؤكدة، لذلك ينتظر الطابور التسوية
   let queueAfter1 = db.prepare("SELECT state, attempts, last_error FROM regulatory_queue WHERE invoice_id=?").get(draftId);
   assert.ok(queueAfter1);
-  assert.ok(['retry', 'blocked', 'sending'].includes(queueAfter1.state));
+  assert.equal(queueAfter1.state, 'blocked');
   assert.ok(queueAfter1.attempts >= 1);
-  ok('الطابور في حالة retry/blocked بعد الفشل الأول');
+  ok('الطابور ينتظر التسوية بعد انقطاع الاتصال');
 
   // المحاولة الثانية مع نفس request_id - يجب أن تعود النتيجة الموجودة (idempotency)
   const issue2 = await call('POST', `/api/invoices/${draftId}/issue`, { request_id: requestId }, owner);
@@ -136,12 +139,17 @@ try {
   assert.equal(invoice.status, 'draft');
   ok('الفاتورة لا تزال مسودة بعد المحاولة الثانية (تنتظر تشغيل الطابور)');
 
-  // تشغيل الطابور يدوياً بعد تعيين next_attempt_at للماضي
-  db.prepare("UPDATE regulatory_queue SET next_attempt_at = datetime('now', '-1 minute') WHERE invoice_id=?").run(draftId);
-
+  // تشغيل الطابور قبل التسوية لا يرسل الطلب مجدداً
   const runQueue = await call('POST', '/api/compliance/queue/run', { limit: 10 }, owner);
+  assert.equal(runQueue.status, 200);
+  assert.deepEqual(runQueue.json.clearance, []);
+  assert.equal(attemptCount, 1);
+  const reconciliation1 = await call('POST', `/api/compliance/queue/${draftId}/reconcile-clearance`, {
+    outcome: 'not_received', reference: 'isolated-qa-1', confirm: true,
+  }, owner);
+  assert.equal(reconciliation1.status, 200);
   console.log('Queue run:', runQueue.status, runQueue.json);
-  ok('تشغيل الطابور بعد تعيين next_attempt_at للماضي');
+  ok('إعادة الإرسال متاحة بعد تأكيد عدم استلام الطلب');
 
   // المحاولة الثالثة - يجب أن تصدر الفاتورة الآن
   const issue3 = await call('POST', `/api/invoices/${draftId}/issue`, { request_id: requestId }, owner);
@@ -158,6 +166,7 @@ try {
 
   // التحقق من عدد محاولات النقل - يجب أن تكون 2 (الأولى فاشلة، الثالثة ناجحة)
   assert.equal(attemptCount, 2, `Expected 2 transport attempts, got ${attemptCount}`);
+  assert.deepEqual(submissions[1], submissions[0]);
   ok('عدد محاولات النقل = 2 (الأولى فاشلة، الثالثة ناجحة)');
 
   // ===== اختبار 2: إعادة المحاولة بدون request_id (يجب أن تنشئ طلب جديد) =====
@@ -175,18 +184,21 @@ try {
   // التحقق من الطابور
   let queueAfter4 = db.prepare("SELECT state FROM regulatory_queue WHERE invoice_id=?").get(draftId2);
   assert.ok(queueAfter4);
-  assert.ok(['retry', 'blocked', 'sending'].includes(queueAfter4.state));
-  ok('الطابور في حالة retry/blocked بعد الفشل الأول (بدون request_id)');
+  assert.equal(queueAfter4.state, 'blocked');
+  ok('الطابور ينتظر التسوية حتى عند غياب request_id');
 
-  // المحاولة الثانية بدون request_id - يجب أن تنشئ طلب جديد
-  db.prepare("UPDATE regulatory_queue SET next_attempt_at = datetime('now', '-1 minute') WHERE invoice_id=?").run(draftId2);
+  // التسوية تتيح إعادة إرسال الفاتورة نفسها حتى عند غياب request_id
+  const reconciliation2 = await call('POST', `/api/compliance/queue/${draftId2}/reconcile-clearance`, {
+    outcome: 'not_received', reference: 'isolated-qa-2', confirm: true,
+  }, owner);
+  assert.equal(reconciliation2.status, 200);
   await call('POST', '/api/compliance/queue/run', { limit: 10 }, owner);
 
   const issue5 = await call('POST', `/api/invoices/${draftId2}/issue`, {}, owner);
   console.log('Attempt 5 (no request_id):', issue5.status, issue5.json);
   assert.equal(issue5.status, 200);
   assert.equal(issue5.json.id, draftId2);
-  ok('محاولة ثانية بدون request_id تنجح (طلب جديد)');
+  ok('تنجح إعادة إرسال الفاتورة نفسها بعد التسوية');
 
   // التحقق من أن الفاتورة صدرت مرة واحدة فقط
   invoice = db.prepare("SELECT status, number FROM invoices WHERE id=?").get(draftId2);
@@ -200,6 +212,7 @@ try {
   const draftCount = db.prepare("SELECT COUNT(*) n FROM invoices WHERE status='draft'").get().n;
   assert.equal(issuedCount, 2, `Expected 2 issued invoices, got ${issuedCount}`);
   assert.equal(draftCount, 0, `Expected 0 draft invoices, got ${draftCount}`);
+  assert.deepEqual(submissions[3], submissions[2]);
   ok('عدد الفواتير الصادرة يطابق عدد المسودات المصدرة (لا توجد فواتير مكررة)');
 
   // ===== اختبار 4: التحقق من سجل التدقيق =====

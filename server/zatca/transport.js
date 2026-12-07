@@ -63,11 +63,12 @@ export function createTransport({environment='simulation',binarySecurityToken,se
      if(!['reporting','clearance'].includes(operation))throw Error('نوع الإرسال غير صالح');
      if(!officialValidation?.passed||officialValidation.xmlSha256!==await sha256(xml))throw Error('يجب التحقق الرسمي من نفس XML الموقّع قبل الإرسال');
       const headers={'Content-Type':'application/json','Accept':'application/json','Accept-Language':'en','Accept-Version':'V2','Authorization':'Basic '+Buffer.from(binarySecurityToken+':'+secret).toString('base64')};if(operation==='clearance')headers['Clearance-Status']='1';if(environment==='sandbox'&&operation==='reporting')headers['Clearance-Status']='1';
-     let response;try{response=await fetchImpl(base+'/invoices/'+operation+'/single',{method:'POST',headers,body:JSON.stringify({uuid,invoiceHash,invoice:Buffer.from(xml,'utf8').toString('base64')}),signal:AbortSignal.timeout(30000)});}catch(error){
+     let response;try{response=await fetchImpl(base+'/invoices/'+operation+'/single',{method:'POST',headers,body:JSON.stringify({uuid,invoiceHash,invoice:Buffer.from(xml,'utf8').toString('base64')}),redirect:'manual',signal:AbortSignal.timeout(30000)});}catch(error){
       const timeout=error.name==='TimeoutError'||error.cause?.name==='TimeoutError'||error.code==='ETIMEDOUT';
-      const entry=safeLogEntry(environment,operation,null,'retry',error.code||error.name,timeout?'انتهت مهلة الاتصال بالهيئة':'انقطع الاتصال بالهيئة');
+      const state=operation==='reporting'?'retry':'blocked';
+      const entry=safeLogEntry(environment,operation,null,state,error.code||error.name,timeout?'انتهت مهلة الاتصال بالهيئة':'انقطع الاتصال بالهيئة');
       recordConnectionLog(entry);
-      return{state:'retry',reason:timeout?'انتهت مهلة الاتصال بالهيئة؛ سيعاد إرسال المستند نفسه':'انقطع الاتصال بالهيئة؛ سيعاد إرسال المستند نفسه',errorCode:error.code||error.name};
+      return{state,reason:(operation==='clearance'?'transport: ':'')+(timeout?'انتهت مهلة الاتصال بالهيئة؛ يجب تسوية نتيجة الطلب قبل إعادته':'انقطع الاتصال بالهيئة؛ يجب تسوية نتيجة الطلب قبل إعادته'),errorCode:error.code||error.name};
      }
      if(response.status===401||response.status===403){
       const entry=safeLogEntry(environment,operation,response.status,'blocked',null,`auth: رفضت الهيئة المصادقة (${response.status})`);
@@ -77,20 +78,36 @@ export function createTransport({environment='simulation',binarySecurityToken,se
      if(response.status===409){
       let details={};
       try{details=extractZatcaDetails(await response.json());}catch{}
-      const entry=safeLogEntry(environment,operation,response.status,'rejected',details.errorCode,details.errorMessage||`تعارض في الطلب (HTTP 409)`);
+      const state = operation === 'clearance' ? 'blocked' : 'rejected';
+      const reason = (state === 'blocked' ? 'transport: ' : '') + (details.errorMessage||`رفضت الهيئة الطلب بسبب تعارض (HTTP 409)${details.errorCode?'; ZATCA: '+details.errorCode:''}`);
+      const entry=safeLogEntry(environment,operation,response.status,state,details.errorCode,reason);
       recordConnectionLog(entry);
-      return{state:'rejected',reason:details.errorMessage||`رفضت الهيئة الطلب بسبب تعارض (HTTP 409)${details.errorCode?'; ZATCA: '+details.errorCode:''}`,httpStatus:response.status,errorCode:details.errorCode,result:details,warnings:details.warningMessages};
+      return{state,reason,httpStatus:response.status,errorCode:details.errorCode,result:details,warnings:details.warningMessages};
      }
-     let result;try{result=await response.json();}catch{return{state:response.status>=500?'retry':'rejected',reason:'رد غير قابل للقراءة من الهيئة',httpStatus:response.status};}
+     let result;
+     try {
+       result = await response.json();
+       if (!result || typeof result !== 'object' || Array.isArray(result)) throw new Error('Invalid authority response');
+     } catch {
+       const uncertain = response.status >= 500 || (response.status >= 200 && response.status < 300);
+       const state = response.status === 429 ? 'retry' : uncertain ? (operation === 'clearance' ? 'blocked' : 'retry') : 'rejected';
+       const reason = (state === 'blocked' ? 'transport: ' : '') + 'رد غير قابل للقراءة من الهيئة';
+       recordConnectionLog(safeLogEntry(environment,operation,response.status,state,null,reason));
+       return {state,reason,httpStatus:response.status};
+     }
      const details=extractZatcaDetails(result);
      const errors=messages(details.validationErrors||result.validationResults?.errorMessages),warnings=messages(details.warningMessages||result.validationResults?.warningMessages);
-     if([429,500,502,503,504].includes(response.status))return{state:'retry',reason:`استجابة مؤقتة من الهيئة (${response.status})`,httpStatus:response.status,result,warnings};
+     if(response.status===429||response.status>=500)return{state:response.status===429||operation==='reporting'?'retry':'blocked',reason:(operation==='clearance'&&response.status>=500?'transport: ':'')+`استجابة مؤقتة من الهيئة (${response.status})`,httpStatus:response.status,result,warnings};
      if(response.status<200||response.status>=300){
       const entry=safeLogEntry(environment,operation,response.status,'rejected',details.errorCode,details.errorMessage||`رفضت الهيئة الطلب (HTTP ${response.status})`);
       recordConnectionLog(entry);
       return{state:'rejected',reason:details.errorMessage||errors.join('؛ ')||`رفضت الهيئة الطلب (HTTP ${response.status})`,httpStatus:response.status,errorCode:details.errorCode,result,warnings};
      }
      const accepted=operation==='reporting'?result.reportingStatus==='REPORTED':result.clearanceStatus==='CLEARED'&&Boolean(result.clearedInvoice);
+     if(operation==='clearance' && !errors.length &&
+        (result.clearanceStatus==='CLEARED' && !result.clearedInvoice || !result.clearanceStatus)){
+       return{state:'blocked',reason:'transport: Clearance response requires reconciliation',httpStatus:response.status,result,warnings};
+     }
      if(!accepted||errors.length){
       const entry=safeLogEntry(environment,operation,response.status,'rejected',details.errorCode,details.errorMessage||errors.join('؛ ')||'لم تؤكد الهيئة حالة القبول المتوقعة');
       recordConnectionLog(entry);

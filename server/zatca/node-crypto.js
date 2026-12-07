@@ -59,6 +59,9 @@ export function createNodeCryptoProvider() {
     },
     async sign(algorithm, key, data) {
       assertAlgorithm(algorithm);
+      if (key?.type === 'private' && key.kspKeyName) {
+        return arrayBuffer(await kspSign(key.kspKeyName, bytes(data)));
+      }
       const nodeKey = assertKey(key);
       if (nodeKey.type !== 'private') throw new Error('A private ECDSA key is required for signing');
       return arrayBuffer(signBytes('sha256', bytes(data), nodeKey));
@@ -94,67 +97,6 @@ export function createNodeCryptoProvider() {
         privateKey: { ...wrapEcdsaKey(pair.privateKey, usages), extractable: Boolean(extractable) },
         publicKey: { ...wrapEcdsaKey(pair.publicKey, usages), extractable: true },
       };
-    },
-  };
-
-  return {
-    subtle,
-    getRandomValues(value) {
-      randomFillSync(value);
-      return value;
-    },
-  };
-}
-
-export function createKspCryptoProvider(keyName) {
-  const subtle = {
-    async digest(algorithm, data) {
-      const name = typeof algorithm === 'string' ? algorithm : algorithm?.name;
-      if (name !== SHA256) throw new Error('Only SHA-256 digests are enabled for ZATCA signing');
-      return arrayBuffer(createHash('sha256').update(bytes(data)).digest());
-    },
-    async sign(algorithm, key, data) {
-      assertAlgorithm(algorithm);
-      if (key?.kspKeyName !== keyName) {
-        throw new Error('KSP key mismatch');
-      }
-      if (key?.type !== 'private') throw new Error('A private ECDSA key is required for signing');
-      try {
-        const signatureDer = await kspSign(keyName, bytes(data));
-        return arrayBuffer(signatureDer);
-      } catch (error) {
-        if (error instanceof WindowsKspError) {
-          throw new Error(`KSP signing failed: ${error.message}`);
-        }
-        throw error;
-      }
-    },
-    async verify(algorithm, key, signature, data) {
-      assertAlgorithm(algorithm);
-      const nodeKey = assertKey(key);
-      if (nodeKey.type !== 'public') throw new Error('A public ECDSA key is required for verification');
-      return verifyBytes('sha256', bytes(data), nodeKey, bytes(signature));
-    },
-    async importKey(format, keyData, algorithm, extractable, usages) {
-      assertAlgorithm(algorithm);
-      const type = format === 'pkcs8' ? 'private' : format === 'spki' ? 'public' : null;
-      if (!type) throw new Error('Only PKCS#8 private keys and SPKI public keys are supported');
-      const key = type === 'private'
-        ? createPrivateKey({ key: bytes(keyData), format: 'der', type: 'pkcs8' })
-        : createPublicKey({ key: bytes(keyData), format: 'der', type: 'spki' });
-      return { ...wrapEcdsaKey(key, usages), extractable: Boolean(extractable) };
-    },
-    async exportKey(format, key) {
-      const nodeKey = assertKey(key);
-      if ((format === 'pkcs8' && nodeKey.type !== 'private') || (format === 'spki' && nodeKey.type !== 'public')) {
-        throw new Error('Key format does not match key type');
-      }
-      if (!['pkcs8', 'spki'].includes(format)) throw new Error('Only PKCS#8 and SPKI exports are supported');
-      const type = format === 'pkcs8' ? 'pkcs8' : 'spki';
-      return arrayBuffer(nodeKey.export({ format: 'der', type }));
-    },
-    async generateKey(algorithm, extractable, usages) {
-      throw new Error('Key generation not supported in KSP provider; use createNodeCryptoProvider');
     },
   };
 
