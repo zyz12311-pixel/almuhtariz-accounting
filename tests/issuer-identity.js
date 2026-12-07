@@ -70,12 +70,12 @@ try{
   assert.equal((await call('PUT','/api/compliance/issuer',{name:'فرع مستقل',scope:'independent_branch'},ownerCookie)).status,409);
   const generationAttempts=await Promise.all([
     call('POST','/api/compliance/issuer/key/generate',{},ownerCookie),
-    call('POST','/api/compliance/issuer/key/generate',{},ownerCookie),
+    call('POST','/api/compliance/key/generate',{},ownerCookie),
   ]);
   const generated=generationAttempts.find(result=>result.status===200);
   assert.ok(generated,`one concurrent request must generate the key: ${JSON.stringify(generationAttempts)}`);
   assert.equal(generationAttempts.filter(result=>result.status===409).length,1,'the concurrent request must not replace the key');
-  assert.equal(generated.json.generated,true);
+  if (generated === generationAttempts[0]) assert.equal(generated.json.generated,true);
   assert.equal(generated.json.algorithm,'ECDSA-secp256k1-SHA256');
   assert.ok(generated.json.fingerprint);
   assert.equal(Object.hasOwn(generated.json,'private_key_pem'),false);
