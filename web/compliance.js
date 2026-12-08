@@ -547,7 +547,10 @@ export async function renderCompliance({api,shell,esc,loadSignal}){
     try{
       outcome=await api('compliance/issuer/reinitialize',{method:'POST',body:{confirm:true}});
       if(outcome.sandboxClosureRequired){
-        if(!await confirmReinitialize('تعذر استرداد استجابة Sandbox القديمة. هل تؤكد إنهاء دورة الاختبار وأرشفة أدلتها محلياً، ثم العودة إلى الخطوة الأولى؟')){
+        const warning=outcome.sandboxClosureReason==='unknown_compliance_result'
+          ?'لا توجد استجابة محفوظة لطلب امتثال Sandbox ونتيجته لدى الهيئة غير معروفة. هل تؤكد إنهاء دورة الاختبار محلياً وأرشفة أدلتها، ثم العودة إلى الخطوة الأولى؟'
+          :'تعذر استرداد استجابة Sandbox القديمة. هل تؤكد إنهاء دورة الاختبار وأرشفة أدلتها محلياً، ثم العودة إلى الخطوة الأولى؟';
+        if(!await confirmReinitialize(warning)){
           result.textContent='بقيت دورة الاختبار وأدلتها كما هي.';
           reinitialize.disabled=false;
           return;

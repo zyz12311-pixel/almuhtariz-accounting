@@ -432,6 +432,36 @@ MIID3jCCA4SgAwIBAgITEQAAOAPF90Ajs/xcXwABAAA4AzAKBggqhkjOPQQDAjBiMRUwEwYKCZImiZPy
   assert.equal((await call2('GET','/api/compliance/flow/status',null,cookie2)).j.step,1);
   ok('Legacy Sandbox closes only with explicit confirmation and a successful archive; production remains blocked');
 
+  const {computeCsrFingerprint}=await import('../server/zatca/node-crypto.js');
+  const fixtureCsr='-----BEGIN CERTIFICATE REQUEST-----\nUUE=\n-----END CERTIFICATE REQUEST-----';
+  const fixtureFingerprint=computeCsrFingerprint(fixtureCsr);
+  const compliancePending='onboarding_request_compliance_sandbox';
+  const unknownCompliance={stage:'compliance',environment:'sandbox',status:'pending',requestId:null,csrFingerprint:fixtureFingerprint};
+  putState.run('onboarding_environment','sandbox');
+  putState.run('csr_pem',fixtureCsr);
+  putState.run('csr_fingerprint',fixtureFingerprint);
+  putState.run(compliancePending,JSON.stringify(unknownCompliance));
+  const pendingStore={issuer_id:sandboxStore.issuer_id,private_key_pem:sandboxStore.private_key_pem,
+    onboarding_requests:{[compliancePending]:unknownCompliance}};
+  await complianceSecretStore.save({...pendingStore,onboarding_requests:{
+    [compliancePending]:{...unknownCompliance,csrFingerprint:'another-csr'},
+  }});
+  assert.equal((await reset({closeSandbox:true})).st,409);
+  await complianceSecretStore.save(pendingStore);
+  assert.deepEqual((await reset()).j,{sandboxClosureRequired:true,sandboxClosureReason:'unknown_compliance_result'});
+  assert.equal(archives.length,1);
+  assert.deepEqual(await complianceSecretStore.load(),pendingStore);
+  assert.deepEqual((await reset({closeSandbox:true})).j,{ok:true,sandboxArchived:true});
+  assert.equal(archives.length,2);
+  assert.equal(archives[1].authorityOutcome,'unknown');
+  assert.equal(archives[1].response,undefined);
+  assert.deepEqual(archives[1].request,unknownCompliance);
+  assert.equal(db2.prepare('SELECT value FROM compliance_state WHERE key=?').get(compliancePending),undefined);
+  assert.deepEqual(await complianceSecretStore.load(),{issuer_id:sandboxStore.issuer_id});
+  assert.deepEqual(accounting(),accountingBefore);
+  assert.equal((await call2('GET','/api/compliance/flow/status',null,cookie2)).j.step,1);
+  ok('An unresolved Sandbox compliance request with matching local evidence can be archived without claiming an authority outcome');
+
   server2.close();
   db2.close();
 

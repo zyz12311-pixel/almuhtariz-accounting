@@ -349,7 +349,9 @@ export async function requestComplianceCsid({ profile, otp, csrPem, db, complian
   // Update request state with ZATCA requestID
   await recordOnboardingRequestState(db, complianceSecretStore, 'compliance', environment, csrPem, result.requestID);
 
-  return saveNewOnboardingCredential(profile, 'compliance', result, environment);
+  const credential = await saveNewOnboardingCredential(profile, 'compliance', result, environment);
+  await resolvePendingOnboardingRequest(db, complianceSecretStore, 'compliance', environment, 'resolved');
+  return credential;
 }
 
 export async function generateComplianceSamples({ profile, db, complianceSecretStore, releaseEnvironment, getSetting, validateIdentity, regulatoryCandidateHash: customRegulatoryCandidateHash, buildInvoiceXml: customBuildInvoiceXml, signWithOfficialSdk: customSignWithOfficialSdk }) {
@@ -781,7 +783,9 @@ export async function requestProductionCsid({ profile, db, complianceSecretStore
   // Update request state with ZATCA production requestID (may differ from compliance requestID)
   await recordOnboardingRequestState(db, complianceSecretStore, 'production', environment, csrPem, result.requestID);
 
-  return saveNewOnboardingCredential(profile, 'production', result, environment);
+  const credential = await saveNewOnboardingCredential(profile, 'production', result, environment);
+  await resolvePendingOnboardingRequest(db, complianceSecretStore, 'production', environment, 'resolved');
+  return credential;
 }
 
 export async function checkReadiness({ profile, db, complianceSecretStore, releaseEnvironment, storedCredentialState, getSetting, validateIdentity, issuerProfile, complianceValue, complianceAcceptance, getOfficialSdkRuntime: customGetOfficialSdkRuntime, checkOfficialSdkConfiguration: customCheckOfficialSdkConfiguration }) {
