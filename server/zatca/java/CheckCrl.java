@@ -17,15 +17,24 @@ public final class CheckCrl {
   public static void main(String[] args) {
     try {
       CertificateFactory factory = CertificateFactory.getInstance("X.509");
-      byte[] der = Base64.getDecoder().decode(System.getenv("ZATCA_CRL_LEAF"));
-      X509Certificate leaf = (X509Certificate) factory.generateCertificate(new ByteArrayInputStream(der));
       X509Certificate issuer;
       X509CRL crl;
       try (InputStream ca = open(args[0], 65536); InputStream list = open(args[1], 16 * 1024 * 1024)) {
         issuer = (X509Certificate) factory.generateCertificate(ca);
         crl = (X509CRL) factory.generateCRL(list);
       }
-      System.out.println(check(leaf, issuer, crl, Instant.now()));
+      Instant now = Instant.now();
+      if (args.length == 3 && ("--inspect".equals(args[2]) || "--inspect-previous".equals(args[2]))) {
+        if (validIssuerCrl(issuer, crl, now, "--inspect".equals(args[2]))) {
+          System.out.println(crl.getThisUpdate().toInstant());
+          return;
+        }
+        System.out.println("unknown");
+        return;
+      }
+      byte[] der = Base64.getDecoder().decode(System.getenv("ZATCA_CRL_LEAF"));
+      X509Certificate leaf = (X509Certificate) factory.generateCertificate(new ByteArrayInputStream(der));
+      System.out.println(check(leaf, issuer, crl, now));
     } catch (Exception e) {
       System.out.println("unknown");
     }
@@ -44,23 +53,27 @@ public final class CheckCrl {
   static String check(X509Certificate leaf, X509Certificate issuer, X509CRL crl, Instant now) throws Exception {
     if (!now.isBefore(leaf.getNotAfter().toInstant())) return "expired";
     leaf.checkValidity(Date.from(now));
+    if (leaf.getBasicConstraints() >= 0 || !leaf.getIssuerX500Principal().equals(issuer.getSubjectX500Principal()) ||
+        !validIssuerCrl(issuer, crl, now, true)) return "unknown";
+    leaf.verify(issuer.getPublicKey());
+    return crl.getRevokedCertificate(leaf) == null ? "valid" : "revoked";
+  }
+
+  private static boolean validIssuerCrl(X509Certificate issuer, X509CRL crl, Instant now, boolean requireFresh) throws Exception {
     issuer.checkValidity(Date.from(now));
     boolean[] usage = issuer.getKeyUsage();
-    if (leaf.getBasicConstraints() >= 0 || issuer.getBasicConstraints() < 0 || usage == null ||
+    if (issuer.getBasicConstraints() < 0 || usage == null ||
         usage.length < 7 || !usage[5] || !usage[6] ||
-        !leaf.getIssuerX500Principal().equals(issuer.getSubjectX500Principal()) ||
-        !crl.getIssuerX500Principal().equals(issuer.getSubjectX500Principal())) return "unknown";
+        !crl.getIssuerX500Principal().equals(issuer.getSubjectX500Principal())) return false;
 
-    leaf.verify(issuer.getPublicKey());
     // Only a complete direct CRL can establish the absence of this serial without scope processing.
     if (crl.hasUnsupportedCriticalExtension() || crl.getExtensionValue("2.5.29.27") != null ||
         crl.getExtensionValue("2.5.29.28") != null || crl.getExtensionValue("2.5.29.46") != null ||
-        !crl.getSigAlgName().toUpperCase(Locale.ROOT).matches("SHA(256|384|512)WITH(RSA|ECDSA)")) return "unknown";
+        !crl.getSigAlgName().toUpperCase(Locale.ROOT).matches("SHA(256|384|512)WITH(RSA|ECDSA)")) return false;
     crl.verify(issuer.getPublicKey());
     Instant issued = crl.getThisUpdate().toInstant();
     Date next = crl.getNextUpdate();
-    if (issued.isAfter(now) || next == null || !issued.isBefore(next.toInstant()) ||
-        !now.isBefore(next.toInstant()) || !now.isBefore(issued.plus(MAX_AGE))) return "unknown";
-    return crl.getRevokedCertificate(leaf) == null ? "valid" : "revoked";
+    return !issued.isAfter(now) && next != null && issued.isBefore(next.toInstant()) &&
+        (!requireFresh || (now.isBefore(next.toInstant()) && now.isBefore(issued.plus(MAX_AGE))));
   }
 }

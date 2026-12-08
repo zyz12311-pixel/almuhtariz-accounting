@@ -362,13 +362,14 @@ export async function generateComplianceSamples({ profile, db, complianceSecretS
   const credential = stored.compliance_credential;
 
   // Accept both KSP-backed keys (key_id) and exportable keys (private_key_pem)
-  if (stored.issuer_id !== profile.local_id || credential?.environment !== environment || (!stored.key_id && !stored.private_key_pem) || !stored.certificate_pem) {
+  if (stored.issuer_id !== profile.local_id || credential?.environment !== environment || (!stored.key_id && !stored.private_key_pem) || stored.certificate_revoked) {
     throw new Error('يلزم اعتماد الامتثال قبل توليد العينات');
   }
 
   if (db.prepare("SELECT value FROM compliance_state WHERE key='csid_production'").get()?.value) {
     throw new Error('اكتمل تسجيل الوحدة');
   }
+  const complianceCertificate = decodeZatcaCertificate(credential.binarySecurityToken).pem;
 
   const company = getSetting(db, 'company');
   const errors = validateIdentity(company);
@@ -490,6 +491,7 @@ export async function generateComplianceSamples({ profile, db, complianceSecretS
 
   // Sign all documents and store the batch for resume capability
   const signedDocuments = [];
+  let expectedPih = INIT_HASH;
   for (const doc of documents) {
     let signed;
     // Use KSP if key_id is available (non-exportable key in Windows KSP)
@@ -498,8 +500,10 @@ export async function generateComplianceSamples({ profile, db, complianceSecretS
       signed = await signWithKsp({
         invoiceXml: doc.xml,
         keyName: stored.key_id,
-        certificatePem: stored.certificate_pem,
+        certificatePem: complianceCertificate,
         environment,
+        certificateScope: 'compliance',
+        expectedPih,
       });
     } else {
       // Fallback to SDK with private key PEM (for testing/legacy)
@@ -507,8 +511,9 @@ export async function generateComplianceSamples({ profile, db, complianceSecretS
       signed = await signFn({
         invoiceXml: doc.xml,
         privateKeyPem: stored.private_key_pem,
-        certificatePem: stored.certificate_pem,
+        certificatePem: complianceCertificate,
         environment,
+        certificateScope: 'compliance',
       });
     }
     signedDocuments.push({
@@ -516,6 +521,7 @@ export async function generateComplianceSamples({ profile, db, complianceSecretS
       xml: signed.xml,
       invoiceHash: signed.invoiceHash,
     });
+    expectedPih = signed.invoiceHash;
   }
 
   // Save the signed batch for resume capability
@@ -546,6 +552,7 @@ export async function checkComplianceDocument({ profile, xml, key, db, complianc
   if (stored.issuer_id !== profile.local_id || credentials?.environment !== environment) {
     throw new Error('بيانات الامتثال غير مطابقة');
   }
+  const complianceCertificate = decodeZatcaCertificate(credentials.binarySecurityToken).pem;
 
   const hasOperatingCredential = Boolean(db.prepare("SELECT 1 FROM compliance_state WHERE key='csid_production'").get());
   const requiresVerifiedEvidence = environment === 'production' || environment === 'simulation';
@@ -555,6 +562,19 @@ export async function checkComplianceDocument({ profile, xml, key, db, complianc
   const batch = batchRow ? JSON.parse(batchRow.value) : null;
   const requiredKeys = batch?.requiredKeys || getRequiredComplianceKeys(batch?.invoiceType);
   const order = requiredKeys.length > 0 ? requiredKeys : ['388:01', '381:01', '383:01', '388:02', '381:02', '383:02'];
+  const checks = JSON.parse(db.prepare("SELECT value FROM compliance_state WHERE key='onboarding_checks'").get()?.value || '{}');
+  const pihFor = docKey => {
+    const previous = checks[order[order.indexOf(docKey) - 1]];
+    return docKey === order[0] ? INIT_HASH :
+      previous?.passed && previous.requestID === credentials.requestID &&
+      (!requiresVerifiedEvidence || previous.environment === environment) ? previous.invoiceHash : null;
+  };
+  const documentKey = source => {
+    const doc = new DOMParser().parseFromString(source, 'application/xml');
+    const ns = 'urn:oasis:names:specification:ubl:schema:xsd:CommonBasicComponents-2';
+    const type = doc.getElementsByTagNameNS(ns, 'InvoiceTypeCode').item(0);
+    return type?.textContent?.trim() + ':' + type?.getAttribute('name')?.slice(0, 2);
+  };
 
   let signed;
   let uuid;
@@ -578,6 +598,7 @@ export async function checkComplianceDocument({ profile, xml, key, db, complianc
 
     // Fallback: sign the provided XML (for custom documents or if no batch)
     if (!signed) {
+      if (stored.certificate_revoked) throw new Error('الشهادة موقوفة محلياً');
       if (typeof xml !== 'string' || !xml.trim() || Buffer.byteLength(xml) > 2000000) {
         throw new Error('ملف XML للامتثال مطلوب');
       }
@@ -585,6 +606,10 @@ export async function checkComplianceDocument({ profile, xml, key, db, complianc
       if (/<!DOCTYPE|<!ENTITY/i.test(xml)) {
         throw new Error('XML غير صالح');
       }
+      const candidateKey = documentKey(xml);
+      if (!order.includes(candidateKey) || (key && key !== candidateKey)) throw new Error('نوع مستند الامتثال غير صالح أو غير مطلوب لهذا الإصدار');
+      const expectedPih = pihFor(candidateKey);
+      if (!expectedPih) throw new Error('تحقق من العينة السابقة أولاً لإثبات تسلسل البصمات');
 
       let signedResult;
       if (stored.key_id) {
@@ -593,16 +618,19 @@ export async function checkComplianceDocument({ profile, xml, key, db, complianc
         signedResult = await signWithKsp({
           invoiceXml: xml,
           keyName: stored.key_id,
-          certificatePem: stored.certificate_pem,
+          certificatePem: complianceCertificate,
           environment,
+          certificateScope: 'compliance',
+          expectedPih,
         });
       } else {
         // Fallback to SDK with private key PEM (for testing/legacy)
         signedResult = await signFn({
           invoiceXml: xml,
           privateKeyPem: stored.private_key_pem,
-          certificatePem: stored.certificate_pem,
+          certificatePem: complianceCertificate,
           environment,
+          certificateScope: 'compliance',
         });
       }
       signed = { xml: signedResult.xml, invoiceHash: signedResult.invoiceHash };
@@ -614,22 +642,13 @@ export async function checkComplianceDocument({ profile, xml, key, db, complianc
     invoiceHash = signed.invoiceHash;
   }
 
-  const docKey = (() => {
-    const doc = new DOMParser().parseFromString(signed.xml, 'application/xml');
-    const ns = 'urn:oasis:names:specification:ubl:schema:xsd:CommonBasicComponents-2';
-    const type = doc.getElementsByTagNameNS(ns, 'InvoiceTypeCode').item(0);
-    return type?.textContent?.trim() + ':' + type?.getAttribute('name')?.slice(0, 2);
-  })();
+  const docKey = documentKey(signed.xml);
 
   if (!uuid || (key && key !== docKey) || !order.includes(docKey)) {
     throw new Error('نوع مستند الامتثال غير صالح أو غير مطلوب لهذا الإصدار');
   }
 
-  const checks = JSON.parse(db.prepare("SELECT value FROM compliance_state WHERE key='onboarding_checks'").get()?.value || '{}');
-  const previous = checks[order[order.indexOf(docKey) - 1]];
-  const expectedPih = docKey === order[0] ? INIT_HASH :
-    previous?.passed && previous.requestID === credentials.requestID &&
-      (!requiresVerifiedEvidence || previous.environment === environment) ? previous.invoiceHash : null;
+  const expectedPih = pihFor(docKey);
 
   if (!expectedPih) {
     throw new Error('تحقق من العينة السابقة أولاً لإثبات تسلسل البصمات');
@@ -637,7 +656,7 @@ export async function checkComplianceDocument({ profile, xml, key, db, complianc
 
   const sdk = await validateFn(signed.xml, {
     operation: 'onboarding-check', expectedPih,
-    certificatePem: hasOperatingCredential ? decodeZatcaCertificate(credentials.binarySecurityToken).pem : stored.certificate_pem,
+    certificatePem: complianceCertificate,
     collectInvoiceHash: requiresVerifiedEvidence,
   });
   const xmlSha256 = crypto.createHash('sha256').update(signed.xml,'utf8').digest('base64');

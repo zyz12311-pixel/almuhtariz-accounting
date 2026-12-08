@@ -4,9 +4,15 @@ import { signInvoiceXmlWithKsp } from '../server/zatca/signature.js';
 import fs from 'node:fs';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { DOMParser, XMLSerializer } from '@xmldom/xmldom';
 import { extractZatcaQr } from '../server/zatca/qr.js';
-import { getOfficialSdkRuntime, validateWithOfficialSdk } from '../server/zatca/runtime-sdk.js';
+import { getOfficialSdkRuntime, signWithKsp, validateWithOfficialSdk } from '../server/zatca/runtime-sdk.js';
+import { serializeZatcaSignedPropertiesDom4j } from '../server/zatca/c14n.js';
+import { generateComplianceSamples } from '../server/zatca/onboarding.js';
+import { openDb } from '../server/db.js';
+import { getSetting, seedCompany, setSetting } from '../server/core.js';
+import { validateIdentity } from '../server/compliance.js';
 
 // DER helpers
 function derLen(len){ if(len<0x80)return Buffer.from([len]); const b=[]; let v=len; while(v>0){b.unshift(v&0xff);v>>=8;} return Buffer.from([0x80|b.length,...b]); }
@@ -78,6 +84,32 @@ function independentCheck(file) {
   return result;
 }
 
+function sdkPropertiesMatch(xml) {
+  const reference = [...parse(xml).getElementsByTagNameNS(ds,'Reference')]
+    .find(node => node.getAttribute('URI') === '#xadesSignedProperties');
+  const expected = reference?.getElementsByTagNameNS(ds,'DigestValue').item(0).textContent.trim();
+  const hex = createHash('sha256').update(serializeZatcaSignedPropertiesDom4j(xml)).digest('hex');
+  return expected === Buffer.from(hex,'ascii').toString('base64');
+}
+
+async function verifyOnboardingScope(environment, certificate, keyName) {
+  const db=openDb(path.join(outDir,`${environment}-ccsid-fixture.db`));
+  try {
+    const profile={local_id:'qa-self-signed-ccsid'};
+    const stored={issuer_id:profile.local_id,key_id:keyName,
+      compliance_credential:{requestID:'test-ccsid',environment,binarySecurityToken:certificate.raw.toString('base64')}};
+    const complianceSecretStore={load:async()=>stored};
+    seedCompany(db,'QA CCSID onboarding');
+    setSetting(db,'company',{...getSetting(db,'company'),vat_number:'399999999900003',cr_number:'1234567890',
+      street:'Test Street',building_number:'1234',district:'Test District',city:'Riyadh',postal_code:'12345',country_code:'SA'});
+    db.prepare("INSERT INTO compliance_state(key,value) VALUES('csr_config',?)").run(JSON.stringify({locked:true,invoiceType:'1000'}));
+    const { documents }=await generateComplianceSamples({profile,db,complianceSecretStore,releaseEnvironment:environment,getSetting,validateIdentity});
+    assert.deepEqual(documents.map(doc=>doc.key),['388:01','381:01','383:01']);
+    await assert.rejects(()=>signWithKsp({ invoiceXml:documents[0].xml, keyName, certificatePem:certificate.toString(), environment }), /تعذر إثبات/);
+    console.log(`PASS: ${environment} generated three real KSP onboarding documents with self-signed CCSID and no operating CRL; operating signer remained blocked`);
+  } finally { db.close(); }
+}
+
 function checkStampFields(xml, qr, certificate) {
   const doc=parse(xml);
   const refs=[...doc.getElementsByTagNameNS(ds,'Reference')];
@@ -114,8 +146,10 @@ try{
   fs.writeFileSync(path.join(outDir,'test_cert.pem'),certPem);
   console.log('Cert created, len', certPem.length);
   let standardsFailures=0;
+  let officialStandardsFailures=0;
   for(const [kind, folder, name] of samples){
-    const source=fs.readFileSync(path.join(sdkRoot,kind,folder,`${name}.xml`),'utf8');
+    const sourceFile=path.join(sdkRoot,kind,folder,`${name}.xml`);
+    const source=fs.readFileSync(sourceFile,'utf8');
     const candidate=parse(source);
     const qr=reference(candidate,'QR');
     const expectedPih=reference(candidate,'PIH').getElementsByTagName('cbc:EmbeddedDocumentBinaryObject').item(0).textContent.trim();
@@ -135,10 +169,16 @@ try{
     assert.equal(Buffer.from(actualQr[5].toString(),'base64').length,32);
     console.log('QR tags',name,'SDK',officialQr.map(value=>value.length).join(','),'KSP',actualQr.map(value=>value.length).join(','));
     console.log('Invoice transforms',name,JSON.stringify({ SDK:transforms(source), KSP:transforms(r.xml) }));
+    const officialIndependent=independentCheck(sourceFile);
     const independent=independentCheck(file);
     assert.equal(independent.references.find(value=>value.uri==='')?.valid,true);
     assert.equal(independent.invoiceDigestSignatureValid,false);
     assert.equal(independent.hashedInvoiceDigestSignatureValid,true);
+    console.log('SDK signing convention',name,JSON.stringify({
+      official:{ invoiceHash:officialIndependent.hashedInvoiceDigestSignatureValid, signedProperties:sdkPropertiesMatch(source) },
+      ksp:{ invoiceHash:independent.hashedInvoiceDigestSignatureValid, signedProperties:sdkPropertiesMatch(r.xml) },
+    }));
+    if (!officialIndependent.valid) officialStandardsFailures++;
     if (!independent.valid) standardsFailures++;
     // The Authority stamps the standard clearance response. Local KSP validation of the full stamp applies to simplified documents.
     if (kind==='Simplified') {
@@ -165,8 +205,10 @@ try{
       }
     }
   }
-  console.log(`Independent XAdES failures: ${standardsFailures}/${samples.length}`);
-  if (standardsFailures) process.exitCode=1;
+  console.log(`Independent XAdES failures: official SDK ${officialStandardsFailures}/${samples.length}; KSP ${standardsFailures}/${samples.length}`);
+  await verifyOnboardingScope('simulation',testCertificate,keyName);
+  await verifyOnboardingScope('production',testCertificate,keyName);
+  if (standardsFailures || officialStandardsFailures) process.exitCode=1;
 }finally{
   await deleteKey(keyName).catch(()=>{});
   console.log('Cleanup: deleted');

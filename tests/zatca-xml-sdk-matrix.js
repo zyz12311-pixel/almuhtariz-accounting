@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
+import { X509Certificate } from 'node:crypto';
 import { DOMParser } from '@xmldom/xmldom';
 import { openDb } from '../server/db.js';
 import { getSetting, INIT_HASH, seedCompany, setSetting } from '../server/core.js';
@@ -19,7 +20,8 @@ const workspace=fs.mkdtempSync(path.join(os.tmpdir(),'almuhtariz-xml-sdk-matrix-
 const db=openDb(path.join(workspace,'fixtures.db'));
 const profile={local_id:'offline-sdk-qa'};
 const stored={issuer_id:profile.local_id,private_key_pem:fs.readFileSync(sdkSettings.privateKeyPath,'utf8'),
-  certificate_pem:certificatePem,compliance_credential:{requestID:'sdk-fixture',environment:'sandbox'}};
+  certificate_pem:certificatePem,compliance_credential:{requestID:'sdk-fixture',environment:'sandbox',
+    binarySecurityToken:new X509Certificate(certificatePem.startsWith('-----') ? certificatePem : Buffer.from(certificatePem,'base64')).raw.toString('base64')}};
 
 function previousHash(xml) {
   const doc=new DOMParser().parseFromString(xml,'application/xml');

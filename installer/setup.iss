@@ -21,6 +21,7 @@ ArchitecturesInstallIn64BitMode=x64compatible
 Source: "..\installer-stage\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
 Source: "provision-official-sdk.ps1"; DestDir: "{app}\installer"; Flags: ignoreversion
 Source: "stage-official-sdk.ps1"; DestDir: "{app}\installer"; Flags: ignoreversion
+Source: "provision-zatca-crl.mjs"; DestDir: "{app}\installer"; Flags: ignoreversion
 [Icons]
 Name: "{group}\Almuhtariz Accounting"; Filename: "{app}\Almuhtariz.exe"; WorkingDir: "{app}"; IconFilename: "{app}\app.ico"
 Name: "{userdesktop}\Almuhtariz Accounting"; Filename: "{app}\Almuhtariz.exe"; WorkingDir: "{app}"; IconFilename: "{app}\app.ico"

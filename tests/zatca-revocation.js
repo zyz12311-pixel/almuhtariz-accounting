@@ -3,19 +3,22 @@ import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { certificateRevocationState, requireCertificateRevocationEvidence } from '../server/zatca/revocation.js';
+import { X509Certificate } from 'node:crypto';
+import { fileURLToPath } from 'node:url';
+import { certificateRevocationState, installedRevocationFiles, requireCertificateRevocationEvidence } from '../server/zatca/revocation.js';
 import { signWithKsp } from '../server/zatca/runtime-sdk.js';
 
 const openssl = process.env.ZATCA_OPENSSL;
 if (!openssl) throw new Error('Set ZATCA_OPENSSL and build the Java helpers to run the offline CRL tests');
 const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'almuhtariz-crl-'));
-const keys = ['ZATCA_SIMULATION_ISSUER_CA', 'ZATCA_SIMULATION_CRL', 'ZATCA_PRODUCTION_ISSUER_CA', 'ZATCA_PRODUCTION_CRL'];
+const keys = ['LOCALAPPDATA', 'ZATCA_SIMULATION_ISSUER_CA', 'ZATCA_SIMULATION_CRL', 'ZATCA_PRODUCTION_ISSUER_CA', 'ZATCA_PRODUCTION_CRL'];
 const previous = Object.fromEntries(keys.map(key => [key, process.env[key]]));
 const run = (...args) => {
   const command = spawnSync(openssl, args, { cwd: dir, encoding: 'utf8', windowsHide: true, timeout: 30000 });
   if (command.error) throw command.error;
   assert.equal(command.status, 0, command.stderr);
 };
+const timestamp = milliseconds => new Date(milliseconds).toISOString().replace(/[-:]/g,'').replace('T','').slice(0,14)+'Z';
 
 try {
   fs.writeFileSync(path.join(dir,'index.txt'),'');
@@ -43,11 +46,42 @@ commonName = supplied
     '-startdate','200101000000Z','-enddate','200102000000Z');
   const unit = fs.readFileSync(path.join(dir,'unit.pem'),'utf8');
   const expired = fs.readFileSync(path.join(dir,'expired.pem'),'utf8');
+  const issuer = path.join(dir,'ca.pem');
+  const pinned = new X509Certificate(fs.readFileSync(issuer)).fingerprint256.replaceAll(':','');
+  process.env.LOCALAPPDATA=path.join(dir,'profile');
+  for (const name of keys.slice(1)) delete process.env[name];
+  const installedRoot = process.env.ZATCA_QA_INSTALL_ROOT;
+  const provisioner = installedRoot ? path.join(installedRoot,'installer','provision-zatca-crl.mjs') :
+    fileURLToPath(new URL('../installer/provision-zatca-crl.mjs', import.meta.url));
+  const provision = (file, expected = pinned) => spawnSync(process.execPath,
+    [provisioner,'simulation',issuer,path.join(dir,file),expected], { encoding:'utf8', windowsHide:true, timeout:30000 });
+  const now = Date.now();
+  run('ca','-gencrl','-config','openssl.cnf','-crl_lastupdate',timestamp(now-120000),
+    '-crl_nextupdate',timestamp(now+86400000),'-out','fresh.pem');
+  assert.equal(await certificateRevocationState(unit,'simulation'),'unknown');
+  assert.match(provision('fresh.pem','0'.repeat(64)).stderr, /trusted SHA-256/);
+  const initial = provision('fresh.pem');
+  assert.equal(initial.status,0,initial.stderr);
+  assert.equal(await certificateRevocationState(unit,'simulation'),'valid');
+  assert.equal(await certificateRevocationState(unit,'production'),'unknown');
+  console.log('PASS: new profile remains blocked until a trusted issuer and valid CRL are provisioned');
+  const reinstall = process.env.ZATCA_QA_REINSTALLER;
+  if (reinstall) {
+    assert.ok(installedRoot, 'Installer smoke needs the install root');
+    const { issuer, crl } = installedRevocationFiles('simulation');
+    const before = [fs.readFileSync(issuer),fs.readFileSync(crl)];
+    const result = spawnSync(reinstall, ['/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART',`/DIR=${installedRoot}`],
+      { windowsHide:true, timeout:180000, encoding:'utf8' });
+    assert.ifError(result.error);
+    assert.equal(result.status,0,result.stderr);
+    assert.deepEqual([fs.readFileSync(issuer),fs.readFileSync(crl)],before);
+    assert.equal(await certificateRevocationState(unit,'simulation'),'valid');
+    console.log('PASS: the Windows installer upgrade preserves and reads the provisioned issuer and CRL');
+  }
+
   const useCrl = filename => { process.env.ZATCA_SIMULATION_CRL = path.join(dir,filename); };
-  process.env.ZATCA_SIMULATION_ISSUER_CA=path.join(dir,'ca.pem');
-  delete process.env.ZATCA_PRODUCTION_ISSUER_CA;
-  delete process.env.ZATCA_PRODUCTION_CRL;
-  run('ca','-gencrl','-config','openssl.cnf','-out','fresh.pem');
+  process.env.ZATCA_SIMULATION_ISSUER_CA=issuer;
+  assert.equal(await certificateRevocationState(unit,'simulation'),'unknown');
   useCrl('fresh.pem');
   assert.equal(await certificateRevocationState(unit,'simulation'),'valid');
   assert.equal(await certificateRevocationState(unit,'production'),'unknown');
@@ -74,10 +108,17 @@ commonName = supplied
 
   run('ca','-config','openssl.cnf','-revoke','unit.pem','-crl_reason','keyCompromise');
   run('ca','-gencrl','-config','openssl.cnf','-out','revoked.pem');
-  useCrl('revoked.pem');
+  delete process.env.ZATCA_SIMULATION_ISSUER_CA;
+  delete process.env.ZATCA_SIMULATION_CRL;
+  assert.notEqual(provision('altered.der').status,0);
+  assert.equal(await certificateRevocationState(unit,'simulation'),'valid');
+  const updated = provision('revoked.pem');
+  assert.equal(updated.status,0,updated.stderr);
+  assert.match(provision('fresh.pem').stderr,/must be newer/);
   assert.equal(await certificateRevocationState(unit,'simulation'),'revoked');
   await assert.rejects(()=>signWithKsp({ keyName:'unused-qa-key', invoiceXml:'<Invoice/>', certificatePem:unit, environment:'simulation' }),/ملغاة/);
   console.log('PASS: a revoked certificate is rejected before the KSP signer runs');
+  console.log('PASS: provisioned trust survives reload, accepts a newer signed CRL, and rejects invalid updates and rollback');
 } finally {
   for (const [key,value] of Object.entries(previous)) {
     if (value === undefined) delete process.env[key];

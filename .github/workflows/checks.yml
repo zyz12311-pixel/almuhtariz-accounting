@@ -29,3 +29,26 @@ jobs:
       - name: Compliance UI browser smoke
         shell: pwsh
         run: node --no-warnings tests/compliance-ui-browser-smoke.js
+  test-zatca-crl:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '11'
+      - run: npm ci
+      - name: Compile and exercise signed CRL, provisioning and update
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $env:ZATCA_OPENSSL = (Resolve-Path 'C:/Program Files/Git/usr/bin/openssl.exe').Path
+          $env:ZATCA_JAVA = (Resolve-Path "$env:JAVA_HOME/bin/java.exe").Path
+          $env:ZATCA_XMLSEC_HELPER_DIR = (New-Item -Type Directory (Join-Path $env:RUNNER_TEMP 'zatca-crl-java')).FullName
+          & "$env:JAVA_HOME/bin/javac.exe" --release 11 -d $env:ZATCA_XMLSEC_HELPER_DIR server/zatca/java/CheckCrl.java
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          node --no-warnings tests/zatca-revocation.js
+          exit $LASTEXITCODE
