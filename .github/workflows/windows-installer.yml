@@ -127,6 +127,8 @@ jobs:
           $env:ZATCA_QA_REINSTALLER = (Resolve-Path $installer).Path
           node --no-warnings tests/zatca-revocation.js
           if ($LASTEXITCODE -ne 0) { throw 'Installed CRL provisioning and reinstall smoke test failed' }
+          & "$target/runtime/node.exe" --no-warnings tests/zatca-failure-injection.js
+          if ($LASTEXITCODE -ne 0) { throw 'Installed certificate request closure test failed' }
           $env:PORT = '19300'
           $cp = "$env:ZATCA_XMLSEC_HELPER_DIR;$env:ZATCA_XMLSEC_CLASSPATH"
           '<root b="2" a="1"/>' | & $env:ZATCA_JAVA -cp $cp C14n11 subtree

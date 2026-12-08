@@ -1528,6 +1528,7 @@ export function createApp({ dbFile, licensePath, tls, complianceIssuance = null,
     const pendingReset=complianceValue('issuer_reset_pending');
     const previousClosure=pendingReset.startsWith('{')?parseResetState(pendingReset):null;
     const sandboxRequest='onboarding_request_production_sandbox';
+    const sandboxComplianceRequest='onboarding_request_compliance_sandbox';
     const raw=stored?.production_raw_response;
     const compliance=stored?.compliance_credential;
     const pendingRequests=requests.filter(([,request])=>isUnsettled(request));
@@ -1540,17 +1541,43 @@ export function createApp({ dbFile, licensePath, tls, complianceIssuance = null,
         (key.endsWith('_simulation')&&request?.status==='failed'&&(!request.environment||request.environment==='simulation')));
     const matchesSandboxRequest=(key,request,requestId)=>key===sandboxRequest&&request?.status==='pending'&&
       request.stage==='production'&&request.environment==='sandbox'&&String(request.requestId)===String(requestId);
+    const matchesSandboxCompliance=(key,request,fingerprint)=>key===sandboxComplianceRequest&&
+      request?.status==='pending'&&request.stage==='compliance'&&request.environment==='sandbox'&&
+      request.requestId==null&&request.csrFingerprint===fingerprint;
+    const sandboxComplianceOnly=sandboxOnly&&complianceValue('onboarding_environment')==='sandbox'&&
+      !raw&&!stored?.compliance_raw_response&&!compliance&&
+      !stored?.certificate_pem&&!complianceValue('csid_compliance')&&profile.company_vat_matches&&
+      profile.registration_status==='not_registered'&&!profile.official_identifier;
+    const csr=complianceValue('csr_pem');
+    const csrFingerprint=csr?computeCsrFingerprint(csr):null;
     let closure=previousClosure;
     let sandboxEvidence;
     if(closure){
       let archive;
       try{archive=await complianceSecretStore.loadSandboxOnboardingArchive?.(closure.archiveId);}catch{}
+      const matchesArchivedRequest=closure.stage==='compliance'
+        ?sandboxComplianceOnly&&csrFingerprint&&closure.csrFingerprint===csrFingerprint&&
+          archive?.authorityOutcome==='unknown'&&!archive.response&&
+          matchesSandboxCompliance(sandboxComplianceRequest,archive.request,csrFingerprint)&&
+          pendingRequests.every(([key,request])=>matchesSandboxCompliance(key,request,csrFingerprint))
+        :String(archive?.response?.requestID)===String(closure.requestId)&&
+          pendingRequests.every(([key,request])=>matchesSandboxRequest(key,request,closure.requestId))&&
+          (!raw||(raw.environment==='sandbox'&&String(raw.requestID)===String(closure.requestId)));
       if(!sandboxOnly||hasOtherResponses||closure.issuerId!==profile.local_id||archive?.environment!=='sandbox'||
-        archive.issuerId!==closure.issuerId||String(archive.response?.requestID)!==String(closure.requestId)||
-        !pendingRequests.every(([key,request])=>matchesSandboxRequest(key,request,closure.requestId))||
-        (raw&&(raw.environment!=='sandbox'||String(raw.requestID)!==String(closure.requestId)))){
+        archive.issuerId!==closure.issuerId||!matchesArchivedRequest){
         throw new HttpError(409,'تعذر مطابقة أرشيف دورة Sandbox مع بيانات الربط الحالية');
       }
+    }else if(sandboxComplianceOnly&&csrFingerprint&&csrFingerprint===complianceValue('csr_fingerprint')&&
+      pendingRequests.length===2&&pendingRequests.every(([key,request])=>matchesSandboxCompliance(key,request,csrFingerprint))&&
+      requestRows.some(({key})=>key===sandboxComplianceRequest)&&stored?.onboarding_requests?.[sandboxComplianceRequest]){
+      if(!complianceSecretStore.archiveSandboxOnboarding)throw new HttpError(503,'أرشيف DPAPI غير متاح');
+      if(body.closeSandbox!==true)return {sandboxClosureRequired:true,sandboxClosureReason:'unknown_compliance_result'};
+      sandboxEvidence={
+        environment:'sandbox',issuerId:profile.local_id,closedAt:new Date().toISOString(),actorId:user.id,
+        reason:'no_saved_sandbox_compliance_response',authorityOutcome:'unknown',
+        request:stored.onboarding_requests[sandboxComplianceRequest],
+        state:db.prepare("SELECT key,value FROM compliance_state WHERE key IN ('csr_pem','csr_fingerprint','csr_config',?)").all(sandboxComplianceRequest),
+      };
     }else if(sandboxOnly&&raw?.environment==='sandbox'&&raw.requestID&&compliance?.environment==='sandbox'&&!hasOtherResponses&&
       pendingRequests.length===2&&pendingRequests.every(([key,request])=>matchesSandboxRequest(key,request,raw.requestID))){
       let recoveryError;
@@ -1603,7 +1630,8 @@ export function createApp({ dbFile, licensePath, tls, complianceIssuance = null,
       let archiveId;
       try{archiveId=await complianceSecretStore.archiveSandboxOnboarding(sandboxEvidence);}
       catch{throw new HttpError(503,'تعذر حفظ أرشيف دورة Sandbox. بقي الاعتماد الحالي محفوظاً');}
-      closure={issuerId:profile.local_id,requestId:raw.requestID,archiveId};
+      closure={issuerId:profile.local_id,archiveId,...(sandboxEvidence.authorityOutcome==='unknown'
+        ?{stage:'compliance',csrFingerprint}:{requestId:raw.requestID})};
     }
     tx(db,()=>{
       requireEmptyQueue();

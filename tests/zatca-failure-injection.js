@@ -3,16 +3,22 @@ import { generateKeyPairSync, sign, X509Certificate } from 'node:crypto';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { BitString, Integer, ObjectIdentifier, Sequence, Set, UTCTime, Utf8String, fromBER } from 'asn1js';
-import { openDb } from '../server/db.js';
-import { createZatcaCsr } from '../server/zatca/csr.js';
-import { computeCsrFingerprint } from '../server/zatca/node-crypto.js';
-import {
+
+const installRoot = process.env.ZATCA_QA_INSTALL_ROOT;
+const serverModule = name => import(installRoot
+  ? pathToFileURL(path.join(installRoot, 'server', name))
+  : new URL('../server/' + name, import.meta.url));
+const { openDb } = await serverModule('db.js');
+const { createZatcaCsr } = await serverModule('zatca/csr.js');
+const { computeCsrFingerprint } = await serverModule('zatca/node-crypto.js');
+const {
   checkPendingOnboardingRequests, getRequiredComplianceKeys, handleUnknownOnboardingResult,
   requestComplianceCsid, requestProductionCsid, resumeOnboarding, syncSqliteFromDpapi,
-} from '../server/zatca/onboarding.js';
-import { OnboardingGatewayError } from '../server/zatca/transport.js';
-import { createWindowsDpapiStore } from '../server/zatca/windows-dpapi.js';
+} = await serverModule('zatca/onboarding.js');
+const { OnboardingGatewayError } = await serverModule('zatca/transport.js');
+const { createWindowsDpapiStore } = await serverModule('zatca/windows-dpapi.js');
 
 function makeCertificate(keyPair) {
   const algorithm = new Sequence({ value: [new ObjectIdentifier({ value: '1.2.840.10045.4.3.2' })] });
@@ -31,11 +37,10 @@ function makeCertificate(keyPair) {
   ] }).toBER()));
 }
 
-async function testInterruptedCertificateRequest(stage) {
+async function testInterruptedCertificateRequest(stage, environment = 'simulation', scenario = 'timeout') {
   const temporary = mkdtempSync(path.join(tmpdir(), 'almuhtariz-certificate-recovery-'));
   const dbFile = path.join(temporary, 'qa.db');
   const storeFile = path.join(temporary, 'credentials.dpapi');
-  const environment = 'simulation';
   const stateKey = 'onboarding_request_' + stage + '_' + environment;
   const profile = { local_id: 'recovery-test-unit', company_vat_number: '300000000000003', company_vat_matches: true };
   const keyPair = generateKeyPairSync('ec', { namedCurve: 'secp256k1' });
@@ -85,7 +90,10 @@ async function testInterruptedCertificateRequest(stage) {
     return { ok: true };
   };
   const args = () => ({ profile, db, complianceSecretStore: store, releaseEnvironment: environment, saveNewOnboardingCredential: saveCredential });
-  const request = () => isProduction ? requestProductionCsid(args()) : requestComplianceCsid({ ...args(), csrPem, otp: '123456' });
+  const request = (saveNewOnboardingCredential = saveCredential) => {
+    const requestArgs = { ...args(), saveNewOnboardingCredential };
+    return isProduction ? requestProductionCsid(requestArgs) : requestComplianceCsid({ ...requestArgs, csrPem, otp: '123456' });
+  };
   const recover = () => handleUnknownOnboardingResult({ ...args(), stage, environment });
   const conflict = error => error instanceof OnboardingGatewayError && error.status === 409;
   const checkStillPending = async () => {
@@ -124,10 +132,48 @@ async function testInterruptedCertificateRequest(stage) {
     }
     globalThis.fetch = async (url, options) => {
       outbound++;
-      assert.equal(new URL(url).pathname, '/e-invoicing/simulation' + (isProduction ? '/production/csids' : '/compliance'));
+      const path = { simulation: 'simulation', sandbox: 'developer-portal', production: 'core' }[environment];
+      assert.equal(new URL(url).pathname, '/e-invoicing/' + path + (isProduction ? '/production/csids' : '/compliance'));
       assert.equal(options.method, 'POST');
+      if (scenario !== 'timeout') return Response.json(raw);
       throw Object.assign(new Error('Isolated authority timeout'), { name: 'TimeoutError' });
     };
+
+    if (scenario !== 'timeout') {
+      const interrupted = new Error('Interrupted before request closure');
+      if (scenario === 'save-failed') {
+        await assert.rejects(request(async () => { throw interrupted; }), interrupted);
+        assert.equal(JSON.parse(get(stateKey)).status, 'pending');
+        assert.equal((await store.load()).onboarding_requests[stateKey].status, 'pending');
+        assert.equal(get('csid_' + stage), undefined);
+        assert.equal((await store.load())[targetCredential], undefined);
+        await recover();
+      } else if (scenario === 'after-save') {
+        const save = store.save.bind(store);
+        store.save = async value => {
+          if (value.onboarding_requests?.[stateKey]?.status === 'resolved') throw interrupted;
+          return save(value);
+        };
+        await assert.rejects(request, interrupted);
+        assert.equal(JSON.parse(get(stateKey)).status, 'pending');
+        assert.equal((await store.load()).onboarding_requests[stateKey].status, 'pending');
+        assert.equal(JSON.parse(get('csid_' + stage)).csid, requestId);
+        assert.equal((await store.load())[targetCredential].requestID, requestId);
+        db.close();
+        db = openDb(dbFile);
+        store = createWindowsDpapiStore(storeFile);
+        await syncSqliteFromDpapi(db, store, profile);
+      } else {
+        assert.equal((await request()).ok, true);
+      }
+      assert.equal(JSON.parse(get('csid_' + stage)).csid, requestId);
+      assert.equal(JSON.parse(get(stateKey)).status, 'resolved');
+      assert.equal((await store.load()).onboarding_requests[stateKey].status, 'resolved');
+      assert.equal((await checkPendingOnboardingRequests(db, store)).length, 0);
+      assert.equal(outbound, 1);
+      console.log('PASS: ' + environment + ' ' + stage + ' ' + scenario + ' resolved in SQLite and DPAPI with one submission');
+      return;
+    }
 
     await assert.rejects(request, error => error instanceof OnboardingGatewayError && error.httpStatus === 504);
     await checkStillPending();
@@ -202,6 +248,13 @@ async function testInterruptedCertificateRequest(stage) {
 if (process.platform === 'win32') {
   await testInterruptedCertificateRequest('compliance');
   await testInterruptedCertificateRequest('production');
+  for (const environment of ['sandbox', 'production']) {
+    await testInterruptedCertificateRequest('compliance', environment, 'direct');
+    await testInterruptedCertificateRequest('production', environment, 'direct');
+  }
+  await testInterruptedCertificateRequest('compliance', 'sandbox', 'after-save');
+  await testInterruptedCertificateRequest('production', 'production', 'after-save');
+  await testInterruptedCertificateRequest('compliance', 'production', 'save-failed');
 } else {
   console.log('SKIP zatca-failure-injection: Windows DPAPI required');
 }
