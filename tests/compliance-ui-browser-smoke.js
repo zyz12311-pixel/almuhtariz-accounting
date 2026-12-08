@@ -58,7 +58,10 @@ async function run() {
   const { hashPass } = await import('../server/lib.js');
   const testDir = await fs.mkdtemp(path.join(os.tmpdir(), 'almuhtariz-ui-smoke-'));
   const dbFile = path.join(testDir, 'ui-smoke.db');
-  const { server, db } = createApp({ dbFile, licensePath: path.join(testDir, 'license.json'), releaseEnvironment: 'simulation' });
+  const { server, db } = createApp({
+    dbFile, licensePath: path.join(testDir, 'license.json'), releaseEnvironment: 'simulation',
+    complianceCredentialsPath: path.join(testDir, 'credentials.dpapi'),
+  });
 
   const consoleErrors = [];
   const pageErrors = [];
@@ -191,6 +194,22 @@ async function run() {
       && !document.querySelector('#flow-env-result.success')`, 'saved environment after reload');
 
     await waitFor(`document.querySelector('#flow-business-activity')?.value === 'تجارة التجزئة'`, 'saved business activity after reload');
+
+    const issuerId = crypto.randomUUID();
+    db.prepare("INSERT INTO compliance_state(key,value) VALUES('issuer_profile',?)").run(JSON.stringify({
+      local_id: issuerId, name: 'UI smoke', scope: 'central_server', company_vat_number: '300000000000003',
+      registration_status: 'not_registered', official_identifier: null,
+    }));
+    db.prepare("INSERT INTO compliance_state(key,value) VALUES('compliance_batch_qa_simulation','{}')").run();
+    await cdp.send('Page.reload');
+    await waitFor(`document.querySelector('#compliance-reinitialize')`, 'owner reinitialize button');
+    await evalExpr(`window.confirm=()=>false; document.querySelector('#compliance-reinitialize').click()`);
+    assert.equal(savedEnvironment(),'simulation');
+    await evalExpr(`window.confirm=()=>true; document.querySelector('#compliance-reinitialize').click()`);
+    await waitFor(`document.querySelector('#compliance-reinitialize-result')?.textContent.includes('الخطوة الأولى')`, 'reinitialize result');
+    assert.equal(savedEnvironment(),'');
+    assert.equal(db.prepare("SELECT value FROM compliance_state WHERE key='compliance_batch_qa_simulation'").get(),undefined);
+    await waitFor(`document.querySelector('[data-step="1"] .flow-step-content:not([hidden])')`, 'first step after reinitialize');
 
     const fatalPage = pageErrors.filter(e => /stored is not defined|ReferenceError|TypeError|SyntaxError/.test(String(e)));
     const fatalConsole = consoleErrors.filter(e => /stored is not defined|ReferenceError|TypeError|SyntaxError|Uncaught/.test(String(e)));
