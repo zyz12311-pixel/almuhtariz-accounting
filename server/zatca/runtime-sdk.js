@@ -82,6 +82,12 @@ export async function validateWithOfficialSdk(xml, { operation, expectedPih, cer
       if (error.killed && error.signal === 'SIGTERM') {
         throw new Error(`انتهت مهلة التحقق المحلي بواسطة SDK (${timeout / 1000} ثانية) قبل الإرسال إلى الهيئة`, { cause: error });
       }
+      if (operation === 'onboarding-check' && Number.isInteger(error.code)) {
+        const report = parseSdkResult(`${error.stdout || ''}\n${error.stderr || ''}`, { exitCode: error.code });
+        const issues = [...report.checks.filter(check => check.result === 'FAILED').map(check => check.check),
+          ...report.codes.filter(code => /^[a-z0-9_.-]{1,80}$/i.test(code))];
+        throw new Error(`تعذر إكمال فحص SDK (رمز الخروج ${error.code})${issues.length ? ': ' + issues.join(', ') : ''}`, { cause: error });
+      }
       throw error;
     }
     const validation = parseSdkResult(result.stdout + '\n' + result.stderr, { exitCode: 0 });
