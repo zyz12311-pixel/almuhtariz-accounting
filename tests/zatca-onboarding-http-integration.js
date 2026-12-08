@@ -570,7 +570,8 @@ async function runIntegrationTest() {
 
     // Step 2: Enter OTP - should NOT store OTP in database
     console.log('\n2. Entering OTP...');
-    let res = await postJson(`${baseUrl}/api/compliance/otp/verify`, { otp: '123456' });
+    const testOtp=testEnvironment==='sandbox'?'123345':'123456';
+    let res = await postJson(`${baseUrl}/api/compliance/otp/verify`, { otp: testOtp });
     assert.equal(res.status, 200);
     assert.equal(res.data.message, 'تم حفظ رمز OTP. يمكنك الآن طلب شهادة الامتثال.');
     console.log('✓ OTP accepted');
@@ -582,18 +583,43 @@ async function runIntegrationTest() {
 
     // Step 3: Official rejection must preserve code/status while redacting secret echoes.
     setupMockFetch([new Response(JSON.stringify({
-      errors:[{code:'INVALID_OTP',message:'OTP=123456 Authorization: Basic dGVzdHNlY3JldA=='}],
-      validationResults:{errorMessages:[{message:'Rejected OTP=123456'}]},
+      errors:[{code:'INVALID_OTP',message:'OTP='+testOtp+' Authorization: Basic dGVzdHNlY3JldA=='}],
+      validationResults:{errorMessages:[{message:'Rejected OTP='+testOtp}]},
     }),{status:400})]);
     res = await postJson(`${baseUrl}/api/compliance/certificate/request`, {});
     restoreFetch();
+    assert.equal(lastMockRequest.url,ZATCA_BASES[testEnvironment]+'/compliance');
+    assert.equal(lastMockRequest.options.method,'POST');
+    assert.equal(lastMockRequest.options.headers.OTP,testOtp);
+    assert.equal(lastMockRequest.options.headers['Accept-Version'],'V2');
+    assert.equal(Buffer.from(JSON.parse(lastMockRequest.options.body).csr,'base64').toString('utf8'),generated.data.csrPem);
     assert.equal(res.status,422,'Authority 400 must map to actionable onboarding rejection');
     assert.equal(res.data.httpStatus,400,'Preserve original authority status');
     assert.equal(res.data.details?.zatcaErrorCode,'INVALID_OTP');
+    assert.equal(res.data.details.source,'authority');
     assert.ok(res.data.details?.zatcaValidationErrors?.length,'Expose structured authority validation errors');
-    assert.ok(!JSON.stringify(res.data).includes('123456'),'Never return submitted OTP in gateway errors');
+    assert.ok(!JSON.stringify(res.data).includes(testOtp),'Never return submitted OTP in gateway errors');
     assert.ok(!JSON.stringify(res.data).includes('dGVzdHNlY3JldA=='),'Never return echoed Authorization credentials');
     assert.equal(db.prepare("SELECT value FROM compliance_state WHERE key='csid_compliance'").get(),undefined,'Rejection must not save CSID');
+    if(testEnvironment==='sandbox'){
+      const key='onboarding_request_compliance_sandbox';
+      const update=db.prepare('UPDATE compliance_state SET value=? WHERE key=?');
+      const previous=db.prepare('SELECT value FROM compliance_state WHERE key=?').get(key).value;
+      update.run(JSON.stringify({status:'pending'}),key);
+      try {
+        setupMockFetch([]);
+        assert.equal((await postJson(`${baseUrl}/api/compliance/otp/verify`,{otp:testOtp})).status,200);
+        const pending=await postJson(certificateUrl,{});
+        assert.equal(pending.status,409);
+        assert.match(pending.data.error,/لم يُرسل طلب جديد/);
+        assert.equal(lastMockRequest,undefined);
+      }finally{
+        restoreFetch();
+        update.run(previous,key);
+      }
+      console.log('PASS Sandbox OTP reaches the documented endpoint and pending requests are blocked locally');
+    }
+    if(process.env.AL_MUHTARIZ_TEST_OTP_ONLY==='1')return;
 
     // Step 3b: Re-enter OTP; the alternate certificate route uses the same lifecycle.
     res = await postJson(`${baseUrl}/api/compliance/otp/verify`,{otp:'654321'});

@@ -145,6 +145,7 @@ function onboardingRejection(stage, status, zatcaDetails = {}) {
     zatcaErrorMessage: zatcaDetails.errorMessage,
     zatcaValidationErrors: zatcaDetails.validationErrors,
     zatcaWarningMessages: zatcaDetails.warningMessages,
+    ...(stage === 'compliance' ? {source: 'authority'} : {}),
   };
 
   if ([400, 401, 403, 409, 422].includes(status)) {
@@ -231,9 +232,9 @@ export async function requestOnboarding({environment, stage, otp, csr, requestId
     response = await fetchImpl(BASES[environment] + paths[stage], {method: stage === 'renewal' ? 'PATCH' : 'POST', headers, body: JSON.stringify(body), redirect: 'error', signal});
   } catch (error) {
     if (signal.aborted || error.name === 'TimeoutError' || error.code === 'ETIMEDOUT' || error.cause?.code === 'UND_ERR_CONNECT_TIMEOUT') {
-      throw new OnboardingGatewayError('انتهت مهلة الاتصال بالهيئة. راجع حالة الوحدة في بوابة فاتورة قبل إعادة الطلب', 504, 504, {stage, timestamp: new Date().toISOString(), errorCode: error.code || error.name});
+      throw new OnboardingGatewayError('انتهت مهلة الاتصال بالهيئة. راجع حالة الوحدة في بوابة فاتورة قبل إعادة الطلب', 504, 504, {stage, source:'transport', timestamp: new Date().toISOString(), errorCode: error.code || error.name});
     }
-    throw new OnboardingGatewayError('تعذر الاتصال بالهيئة. راجع حالة الوحدة في بوابة فاتورة قبل إعادة الطلب', 502, 502, {stage, timestamp: new Date().toISOString(), errorCode: error.code || error.name});
+    throw new OnboardingGatewayError('تعذر الاتصال بالهيئة. راجع حالة الوحدة في بوابة فاتورة قبل إعادة الطلب', 502, 502, {stage, source:'transport', timestamp: new Date().toISOString(), errorCode: error.code || error.name});
   }
   if (!response.ok) {
     // Read response body to preserve ZATCA error details

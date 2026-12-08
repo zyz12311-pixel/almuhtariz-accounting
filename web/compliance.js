@@ -7,6 +7,7 @@ const csidStatusLabels={active:'نشط',pending_csr:'في انتظار CSR',expi
 const acceptanceStatusLabels={passed:'مجتاز',pending:'قيد التنفيذ',failed:'فاشل',not_started:'لم يبدأ'};
 const modeLabels={development:'تطوير',simulation:'محاكاة',production:'إنتاج',sandbox:'مطوّرون (Sandbox)'};
 const dateLabel=value=>value?new Date(value).toLocaleString('ar-SA-u-nu-latn'):'—';
+let lastComplianceRequestFailure;
 
 export async function renderCompliance({api,shell,esc,loadSignal}){
   const [flowState,state,queuePage,attemptPage,acceptance,csid]=await Promise.all([
@@ -34,6 +35,9 @@ export async function renderCompliance({api,shell,esc,loadSignal}){
     csid.environment === 'production' ? 'تفعيل الإنتاج' : 'تفعيل بيئة الإصدار';
   const credentialState=state.certificate_configured?(credentialLabels[state.credential.state]||'غير معروفة'):'غير مهيأة';
   const issuer=state.issuer_profile;
+  const requestContext=JSON.stringify([issuer?.local_id,flowState.onboarding_environment,state.csr_fingerprint]);
+  if(csid.compliance||lastComplianceRequestFailure?.context!==requestContext)lastComplianceRequestFailure=undefined;
+  const lastFailure=lastComplianceRequestFailure?.message;
   const issuerKey=state.issuer_key;
   const issuerKeyState=issuerKey?.configured?(issuerKeyStateLabels[issuerKey.state]||'مولد'):issuerKeyStateLabels[issuerKey?.state]||'غير معروف';
 
@@ -103,7 +107,7 @@ export async function renderCompliance({api,shell,esc,loadSignal}){
   ${productionAlert}
 
   <section class="flow-progress" aria-label="تقدم مسار الربط">
-    <p id="flow-onboarding-result" role="status" hidden></p><div class="flow-steps-container">${buildFlowHtml()}</div>
+    <p id="flow-onboarding-result" role="status" class="${lastFailure?'hint error':''}" ${lastFailure?'':'hidden'}>${lastFailure?esc('طلب شهادة الامتثال — '+lastFailure):''}</p><div class="flow-steps-container">${buildFlowHtml()}</div>
   </section>
 
   <section class="grid compliance-metrics" aria-label="ملخص حالات الامتثال">
@@ -522,8 +526,20 @@ export async function renderCompliance({api,shell,esc,loadSignal}){
   };
 
   const reinitialize=document.querySelector('#compliance-reinitialize');
+  const confirmReinitialize=message=>new Promise(resolve=>{
+    const dialog=document.createElement('dialog');
+    dialog.setAttribute('aria-labelledby','reinitialize-confirm-title');
+    dialog.innerHTML='<form method="dialog"><h2 id="reinitialize-confirm-title">إعادة الربط من البداية</h2><p></p><button value="cancel" autofocus>إلغاء</button> <button value="confirm" class="danger">تأكيد</button></form>';
+    dialog.querySelector('p').textContent=message;
+    dialog.addEventListener('close',()=>{
+      dialog.remove();
+      resolve(dialog.returnValue==='confirm');
+    },{once:true});
+    document.body.append(dialog);
+    dialog.showModal();
+  });
   if(reinitialize)reinitialize.onclick=async()=>{
-    if(!window.confirm('ستُحذف بيانات دورة الربط المحلية، بما فيها المفتاح وCSR والشهادات ونتائج الامتثال. ستبقى الفواتير والقيود، ولن يُرسل طلب إلغاء إلى الهيئة. هل تريد المتابعة؟'))return;
+    if(!await confirmReinitialize('ستُحذف بيانات دورة الربط المحلية، بما فيها المفتاح وCSR والشهادات ونتائج الامتثال. ستبقى الفواتير والقيود، ولن يُرسل طلب إلغاء إلى الهيئة. هل تريد المتابعة؟'))return;
     const result=document.querySelector('#compliance-reinitialize-result');
     reinitialize.disabled=true;
     result.textContent='جارٍ إعادة تهيئة دورة الربط…';
@@ -531,7 +547,7 @@ export async function renderCompliance({api,shell,esc,loadSignal}){
     try{
       outcome=await api('compliance/issuer/reinitialize',{method:'POST',body:{confirm:true}});
       if(outcome.sandboxClosureRequired){
-        if(!window.confirm('تعذر استرداد استجابة Sandbox القديمة. هل تؤكد إنهاء دورة الاختبار وأرشفة أدلتها محلياً، ثم العودة إلى الخطوة الأولى؟')){
+        if(!await confirmReinitialize('تعذر استرداد استجابة Sandbox القديمة. هل تؤكد إنهاء دورة الاختبار وأرشفة أدلتها محلياً، ثم العودة إلى الخطوة الأولى؟')){
           result.textContent='بقيت دورة الاختبار وأدلتها كما هي.';
           reinitialize.disabled=false;
           return;
@@ -604,6 +620,16 @@ export async function renderCompliance({api,shell,esc,loadSignal}){
     const message=parts.length?parts.join(' — '):(error?.message||'فشل الطلب');
     return message+(Number.isInteger(error?.httpStatus)?' (HTTP '+error.httpStatus+')':'');
   };
+  const formatComplianceRequestError=error=>{
+    const source=error?.details?.source;
+    const label=source==='authority'?'رد الهيئة':source==='transport'?'تعذر تأكيد رد الهيئة':'تحقق التطبيق المحلي';
+    return label+' — '+formatAuthorityError(error);
+  };
+  const keepComplianceRequestError=error=>{
+    const message=formatComplianceRequestError(error);
+    lastComplianceRequestFailure={context:requestContext,message};
+    return message;
+  };
 
   // CSID request helpers
   const submitCsid=async(button,path,body,pending,success)=>{
@@ -618,7 +644,7 @@ export async function renderCompliance({api,shell,esc,loadSignal}){
     } catch(error) {
       result.textContent=signal.aborted
         ? 'انتهت مهلة انتظار النتيجة. راجع حالة الشهادة قبل إعادة الطلب'
-        : formatAuthorityError(error);
+        : path==='compliance/csid/compliance'?keepComplianceRequestError(error):formatAuthorityError(error);
       button.disabled=false;
       return;
     }
@@ -731,37 +757,37 @@ export async function renderCompliance({api,shell,esc,loadSignal}){
   if (flowOtpVerify) {
     flowOtpVerify.onclick = async () => {
       const codeInput = document.querySelector('#flow-otp-code');
-      let result = document.querySelector('#flow-otp-result');
+      const result = document.querySelector('#flow-otp-result');
+      if(window.__onboardingFlowRunning){
+        result.textContent='يوجد طلب ربط جارٍ. انتظر النتيجة.';
+        return;
+      }
       const code = codeInput?.value?.trim() || '';
       if (!/^\d{6}$/.test(code)) {
         result.textContent = 'أدخل رمز OTP صحيح (6 أرقام).';
         result.className = 'hint error';
         return;
       }
-      flowOtpVerify.disabled = true; result.textContent = 'جاري التحقق من OTP...';
+      flowOtpVerify.disabled = true;
+      codeInput.readOnly = true;
+      result.textContent = 'جارٍ تسجيل الرمز في الذاكرة…';
       try {
         await api('compliance/otp/verify', {method:'POST', body:{otp: code}});
-        codeInput.value = '';
         result.textContent = 'أُدخل الرمز. يجري طلب شهادة الامتثال للتحقق منه لدى الهيئة.';
-        await runAutomatedOnboardingFlow({api, shell, esc, renderCompliance, flowState});
+        await runAutomatedOnboardingFlow({api, shell, esc, renderCompliance, flowState, codeInput});
       } catch (error) {
-        result = document.querySelector('#flow-otp-result');
-        if (result) {
-          result.textContent = error.message;
-          result.className = 'hint error';
-        }
+        result.textContent = keepComplianceRequestError(error);
+        result.className = 'hint error';
+      } finally {
         flowOtpVerify.disabled = false;
+        codeInput.readOnly = false;
+        if(codeInput.isConnected)codeInput.focus();
       }
     };
   }
 
   // Automated onboarding flow: runs after OTP verification
-  async function runAutomatedOnboardingFlow({api, shell, esc, renderCompliance, flowState}) {
-    // Prevent concurrent automated/manual flows
-    if (window.__onboardingFlowRunning) {
-      alert('يوجد عملية ربط جارية بالفعل. يرجى الانتظار.');
-      return;
-    }
+  async function runAutomatedOnboardingFlow({api, shell, esc, renderCompliance, flowState, codeInput}) {
     window.__onboardingFlowRunning = true;
 
     // Determine starting step based on current state
@@ -778,6 +804,7 @@ export async function renderCompliance({api,shell,esc,loadSignal}){
     const stepLabels = {7:'طلب شهادة الامتثال',8:'فحص مستندات الامتثال',9:'طلب شهادة التشغيل',10:'فحص الجاهزية'};
     const updateStep = (stepId, message, isError = false) => {
       const summary = document.querySelector('#flow-onboarding-result');
+      if(!summary)return;
       summary.hidden = false;
       summary.textContent = stepLabels[stepId] + ' — ' + message;
       summary.className = isError ? 'hint error' : 'hint';
@@ -806,6 +833,9 @@ export async function renderCompliance({api,shell,esc,loadSignal}){
         updateStep(7, 'جاري طلب شهادة الامتثال...');
         setButtonState('#flow-cert-request', true, 'جاري الطلب...');
         let outcome = await api('compliance/certificate/request', {method:'POST', body:{}});
+        if(!outcome?.csid?.csid)throw Error('تعذر قراءة نتيجة الطلب. راجع حالة الشهادة قبل إعادة الطلب');
+        codeInput.value = '';
+        lastComplianceRequestFailure=undefined;
         await renderCompliance({api,shell,esc});
         updateStep(7, 'تم الحصول على CSID الامتثال: ' + outcome.csid.csid);
         startStep = 8;
@@ -850,7 +880,7 @@ export async function renderCompliance({api,shell,esc,loadSignal}){
         }
       }
     } catch (error) {
-      updateStep(startStep, formatAuthorityError(error), true);
+      updateStep(startStep, startStep===7?keepComplianceRequestError(error):formatAuthorityError(error), true);
       manualButtons.forEach(id => setButtonState(id, false));
       const retry = document.querySelector('#flow-otp-verify');
       if (retry) retry.disabled = false;
@@ -876,7 +906,7 @@ export async function renderCompliance({api,shell,esc,loadSignal}){
       } catch (error) {
         result = document.querySelector('#flow-cert-result');
         if (result) {
-          result.textContent = formatAuthorityError(error);
+          result.textContent = keepComplianceRequestError(error);
           result.className = 'hint error';
         }
         flowCertRequest.disabled = false;

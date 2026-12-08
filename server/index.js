@@ -2394,6 +2394,7 @@ const environment = await getOnboardingEnvironment(db, releaseEnvironment);
         if(Array.isArray(details.zatcaValidationErrors))safeDetails.zatcaValidationErrors=details.zatcaValidationErrors.slice(0,10).map(safeAuthorityText);
         if(Array.isArray(details.zatcaWarningMessages))safeDetails.zatcaWarningMessages=details.zatcaWarningMessages.slice(0,10).map(safeAuthorityText);
         if(typeof details.stage==='string'&&['compliance','check','production','renewal'].includes(details.stage))safeDetails.stage=details.stage;
+        if(details.stage==='compliance'&&['authority','transport'].includes(details.source))safeDetails.source=details.source;
         if(Object.keys(safeDetails).length)errorBody.details=safeDetails;
         if(Number.isInteger(details.httpStatus)&&details.httpStatus>=100&&details.httpStatus<=599)errorBody.httpStatus=details.httpStatus;
       }
