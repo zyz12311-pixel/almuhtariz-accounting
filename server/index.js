@@ -1509,16 +1509,12 @@ export function createApp({ dbFile, licensePath, tls, complianceIssuance = null,
     if(!profile)throw new HttpError(409,'ملف وحدة الإصدار غير موجود');
     const stored=complianceSecretStore.has()?await complianceSecretStore.load():null;
     if(stored&&stored.issuer_id!==profile.local_id)throw new HttpError(409,'مخزن الاعتماد لا يطابق الوحدة');
-    const requests=db.prepare("SELECT value FROM compliance_state WHERE key GLOB 'onboarding_request_*'").all();
+    const requestRows=db.prepare("SELECT key,value FROM compliance_state WHERE key GLOB 'onboarding_request_*'").all();
     const isUnsettled=request=>!['resolved','failed'].includes(request?.status);
     const parseResetState=value=>{
       try{return JSON.parse(value);}catch{throw new HttpError(409,'تعذر التحقق من سجلات الربط القديمة. يلزم مراجعتها قبل إعادة الربط');}
     };
-    if(requests.some(({value})=>isUnsettled(parseResetState(value)))||
-      Object.values(stored?.onboarding_requests||{}).some(isUnsettled)||
-      unresolvedRenewal.has(stored?.renewal?.status)){
-      throw new HttpError(409,'يوجد طلب شهادة غير محسوم. سوِّ نتيجة الطلب عبر بوابة فاتورة قبل إعادة الربط');
-    }
+    const requests=[...requestRows.map(({key,value})=>[key,parseResetState(value)]),...Object.entries(stored?.onboarding_requests||{})];
     const csid=complianceValue('csid_production');
     const savedOperatingCsid=csid?parseResetState(csid):null;
     const hasProductionCredential=credential=>credential&&!['simulation','sandbox'].includes(credential.environment);
@@ -1529,16 +1525,90 @@ export function createApp({ dbFile, licensePath, tls, complianceIssuance = null,
       legacyComplianceCredentials().certificatePem){
       throw new HttpError(409,'يوجد اعتماد تشغيلي إنتاجي أو اعتماد لا يمكن تحديد بيئته. يلزم تسويته رسمياً قبل إعادة الربط');
     }
-    if((stored?.compliance_raw_response&&!stored.compliance_credential)||
-      (stored?.production_raw_response&&!stored.production_credential)||
-      (stored?.renewal_raw_response&&stored.renewal?.status!=='completed')){
-      throw new HttpError(409,'توجد استجابة شهادة لم تُسترد بعد. استردها وسوِّ الطلب قبل إعادة الربط');
+    const pendingReset=complianceValue('issuer_reset_pending');
+    const previousClosure=pendingReset.startsWith('{')?parseResetState(pendingReset):null;
+    const sandboxRequest='onboarding_request_production_sandbox';
+    const raw=stored?.production_raw_response;
+    const compliance=stored?.compliance_credential;
+    const pendingRequests=requests.filter(([,request])=>isUnsettled(request));
+    const hasOtherResponses=(stored?.compliance_raw_response&&!compliance)||
+      (stored?.renewal_raw_response&&stored.renewal?.status!=='completed');
+    const sandboxOnly=onboardingEnvironment()==='sandbox'&&
+      ['development','sandbox'].includes(getSetting(db,'compliance').mode)&&!csid&&!stored?.production_credential&&
+      !stored?.renewal_raw_response&&!stored?.renewal&&
+      requests.every(([key,request])=>(key.endsWith('_sandbox')&&(!request?.environment||request.environment==='sandbox'))||
+        (key.endsWith('_simulation')&&request?.status==='failed'&&(!request.environment||request.environment==='simulation')));
+    const matchesSandboxRequest=(key,request,requestId)=>key===sandboxRequest&&request?.status==='pending'&&
+      request.stage==='production'&&request.environment==='sandbox'&&String(request.requestId)===String(requestId);
+    let closure=previousClosure;
+    let sandboxEvidence;
+    if(closure){
+      let archive;
+      try{archive=await complianceSecretStore.loadSandboxOnboardingArchive?.(closure.archiveId);}catch{}
+      if(!sandboxOnly||hasOtherResponses||closure.issuerId!==profile.local_id||archive?.environment!=='sandbox'||
+        archive.issuerId!==closure.issuerId||String(archive.response?.requestID)!==String(closure.requestId)||
+        !pendingRequests.every(([key,request])=>matchesSandboxRequest(key,request,closure.requestId))||
+        (raw&&(raw.environment!=='sandbox'||String(raw.requestID)!==String(closure.requestId)))){
+        throw new HttpError(409,'تعذر مطابقة أرشيف دورة Sandbox مع بيانات الربط الحالية');
+      }
+    }else if(sandboxOnly&&raw?.environment==='sandbox'&&raw.requestID&&compliance?.environment==='sandbox'&&!hasOtherResponses&&
+      pendingRequests.length===2&&pendingRequests.every(([key,request])=>matchesSandboxRequest(key,request,raw.requestID))){
+      let recoveryError;
+      try{
+        await handleUnknownOnboardingResult({
+          profile,db,complianceSecretStore,releaseEnvironment,saveNewOnboardingCredential,stage:'production',environment:'sandbox',
+        });
+        return {recovered:true};
+      }catch(error){recoveryError=error;}
+      const localCsid=parseResetState(complianceValue('csid_compliance')||'null');
+      const legacyUnbound=raw.issuerId==null&&raw.vat==null&&raw.csrFingerprint==null&&raw.complianceRequestId==null;
+      if(recoveryError instanceof OnboardingGatewayError&&recoveryError.status===409&&legacyUnbound&&
+        profile.company_vat_matches&&localCsid?.environment==='sandbox'&&String(localCsid.csid)===String(compliance.requestID)){
+        const returned=decodeZatcaCertificate(raw.binarySecurityToken).certificate;
+        const installed=loadEcdsaCertificate(stored.certificate_pem);
+        const complianceCertificate=decodeZatcaCertificate(compliance.binarySecurityToken).certificate;
+        if(installed.fingerprint256===complianceCertificate.fingerprint256&&!await matchesOnboardingKey(stored,returned)){
+          if(!complianceSecretStore.archiveSandboxOnboarding)throw new HttpError(503,'أرشيف DPAPI غير متاح');
+          if(body.closeSandbox!==true)return {sandboxClosureRequired:true};
+          sandboxEvidence={
+            environment:'sandbox',issuerId:profile.local_id,closedAt:new Date().toISOString(),actorId:user.id,
+            reason:'legacy_response_unbound_and_certificate_key_mismatch',
+            response:{requestID:raw.requestID,environment:raw.environment,binarySecurityToken:raw.binarySecurityToken,received_at:raw.received_at},
+            request:stored.onboarding_requests[sandboxRequest],complianceCsid:localCsid,
+            complianceCertificate:complianceCertificate.toString(),
+            state:db.prepare(`SELECT key,value FROM compliance_state
+              WHERE key IN ('csr_pem','csr_fingerprint','csr_config','onboarding_checks')
+              OR key GLOB 'onboarding_request_*_sandbox' OR key GLOB 'compliance_batch_*_sandbox'
+              OR key GLOB 'acceptance_evidence_*_sandbox'`).all(),
+          };
+        }
+      }
     }
-    tx(db,()=>{
+    if(!closure&&!sandboxEvidence){
+      if(pendingRequests.length||unresolvedRenewal.has(stored?.renewal?.status)){
+        throw new HttpError(409,'يوجد طلب شهادة غير محسوم. سوِّ نتيجة الطلب عبر بوابة فاتورة قبل إعادة الربط');
+      }
+      if(hasOtherResponses||(raw&&!stored?.production_credential)){
+        throw new HttpError(409,'توجد استجابة شهادة لم تُسترد بعد. استردها وسوِّ الطلب قبل إعادة الربط');
+      }
+      if(body.closeSandbox===true)throw new HttpError(409,'لا توجد دورة Sandbox مطابقة للتأكيد');
+    }
+    const requireEmptyQueue=()=>{
       if(db.prepare("SELECT 1 FROM regulatory_queue q JOIN invoices i ON i.id=q.invoice_id WHERE i.environment<>'development' AND q.state IN ('ready','sending','retry','blocked') LIMIT 1").get()){
         throw new HttpError(409,'توجد مستندات تنظيمية معلقة؛ بقيت السجلات والاعتماد محفوظة');
       }
-      db.prepare("INSERT OR REPLACE INTO compliance_state(key,value) VALUES('issuer_reset_pending',?)").run(profile.local_id);
+    };
+    requireEmptyQueue();
+    if(sandboxEvidence){
+      let archiveId;
+      try{archiveId=await complianceSecretStore.archiveSandboxOnboarding(sandboxEvidence);}
+      catch{throw new HttpError(503,'تعذر حفظ أرشيف دورة Sandbox. بقي الاعتماد الحالي محفوظاً');}
+      closure={issuerId:profile.local_id,requestId:raw.requestID,archiveId};
+    }
+    tx(db,()=>{
+      requireEmptyQueue();
+      db.prepare("INSERT OR REPLACE INTO compliance_state(key,value) VALUES('issuer_reset_pending',?)")
+        .run(closure?JSON.stringify(closure):profile.local_id);
     });
     if(stored){
       await complianceSecretStore.save({...stored,certificate_revoked:true});
@@ -1552,18 +1622,20 @@ export function createApp({ dbFile, licensePath, tls, complianceIssuance = null,
       db.prepare("UPDATE compliance_state SET value=? WHERE key='issuer_profile'").run(JSON.stringify(updated));
       db.prepare(`DELETE FROM compliance_state
         WHERE key IN ('csid_compliance','csid_production','csr_pem','csr_fingerprint','csr_config','otp','otp_verified','onboarding_checks','issuer_reset_pending')
-        OR key GLOB 'credential_*' OR key GLOB 'onboarding_request_*'
-        OR key GLOB 'compliance_batch_*' OR key GLOB 'acceptance_evidence_*'`).run();
+        OR key GLOB 'credential_*'
+        OR ((key GLOB 'onboarding_request_*' OR key GLOB 'compliance_batch_*' OR key GLOB 'acceptance_evidence_*')
+            AND (?=0 OR key GLOB '*_sandbox'))`).run(closure?1:0);
       // The next cycle starts at environment confirmation, including on a fixed deployment.
       db.prepare("INSERT OR REPLACE INTO compliance_state(key,value) VALUES('onboarding_environment','')").run();
       if(legacyComplianceCredentials().privateKeyPem){
         const {private_key_pem,...settings}=getSetting(db,'compliance');
         setSetting(db,'compliance',settings);
       }
-      appendAudit(db,{actor:user.id,event:'compliance.issuer_reinitialized',entity_type:'issuer_profile',entity_id:profile.local_id,details:{}});
+      appendAudit(db,{actor:user.id,event:'compliance.issuer_reinitialized',entity_type:'issuer_profile',entity_id:profile.local_id,
+        details:closure?{environment:'sandbox',sandbox_archive_id:closure.archiveId}:{}});
     });
     for(const [userId,otp] of otpMemoryStore)if(otp.profileLocalId===profile.local_id)otpMemoryStore.delete(userId);
-    return {ok:true};
+    return closure?{ok:true,sandboxArchived:true}:{ok:true};
   },{reinitialize:true,allowDevelopment:true}),{owner:true,external:true});
 
   route('POST','/api/compliance/certificate/revoke/verify-official',()=>{

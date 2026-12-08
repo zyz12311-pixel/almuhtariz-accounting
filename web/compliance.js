@@ -527,8 +527,17 @@ export async function renderCompliance({api,shell,esc,loadSignal}){
     const result=document.querySelector('#compliance-reinitialize-result');
     reinitialize.disabled=true;
     result.textContent='جارٍ إعادة تهيئة دورة الربط…';
+    let outcome;
     try{
-      await api('compliance/issuer/reinitialize',{method:'POST',body:{confirm:true}});
+      outcome=await api('compliance/issuer/reinitialize',{method:'POST',body:{confirm:true}});
+      if(outcome.sandboxClosureRequired){
+        if(!window.confirm('تعذر استرداد استجابة Sandbox القديمة. هل تؤكد إنهاء دورة الاختبار وأرشفة أدلتها محلياً، ثم العودة إلى الخطوة الأولى؟')){
+          result.textContent='بقيت دورة الاختبار وأدلتها كما هي.';
+          reinitialize.disabled=false;
+          return;
+        }
+        outcome=await api('compliance/issuer/reinitialize',{method:'POST',body:{confirm:true,closeSandbox:true}});
+      }
     }catch(error){
       result.textContent=error.message;
       reinitialize.disabled=false;
@@ -536,9 +545,12 @@ export async function renderCompliance({api,shell,esc,loadSignal}){
     }
     try{
       await renderCompliance({api,shell,esc});
-      document.querySelector('#compliance-reinitialize-result').textContent='تمت إعادة التهيئة. ابدأ من الخطوة الأولى بحفظ بيئة التسجيل.';
+      document.querySelector('#compliance-reinitialize-result').textContent=outcome.recovered
+        ?'تم استرداد الاستجابة المحفوظة. راجع حالة الربط الحالية.'
+        :outcome.sandboxArchived?'أُرشفت أدلة دورة Sandbox. ابدأ دورة الربط الجديدة من الخطوة الأولى.'
+        :'تمت إعادة التهيئة. ابدأ من الخطوة الأولى بحفظ بيئة التسجيل.';
     }catch{
-      result.textContent='تمت إعادة التهيئة. أعد فتح صفحة الربط لبدء الخطوة الأولى.';
+      result.textContent='أعد فتح صفحة الربط لعرض الحالة المحدّثة.';
     }
   };
 

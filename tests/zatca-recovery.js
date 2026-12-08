@@ -356,7 +356,7 @@ MIID3jCCA4SgAwIBAgITEQAAOAPF90Ajs/xcXwABAAA4AzAKBggqhkjOPQQDAjBiMRUwEwYKCZImiZPy
   assert.notEqual(certAfterRevoke, sdkCertificatePem, 'الشهادة يجب أن تكون قد تجددت');
   assert.equal((await call2('POST','/api/compliance/issuer/reinitialize',{confirm:true})).st,401);
   assert.equal((await call2('POST','/api/compliance/issuer/reinitialize',{},cookie2)).st,400);
-  const reset=()=>call2('POST','/api/compliance/issuer/reinitialize',{confirm:true},cookie2);
+  const reset=(options={})=>call2('POST','/api/compliance/issuer/reinitialize',{confirm:true,...options},cookie2);
   const beforeReset=await complianceSecretStore.load();
   const putState=db2.prepare('INSERT OR REPLACE INTO compliance_state(key,value) VALUES(?,?)');
   const pendingKey='onboarding_request_production_sandbox';
@@ -370,7 +370,7 @@ MIID3jCCA4SgAwIBAgITEQAAOAPF90Ajs/xcXwABAAA4AzAKBggqhkjOPQQDAjBiMRUwEwYKCZImiZPy
   await complianceSecretStore.save({...beforeReset,renewal:{status:'unknown_result'}});
   assert.match((await reset()).j.error,/غير محسوم/);
   await complianceSecretStore.save({...beforeReset,production_credential:{...beforeReset.production_credential,environment:'production'}});
-  assert.match((await reset()).j.error,/تسويته رسمياً/);
+  assert.match((await reset({closeSandbox:true})).j.error,/تسويته رسمياً/);
   await complianceSecretStore.save({...beforeReset,certificate_revoked:false});
   const csidBefore=db2.prepare("SELECT value FROM compliance_state WHERE key='csid_production'").get().value;
   putState.run('csid_production',JSON.stringify({status:'active',environment:'production'}));
@@ -386,6 +386,51 @@ MIID3jCCA4SgAwIBAgITEQAAOAPF90Ajs/xcXwABAAA4AzAKBggqhkjOPQQDAjBiMRUwEwYKCZImiZPy
   assert.equal((await complianceSecretStore.load()).private_key_pem,undefined);
   assert.equal((await call2('GET','/api/compliance/flow/status',null,cookie2)).j.step,1);
   ok('Reinitialize blocks unresolved requests and production credentials, then clears eligible onboarding state without changing accounting or the chain');
+
+  const archiveId='sandbox-qa-archive';
+  const archives=[];
+  complianceSecretStore.archiveSandboxOnboarding=async evidence=>{
+    archives.push(evidence);
+    return archiveId;
+  };
+  const operatingRequest={stage:'production',status:'pending',environment:'sandbox',requestId:'32'};
+  const raw={requestID:'32',environment:'sandbox',binarySecurityToken:new crypto.X509Certificate(sdkCertificatePem).raw.toString('base64'),secret:'do-not-archive'};
+  const sandboxStore={issuer_id:beforeReset.issuer_id,private_key_pem:beforeReset.private_key_pem,
+    certificate_pem:certAfterRevoke,onboarding_requests:{[pendingKey]:operatingRequest},production_raw_response:raw,
+    compliance_credential:{requestID:'21',environment:'sandbox',binarySecurityToken:new crypto.X509Certificate(certAfterRevoke).raw.toString('base64')}};
+  putState.run('onboarding_environment','sandbox');
+  putState.run('csid_compliance',JSON.stringify({csid:'21',status:'active',environment:'sandbox'}));
+  putState.run(pendingKey,JSON.stringify(operatingRequest));
+  putState.run('onboarding_request_production_production',JSON.stringify({stage:'production',status:'pending',environment:'production'}));
+  await complianceSecretStore.save(sandboxStore);
+  assert.equal((await reset({closeSandbox:true})).st,409);
+  assert.equal(archives.length,0);
+  db2.prepare("DELETE FROM compliance_state WHERE key='onboarding_request_production_production'").run();
+  assert.deepEqual((await reset()).j,{sandboxClosureRequired:true});
+  assert.equal(archives.length,0);
+  assert.deepEqual(await complianceSecretStore.load(),sandboxStore);
+  const archive=complianceSecretStore.archiveSandboxOnboarding;
+  complianceSecretStore.archiveSandboxOnboarding=async()=>{throw new Error('QA archive unavailable');};
+  assert.equal((await reset({closeSandbox:true})).st,503);
+  assert.deepEqual(await complianceSecretStore.load(),sandboxStore);
+  complianceSecretStore.archiveSandboxOnboarding=archive;
+  const saveCredentials=complianceSecretStore.save;
+  complianceSecretStore.save=async value=>{
+    if(Object.keys(value).length===1)throw new Error('QA interrupted credential cleanup');
+    return saveCredentials(value);
+  };
+  assert.notEqual((await reset({closeSandbox:true})).st,200);
+  complianceSecretStore.save=saveCredentials;
+  assert.equal((await reset({closeSandbox:true})).st,409);
+  complianceSecretStore.loadSandboxOnboardingArchive=async id=>id===archiveId?archives[0]:null;
+  assert.deepEqual((await reset({closeSandbox:true})).j,{ok:true,sandboxArchived:true});
+  assert.equal(archives.length,1);
+  assert.equal(archives[0].response.requestID,raw.requestID);
+  assert.equal(Object.hasOwn(archives[0].response,'secret'),false);
+  assert.deepEqual(await complianceSecretStore.load(),{issuer_id:sandboxStore.issuer_id});
+  assert.deepEqual(accounting(),accountingBefore);
+  assert.equal((await call2('GET','/api/compliance/flow/status',null,cookie2)).j.step,1);
+  ok('Legacy Sandbox closes only with explicit confirmation and a successful archive; production remains blocked');
 
   server2.close();
   db2.close();
