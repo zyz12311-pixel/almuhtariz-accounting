@@ -56,11 +56,13 @@ async function run() {
 
   const { createApp } = await import('../server/index.js');
   const { hashPass } = await import('../server/lib.js');
+  const { createWindowsDpapiStore } = await import('../server/zatca/windows-dpapi.js');
   const testDir = await fs.mkdtemp(path.join(os.tmpdir(), 'almuhtariz-ui-smoke-'));
   const dbFile = path.join(testDir, 'ui-smoke.db');
+  const credentialsFile = path.join(testDir, 'credentials.dpapi');
   const { server, db } = createApp({
     dbFile, licensePath: path.join(testDir, 'license.json'), releaseEnvironment: 'simulation',
-    complianceCredentialsPath: path.join(testDir, 'credentials.dpapi'),
+    complianceCredentialsPath: credentialsFile,
   });
 
   const consoleErrors = [];
@@ -203,13 +205,49 @@ async function run() {
     db.prepare("INSERT INTO compliance_state(key,value) VALUES('compliance_batch_qa_simulation','{}')").run();
     await cdp.send('Page.reload');
     await waitFor(`document.querySelector('#compliance-reinitialize')`, 'owner reinitialize button');
-    await evalExpr(`window.confirm=()=>false; document.querySelector('#compliance-reinitialize').click()`);
+    await evalExpr(`window.confirm=()=>{throw new Error('Unexpected native confirmation')}; document.querySelector('#compliance-reinitialize').click()`);
+    await waitFor(`document.querySelector('dialog[open] button[value=cancel]')`, 'in-page confirmation');
+    await evalExpr(`document.querySelector('dialog[open] button[value=cancel]').click()`);
+    await waitFor(`!document.querySelector('dialog[open]')`, 'confirmation dismissed');
     assert.equal(savedEnvironment(),'simulation');
-    await evalExpr(`window.confirm=()=>true; document.querySelector('#compliance-reinitialize').click()`);
+    await evalExpr(`document.querySelector('#compliance-reinitialize').click()`);
+    await waitFor(`document.querySelector('dialog[open] button[value=confirm]')`, 'reopen confirmation');
+    await evalExpr(`document.querySelector('dialog[open] button[value=confirm]').click()`);
     await waitFor(`document.querySelector('#compliance-reinitialize-result')?.textContent.includes('الخطوة الأولى')`, 'reinitialize result');
     assert.equal(savedEnvironment(),'');
     assert.equal(db.prepare("SELECT value FROM compliance_state WHERE key='compliance_batch_qa_simulation'").get(),undefined);
     await waitFor(`document.querySelector('[data-step="1"] .flow-step-content:not([hidden])')`, 'first step after reinitialize');
+
+    const fixtureKey=crypto.generateKeyPairSync('ec',{namedCurve:'secp256k1'}).privateKey.export({type:'pkcs8',format:'pem'});
+    await createWindowsDpapiStore(credentialsFile).save({issuer_id:issuerId,private_key_pem:fixtureKey});
+    const otpFlow=await evalExpr(`(async()=>{
+      for(const [route,body] of [['flow/environment',{mode:'simulation'}],['csr/generate',{invoiceType:'1100'}]]){
+        const response=await fetch('/api/compliance/'+route,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
+        if(!response.ok)throw new Error(route+' failed: '+(await response.json()).error);
+      }
+      const {step,errors}=await (await fetch('/api/compliance/flow/status')).json();
+      return {step,errors};
+    })()`);
+    assert.equal(otpFlow.step,6,JSON.stringify(otpFlow.errors));
+    await cdp.send('Page.reload');
+    await waitFor(`document.querySelector('#flow-otp-code')?.getClientRects().length`, 'OTP input after restart', 45000);
+    await evalExpr(`(() => {
+      const realFetch=window.fetch;
+      window.fetch=(url,options)=>url==='/api/compliance/certificate/request'
+        ? Promise.resolve(Response.json({error:'Authority rejected',httpStatus:400,
+            details:{source:'authority',zatcaErrorCode:'INVALID_OTP',zatcaErrorMessage:'Sandbox fixture rejection'}},{status:422}))
+        : realFetch(url,options);
+      document.querySelector('#flow-otp-code').focus();
+    })()`);
+    await cdp.send('Input.insertText',{text:'123345'});
+    assert.equal(await evalExpr(`document.querySelector('#flow-otp-code').value`),'123345');
+    await evalExpr(`document.querySelector('#flow-otp-verify').click()`);
+    await waitFor(`document.querySelector('#flow-onboarding-result')?.textContent.includes('INVALID_OTP')`, 'authority rejection');
+    assert.equal(await evalExpr(`document.querySelector('#flow-otp-code').value`),'123345');
+    await evalExpr(`location.hash='dashboard'`);
+    await waitFor(`!document.querySelector('#flow-otp-code')`, 'leave compliance page');
+    await evalExpr(`location.hash='compliance'`);
+    await waitFor(`document.querySelector('#flow-onboarding-result')?.textContent.includes('Sandbox fixture rejection')`, 'rejection survives rerender');
 
     const fatalPage = pageErrors.filter(e => /stored is not defined|ReferenceError|TypeError|SyntaxError/.test(String(e)));
     const fatalConsole = consoleErrors.filter(e => /stored is not defined|ReferenceError|TypeError|SyntaxError|Uncaught/.test(String(e)));

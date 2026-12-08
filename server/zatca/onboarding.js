@@ -300,7 +300,9 @@ async function submitCertificateRequest({ db, complianceSecretStore, environment
   const key = "onboarding_request_" + stage + "_" + environment;
   const stored = await complianceSecretStore.load();
   if (readOnboardingState(db, key)?.status === 'pending' || stored.onboarding_requests?.[key]?.status === 'pending') {
-    throw new OnboardingGatewayError('A previous authority request is unresolved',409);
+    throw new OnboardingGatewayError(stage==='compliance'
+      ?'يوجد طلب شهادة امتثال سابق لم تُحسم نتيجته. لم يُرسل طلب جديد إلى الهيئة'
+      :'A previous authority request is unresolved',409);
   }
   await recordOnboardingRequestState(db,complianceSecretStore,stage,environment,csrPem,requestId);
   try { return await send(); }
