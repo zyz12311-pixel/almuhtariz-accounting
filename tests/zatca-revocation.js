@@ -53,7 +53,8 @@ commonName = supplied
   const installedRoot = process.env.ZATCA_QA_INSTALL_ROOT;
   const provisioner = installedRoot ? path.join(installedRoot,'installer','provision-zatca-crl.mjs') :
     fileURLToPath(new URL('../installer/provision-zatca-crl.mjs', import.meta.url));
-  const provision = (file, expected = pinned) => spawnSync(process.execPath,
+  const provisionerNode = installedRoot ? path.join(installedRoot,'runtime','node.exe') : process.execPath;
+  const provision = (file, expected = pinned) => spawnSync(provisionerNode,
     [provisioner,'simulation',issuer,path.join(dir,file),expected], { encoding:'utf8', windowsHide:true, timeout:30000 });
   const now = Date.now();
   run('ca','-gencrl','-config','openssl.cnf','-crl_lastupdate',timestamp(now-120000),
@@ -76,7 +77,7 @@ commonName = supplied
     assert.equal(result.status,0,result.stderr);
     assert.deepEqual([fs.readFileSync(issuer),fs.readFileSync(crl)],before);
     assert.equal(await certificateRevocationState(unit,'simulation'),'valid');
-    console.log('PASS: the Windows installer upgrade preserves and reads the provisioned issuer and CRL');
+    console.log('PASS: Windows reinstall preserves and reads the provisioned issuer and CRL');
   }
 
   const useCrl = filename => { process.env.ZATCA_SIMULATION_CRL = path.join(dir,filename); };
@@ -86,6 +87,7 @@ commonName = supplied
   assert.equal(await certificateRevocationState(unit,'simulation'),'valid');
   assert.equal(await certificateRevocationState(unit,'production'),'unknown');
   assert.equal(await certificateRevocationState(expired,'simulation'),'expired');
+  console.log('PASS: the legacy environment-variable pair remains valid and an incomplete pair fails closed');
   console.log('PASS: issuer-signed offline CRL validates only the configured environment; expired leaf is blocked');
 
   run('ca','-gencrl','-config','openssl.cnf','-crl_lastupdate','200101000000Z','-crl_nextupdate','200102000000Z','-out','stale.pem');

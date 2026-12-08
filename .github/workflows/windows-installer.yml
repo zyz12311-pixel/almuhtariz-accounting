@@ -125,8 +125,8 @@ jobs:
           $env:ZATCA_OPENSSL = (Resolve-Path 'C:/Program Files/Git/usr/bin/openssl.exe').Path
           $env:ZATCA_QA_INSTALL_ROOT = $target
           $env:ZATCA_QA_REINSTALLER = (Resolve-Path $installer).Path
-          & "$target/runtime/node.exe" --no-warnings tests/zatca-revocation.js
-          if ($LASTEXITCODE -ne 0) { throw 'Installed CRL provisioning and upgrade smoke test failed' }
+          node --no-warnings tests/zatca-revocation.js
+          if ($LASTEXITCODE -ne 0) { throw 'Installed CRL provisioning and reinstall smoke test failed' }
           $env:PORT = '19300'
           $cp = "$env:ZATCA_XMLSEC_HELPER_DIR;$env:ZATCA_XMLSEC_CLASSPATH"
           '<root b="2" a="1"/>' | & $env:ZATCA_JAVA -cp $cp C14n11 subtree
