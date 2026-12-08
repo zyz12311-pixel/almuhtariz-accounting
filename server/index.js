@@ -47,7 +47,7 @@ import { loadEcdsaCertificate, loadEcdsaPrivateKey, decodeZatcaCertificate, comp
 import { signInvoiceXml, signInvoiceXmlWithKsp } from './zatca/signature.js';
 import { buildInvoiceXml, candidateHash, regulatoryCandidateHash } from './zatca/xml.js';
 import { createComplianceIssuance } from './zatca/issuance.js';
-import { createTransport, OnboardingGatewayError, requestOnboarding } from './zatca/transport.js';
+import { createTransport, OnboardingGatewayError, requestOnboarding, redactLogText } from './zatca/transport.js';
 import { extractZatcaQr } from './zatca/qr.js';
 import {
   requestComplianceCsid,
@@ -1362,6 +1362,7 @@ export function createApp({ dbFile, licensePath, tls, complianceIssuance = null,
     const complianceCredRequestID = credential?.requestID;
     const environment = onboardingEnvironment();
     let samples = [];
+    let checkAttempts = [];
     if (storedCreds?.issuer_id === profile.local_id && credential?.environment === environment && complianceCredRequestID) {
       const rawBatch = complianceValue(`compliance_batch_${complianceCredRequestID}_${environment}`);
       if (rawBatch) {
@@ -1370,6 +1371,12 @@ export function createApp({ dbFile, licensePath, tls, complianceIssuance = null,
           if (batch.environment === environment && batch.complianceRequestID === complianceCredRequestID && Array.isArray(batch.documents)) {
             samples = batch.documents.filter(doc => ['388:01','381:01','383:01','388:02','381:02','383:02'].includes(doc?.key) &&
               typeof doc.number === 'string' && doc.xml && doc.uuid && doc.invoiceHash).map(({key, number}) => ({key, number}));
+            const records = db.prepare(`SELECT value FROM compliance_state WHERE key GLOB 'onboarding_check_attempt_*'
+              AND json_valid(value) AND json_extract(value,'$.environment')=?
+              AND json_extract(value,'$.issuerId')=? AND json_extract(value,'$.requestID')=? ORDER BY rowid DESC`)
+              .all(environment, profile.local_id, complianceCredRequestID).map(row => JSON.parse(row.value));
+            checkAttempts = batch.documents.map(doc => records.find(a => a.key === doc.key &&
+              (!a.uuid || (a.uuid === doc.uuid && a.invoiceHash === doc.invoiceHash)))).filter(Boolean);
           }
         } catch { /* An unreadable batch cannot supply selectable samples. */ }
       }
@@ -1388,6 +1395,7 @@ export function createApp({ dbFile, licensePath, tls, complianceIssuance = null,
       requiredKeys: currentComplianceDocumentKeys(),
       checks,
       samples,
+      checkAttempts,
       compliance: complianceCsid ? (({csid,status,requested_at,environment})=>({csid,status,requested_at,environment}))(JSON.parse(complianceCsid)) : null,
       production: productionCsid ? (({csid,status,requested_at,environment})=>({csid,status,requested_at,environment}))(JSON.parse(productionCsid)) : null,
       certificate_configured: certStatus.has_certificate,
@@ -2220,18 +2228,20 @@ const environment = await getOnboardingEnvironment(db, releaseEnvironment);
 
       // Check each document - pass key for resume capability (loads pre-signed from saved batch)
       // Skip documents that already passed for the current compliance credential
-      const currentChecks = JSON.parse(complianceValue('onboarding_checks') || '{}');
       const storedCredentials = await complianceSecretStore.load();
       const complianceRequestID = storedCredentials.compliance_credential?.requestID;
       const environment = storedCredentials.compliance_credential?.environment;
       const requiresVerifiedEvidence = environment === 'simulation' || environment === 'production';
       const checkResults = [];
       for (const doc of samples.documents) {
-        const existing = currentChecks[doc.key];
+        const existing = JSON.parse(complianceValue('onboarding_checks') || '{}')[doc.key];
         const sameIdentity = existing?.passed
           && complianceRequestID
           && existing.requestID === complianceRequestID
-          && (!requiresVerifiedEvidence || (existing.environment === environment && existing.sdk?.invoiceHash === doc.invoiceHash))
+          && existing.environment === environment
+          && ['PASS', 'WARNING'].includes(existing.status)
+          && existing.sdk?.xmlSha256 === crypto.createHash('sha256').update(doc.xml).digest('base64')
+          && (!requiresVerifiedEvidence || existing.sdk?.invoiceHash === doc.invoiceHash)
           && typeof existing.invoiceHash === 'string' && existing.invoiceHash
           && existing.invoiceHash === doc.invoiceHash
           && typeof existing.uuid === 'string' && existing.uuid
@@ -2255,14 +2265,15 @@ const environment = await getOnboardingEnvironment(db, releaseEnvironment);
           ...testHooks,
         });
         checkResults.push({ key: doc.key, ...result });
+        if (!result.passed) break;
       }
 
-      const allPassed = checkResults.every(r => r.passed);
+      const allPassed = checkResults.length === samples.documents.length && checkResults.length > 0 && checkResults.every(r => r.passed);
 
       return {ok:true,message:'تم تشغيل فحوصات مستندات الامتثال الستة الرسمية',results: checkResults, allPassed, batchId: samples.batchId};
     } catch(error) {
       if(error instanceof HttpError)throw error;
-      throw new HttpError(500, error.message || 'فشل تشغيل فحوصات الامتثال');
+      throw new HttpError(422, redactLogText(error.message) || 'تعذر تجهيز فحوصات الامتثال');
     }
   }),{owner:true,external:true});
 
@@ -2283,10 +2294,10 @@ const environment = await getOnboardingEnvironment(db, releaseEnvironment);
         complianceSecretStore,
         releaseEnvironment
       });
-      return {ok:true,message:'تم إعادة فحص المستند',key: result.key, passed: result.passed};
+      return {ok:true,message:'تم إعادة فحص المستند',key: result.key, passed: result.passed, attempt: result.attempt};
     } catch(error) {
       if(error instanceof HttpError)throw error;
-      throw new HttpError(500, error.message || 'فشل إعادة فحص المستند');
+      throw new HttpError(422, redactLogText(error.message) || 'تعذر إعادة فحص المستند');
     }
   }),{owner:true,external:true});
 

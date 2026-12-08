@@ -5,6 +5,15 @@ const issuerKeyStateLabels={generated:'مولد ومحفوظ داخل DPAPI',mis
 const csidTypeLabels={compliance:'CSID الامتثال',production:'CSID الإنتاج'};
 const csidStatusLabels={active:'نشط',pending_csr:'في انتظار CSR',expired:'منتهي',revoked:'ملغى'};
 const acceptanceStatusLabels={passed:'مجتاز',pending:'قيد التنفيذ',failed:'فاشل',not_started:'لم يبدأ'};
+const checkStageLabels = {prepare:'تجهيز المستند', sdk:'التحقق المحلي بـ SDK', authority:'فحص الهيئة', save_result:'حفظ النتيجة'};
+const checkOutcomeLabels = {local_failed:'فشل محلي', authority_rejected:'رفض الهيئة', connection_failed:'تعذّر الاتصال', unknown:'نتيجة غير مؤكدة', in_progress:'لم تُحفظ نتيجة نهائية'};
+
+function complianceCheckMessage(attempt) {
+  if (!attempt) return 'فحوصات الامتثال غير مكتملة';
+  return [...new Set([attempt.key, checkStageLabels[attempt.stage], checkOutcomeLabels[attempt.outcome],
+    attempt.httpStatus && `HTTP ${attempt.httpStatus}`, attempt.errorCode, attempt.message,
+    ...(attempt.errors || []), ...(attempt.warnings || [])].filter(Boolean))].join(' · ');
+}
 const modeLabels={development:'تطوير',simulation:'محاكاة',production:'إنتاج',sandbox:'مطوّرون (Sandbox)'};
 const dateLabel=value=>value?new Date(value).toLocaleString('ar-SA-u-nu-latn'):'—';
 let lastComplianceRequestFailure;
@@ -721,7 +730,7 @@ export async function renderCompliance({api,shell,esc,loadSignal}){
         sampleResult.textContent='يجري فحص '+key;
         try{
           const result=await api('compliance/csid/check',{method:'POST',body:{key}});
-          if(result.passed)passed++;else failures.push(key);
+          if(result.passed)passed++;else { failures.push(complianceCheckMessage(result.attempt)); break; }
         }catch(error){failures.push(key+': '+error.message);break;}
       }
       await renderCompliance({api,shell,esc});
@@ -751,7 +760,7 @@ export async function renderCompliance({api,shell,esc,loadSignal}){
       if(!confirm('سيُفحص المستند ويُرسل إلى الهيئة في بيئة التسجيل المختارة. متابعة؟'))return;
       const outcome=await api('compliance/csid/check',{method:'POST',body});
       await renderCompliance({api,shell,esc});
-      document.querySelector('#compliance-csid-result').textContent=outcome.passed?'قبلت الهيئة مستند الامتثال':'لم يجتز المستند فحص الامتثال';
+      document.querySelector('#compliance-csid-result').textContent=outcome.passed?'قبلت الهيئة مستند الامتثال':complianceCheckMessage(outcome.attempt);
     }catch(error){result.textContent=error.message;}finally{if(checkSubmit.isConnected)checkSubmit.disabled=false;}
   };
 
@@ -853,10 +862,10 @@ export async function renderCompliance({api,shell,esc,loadSignal}){
           updateStep(8, 'اجتازت جميع فحوصات الامتثال المطلوبة ✓');
           startStep = 9;
         } else {
-          const failed = outcome.results.filter(r => !r.passed).map(r => r.document).join('، ');
-          updateStep(8, 'فشلت فحوصات: ' + failed, true);
+          const failed = outcome.results.find(r => !r.passed);
+          updateStep(8, complianceCheckMessage(failed?.attempt), true);
           setButtonState('#flow-cert-request', false, 'طلب شهادة الامتثال (CSID الامتثال)');
-          throw new Error('فحوصات الامتثال غير مكتملة: ' + failed);
+          throw new Error(complianceCheckMessage(failed?.attempt));
         }
       }
 
@@ -891,6 +900,24 @@ export async function renderCompliance({api,shell,esc,loadSignal}){
       window.__onboardingFlowRunning = false;
     }
   }
+
+  const resumeChecks = document.querySelector('#flow-checks-resume');
+  if (resumeChecks) resumeChecks.onclick = async () => {
+    const status = document.querySelector('#flow-step-8-status');
+    resumeChecks.disabled = true;
+    status.textContent = 'جاري استكمال فحوصات المستندات...';
+    try {
+      const outcome = await api('compliance/checks/run', {method:'POST', body:{}});
+      await renderCompliance({api,shell,esc});
+      const updatedStatus = document.querySelector('#flow-step-8-status');
+      if (updatedStatus) updatedStatus.textContent = outcome.allPassed ? 'اجتازت المستندات المطلوبة' :
+        complianceCheckMessage(outcome.results.find(result => !result.passed)?.attempt);
+    } catch (error) {
+      status.textContent = formatAuthorityError(error);
+    } finally {
+      resumeChecks.disabled = false;
+    }
+  };
 
   // Flow certificate request
   const flowCertRequest = document.querySelector('#flow-cert-request');
@@ -1345,12 +1372,15 @@ export async function renderCompliance({api,shell,esc,loadSignal}){
           actionHtml = `<p class="compliance-ok">CSID الامتثال نشط: <code>${esc(complianceCsid.csid)}</code> (انتهاء: ${esc(dateLabel(complianceCsid.expires_at))})</p><p id="flow-step-7-status" class="hint success">مكتمل</p>`;
         }
       } else if (step.id === 8) {
+        const outstandingChecks = (csid.checkAttempts || []).filter(attempt => attempt.outcome !== 'passed');
         actionHtml = `
           <div class="flow-action">
             <strong class="compliance-score">${acceptance.passed} / ${acceptance.total}</strong>
             <div class="table-scroll"><table><thead><tr><th>#</th><th>معيار القبول</th><th>النطاق</th><th>الحالة</th><th>الدليل</th></tr></thead><tbody>${acceptanceRows}</tbody></table></div>
             <p class="hint">الحالة الحالية ${acceptance.pending} بنداً قيد التنفيذ. لا يوجد زر لتسجيل نجاح يدوي؛ يجب ربط النتيجة باختبار فعلي وسجل دليل موثوق.</p>
-            <p id="flow-step-8-status" class="hint"></p>
+            ${outstandingChecks.length ? `<ul>${outstandingChecks.map(attempt => `<li>${esc(complianceCheckMessage(attempt))}</li>`).join('')}</ul>` : ''}
+            ${flowState.step === 8 ? '<button class="p" id="flow-checks-resume">استكمال فحص المستندات</button>' : ''}
+            <p id="flow-step-8-status" class="hint" role="status"></p>
           </div>`;
       } else if (step.id === 9) {
         const productionCsid = csid.production;

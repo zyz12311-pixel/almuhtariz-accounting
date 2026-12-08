@@ -1,6 +1,7 @@
 import crypto from 'node:crypto';
 import { DOMParser } from '@xmldom/xmldom';
-import { requestOnboarding, OnboardingGatewayError } from './transport.js';
+import { requestOnboarding, OnboardingGatewayError, redactLogText } from './transport.js';
+import { tx } from '../db.js';
 import { buildInvoiceXml, regulatoryCandidateHash } from '../zatca/xml.js';
 import { nowRiyadh } from '../lib.js';
 import { getSetting as readSetting, INIT_HASH } from '../core.js';
@@ -544,8 +545,43 @@ export async function generateComplianceSamples({ profile, db, complianceSecretS
   return { documents: signedDocuments, batchId, batchKey, resumed: false };
 }
 
-export async function checkComplianceDocument({ profile, xml, key, db, complianceSecretStore, releaseEnvironment, signWithOfficialSdk: customSignWithOfficialSdk, validateWithOfficialSdk: customValidateWithOfficialSdk }) {
+export async function checkComplianceDocument(options) {
+  const { db, key, profile } = options;
+  const storageKey = `onboarding_check_attempt_${crypto.randomUUID()}`;
+  const write = db.prepare('INSERT INTO compliance_state(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value');
+  const attempt = { key: /^(388|381|383):0[12]$/.test(key) ? key : null, issuerId: profile.local_id,
+    stage: 'prepare', outcome: 'in_progress', startedAt: new Date().toISOString() };
+  const secrets = [];
+  const safe = value => redactLogText(secrets.reduce((message, secret) => message.replaceAll(secret, '[REDACTED]'),
+    String(value ?? '')).replace(/<[^>]*>/g, ''));
+  const safeList = values => (Array.isArray(values) ? values : []).slice(0, 10)
+    .map(value => safe(typeof value === 'string' ? value : [value?.code, value?.message].filter(Boolean).join(': '))).filter(Boolean);
+  const persist = fields => {
+    const next = { ...attempt, ...fields, updatedAt: new Date().toISOString() };
+    write.run(storageKey, JSON.stringify(next));
+    return Object.assign(attempt, next);
+  };
+  persist();
+  try {
+    return await performComplianceDocumentCheck(options, { persist, write, secrets, safeList });
+  } catch (error) {
+    const details = error instanceof OnboardingGatewayError ? error.details : {};
+    const httpStatus = details.source !== 'transport' && Number.isInteger(error.httpStatus) ? error.httpStatus : attempt.httpStatus;
+    const outcome = details.source === 'transport' ? 'connection_failed' :
+      details.source === 'authority' && httpStatus >= 400 && httpStatus < 500 && httpStatus !== 408 ? 'authority_rejected' :
+      attempt.stage === 'authority' ? 'unknown' : 'local_failed';
+    const errorCode = details.zatcaErrorCode ?? details.errorCode ?? error.code;
+    persist({ outcome, httpStatus,
+      errorCode: typeof errorCode === 'string' && /^[A-Za-z][A-Za-z0-9_.-]{0,79}$/.test(errorCode) ? errorCode : null,
+      message: safe(details.zatcaErrorMessage || String(error.message || '').split(/\r?\n/, 1)[0]),
+      errors: safeList(details.zatcaValidationErrors), warnings: safeList(details.zatcaWarningMessages) });
+    return { key: attempt.key, passed: false, attempt };
+  }
+}
+
+async function performComplianceDocumentCheck({ profile, xml, key, db, complianceSecretStore, releaseEnvironment, signWithOfficialSdk: customSignWithOfficialSdk, validateWithOfficialSdk: customValidateWithOfficialSdk }, { persist, write, secrets, safeList }) {
   const environment = await getOnboardingEnvironment(db, releaseEnvironment);
+  persist({ environment });
   const signFn = customSignWithOfficialSdk || signWithOfficialSdk;
   const validateFn = customValidateWithOfficialSdk || validateWithOfficialSdk;
 
@@ -556,6 +592,9 @@ export async function checkComplianceDocument({ profile, xml, key, db, complianc
   if (stored.issuer_id !== profile.local_id || credentials?.environment !== environment) {
     throw new Error('بيانات الامتثال غير مطابقة');
   }
+  persist({ requestID: credentials.requestID });
+  if (!credentials.requestID || !credentials.binarySecurityToken || !credentials.secret) throw new Error('بيانات اعتماد الامتثال غير مكتملة');
+  secrets.push(credentials.binarySecurityToken, credentials.secret);
   const complianceCertificate = decodeZatcaCertificate(credentials.binarySecurityToken).pem;
 
   const hasOperatingCredential = Boolean(db.prepare("SELECT 1 FROM compliance_state WHERE key='csid_production'").get());
@@ -658,18 +697,20 @@ export async function checkComplianceDocument({ profile, xml, key, db, complianc
     throw new Error('تحقق من العينة السابقة أولاً لإثبات تسلسل البصمات');
   }
 
+  persist({ key: docKey, uuid, invoiceHash, stage: 'sdk' });
   const sdk = await validateFn(signed.xml, {
     operation: 'onboarding-check', expectedPih,
     certificatePem: complianceCertificate,
     collectInvoiceHash: requiresVerifiedEvidence,
   });
   const xmlSha256 = crypto.createHash('sha256').update(signed.xml,'utf8').digest('base64');
-  if (requiresVerifiedEvidence &&
-      (!sdk?.passed || sdk.xmlSha256 !== xmlSha256 || sdk.invoiceHash !== invoiceHash ||
-       (docKey.endsWith(':02') && !['QR','SIGNATURE'].every(name=>sdk.checks?.some(check=>check.check===name && check.result==='PASSED'))))) {
+  if (!sdk?.passed || sdk.xmlSha256 !== xmlSha256 || (requiresVerifiedEvidence &&
+      (sdk.invoiceHash !== invoiceHash ||
+       (docKey.endsWith(':02') && !['QR','SIGNATURE'].every(name=>sdk.checks?.some(check=>check.check===name && check.result==='PASSED')))))) {
     throw new Error('XML failed the official SDK hash, QR or signature evidence check');
   }
 
+  persist({ stage: 'authority' });
   const result = await requestOnboarding({
     environment,
     stage: 'check',
@@ -687,6 +728,13 @@ export async function checkComplianceDocument({ profile, xml, key, db, complianc
     Array.isArray(validation?.errorMessages) &&
     validation.errorMessages.length === 0 &&
     (docKey.endsWith(':01') ? result.clearanceStatus === 'CLEARED' : result.reportingStatus === 'REPORTED');
+  const rejected = ['ERROR', 'FAIL'].includes(validation?.status) ||
+    (Array.isArray(validation?.errorMessages) && validation.errorMessages.length > 0) ||
+    ['NOT_CLEARED', 'REJECTED'].includes(result.clearanceStatus) || ['NOT_REPORTED', 'REJECTED'].includes(result.reportingStatus);
+  const warnings = safeList(validation?.warningMessages);
+  const errors = safeList(validation?.errorMessages);
+  persist({ stage: 'save_result', httpStatus: result.httpStatus,
+    validationStatus: ['PASS', 'WARNING', 'ERROR', 'FAIL'].includes(validation?.status) ? validation.status : 'UNKNOWN', errors, warnings });
 
   if (checks[docKey]?.invoiceHash !== invoiceHash) {
     for (const later of order.slice(order.indexOf(docKey) + 1)) delete checks[later];
@@ -703,13 +751,17 @@ export async function checkComplianceDocument({ profile, xml, key, db, complianc
     sdk: sdk?.passed && sdk.xmlSha256 === xmlSha256 ? {
       xmlSha256, invoiceHash: sdk.invoiceHash, checks: sdk.checks, validatedAt: sdk.validatedAt, expectedPih,
     } : null,
-    warnings: Array.isArray(validation?.warningMessages) ? validation.warningMessages : [],
-    errors: Array.isArray(validation?.errorMessages) ? validation.errorMessages : [],
+    warnings,
+    errors,
   };
 
-  db.prepare("INSERT INTO compliance_state(key,value) VALUES('onboarding_checks',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value").run(JSON.stringify(checks));
+  const attempt = tx(db, () => {
+    if (passed || rejected) write.run('onboarding_checks', JSON.stringify(checks));
+    return persist({ stage: 'authority', outcome: passed ? 'passed' : rejected ? 'authority_rejected' : 'unknown',
+      message: passed ? null : errors[0] || (rejected ? 'رفضت الهيئة فحص المستند' : 'لم تتضمن استجابة الهيئة نتيجة مؤكدة لهذا المستند') });
+  });
 
-  return { key: docKey, passed, uuid, invoiceHash, checks };
+  return { key: docKey, passed, uuid, invoiceHash, attempt, ...(passed || rejected ? { checks } : {}) };
 }
 
 export async function requestProductionCsid({ profile, db, complianceSecretStore, releaseEnvironment, saveNewOnboardingCredential }) {

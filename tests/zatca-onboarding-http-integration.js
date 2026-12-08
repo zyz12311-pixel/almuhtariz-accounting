@@ -665,6 +665,52 @@ async function runIntegrationTest() {
       createCheckDocumentResponse(true, '381:02'),
       createCheckDocumentResponse(true, '383:02'),
     ];
+    if (testEnvironment === 'sandbox') {
+      const checksUrl = `${baseUrl}/api/compliance/checks/run`;
+      const currentBatch = () => db.prepare("SELECT value FROM compliance_state WHERE key GLOB 'compliance_batch_*_sandbox'").get()?.value;
+      const realValidate = globalThis.__ZATCA_TEST_VALIDATE__;
+      const runAttempt = async responses => {
+        setupMockFetch(responses);
+        try {
+          const response = await postJson(checksUrl, {});
+          assert.equal(response.status, 200);
+          assert.equal(response.data.allPassed, false);
+          return response.data.results;
+        } finally { restoreFetch(); }
+      };
+      globalThis.__ZATCA_TEST_VALIDATE__ = async () => { throw new Error('SDK fixture failure: XSD'); };
+      let local;
+      try { [local] = await runAttempt([]); } finally { globalThis.__ZATCA_TEST_VALIDATE__ = realValidate; }
+      assert.equal(local.key, '388:01');
+      assert.equal(local.attempt.outcome, 'local_failed');
+      assert.equal(local.attempt.stage, 'sdk');
+      assert.match(local.attempt.message, /SDK fixture failure: XSD/);
+      assert.equal(lastMockRequest, undefined);
+      const savedBatch = currentBatch();
+      assert.ok(savedBatch);
+      const [connection] = await runAttempt([]);
+      assert.equal(connection.attempt.outcome, 'connection_failed');
+      assert.equal(connection.attempt.httpStatus, undefined);
+      const [unknown] = await runAttempt([new Response('invalid json', {status: 200})]);
+      assert.equal(unknown.attempt.outcome, 'unknown');
+      assert.equal(unknown.attempt.httpStatus, 200);
+      const [rejected] = await runAttempt([new Response(JSON.stringify({errorCode:'BR-KSA-TEST',errorMessage:'Validation rejected'}), {status: 400})]);
+      assert.equal(rejected.attempt.outcome, 'authority_rejected');
+      assert.equal(rejected.attempt.httpStatus, 400);
+      assert.equal(rejected.attempt.errorCode, 'BR-KSA-TEST');
+      const persisted = await getJson(`${baseUrl}/api/compliance/csid`);
+      assert.equal(persisted.data.checkAttempts[0].message, 'Validation rejected');
+      assert.equal((await getJson(`${baseUrl}/api/compliance/acceptance`)).data.passed, 0);
+      const partial = await runAttempt([checkResponses.shift()]);
+      assert.equal(partial[0].passed, true);
+      assert.equal(partial[1].key, '381:01');
+      assert.equal(partial[1].attempt.outcome, 'connection_failed');
+      assert.equal(currentBatch(), savedBatch);
+      assert.deepEqual(csrRows.all().filter(row => row.key !== 'onboarding_checks'),
+        certifiedRows.filter(row => row.key !== 'onboarding_checks'));
+      assert.deepEqual(await complianceSecretStore.load(), certifiedCredentials);
+      console.log('PASS: Step 8 stores local, connection, unknown and authority errors, and keeps the same batch and credentials');
+    }
     setupMockFetch(checkResponses);
 
     res = await postJson(`${baseUrl}/api/compliance/checks/run`, {});
@@ -672,6 +718,7 @@ async function runIntegrationTest() {
     assert.equal(res.status, 200, `Expected 200, got ${res.status}: ${JSON.stringify(res.data)}`);
     assert.ok(res.data.allPassed, 'All 6 checks should pass');
     assert.equal(res.data.results.length, 6);
+    if (testEnvironment === 'sandbox') assert.equal(res.data.results[0].skipped, true);
     console.log('✓ All 6 compliance checks passed');
 
     // Step 6: Verify checks stored in onboarding_checks with correct requestID
@@ -692,6 +739,11 @@ async function runIntegrationTest() {
     assert.equal(status.status, 200);
     assert.ok(status.data.step >= 8);
     console.log('✓ Step advanced to 8 or higher (6 checks passed)');
+    if (process.env.AL_MUHTARIZ_TEST_STEP8_ONLY === '1') {
+      assert.equal(status.data.step, 9);
+      console.log('PASS: Step 8 completed and stopped before the operating certificate request');
+      return;
+    }
 
     // Step 8: Request production certificate - mock ZATCA response
     console.log('\n7. Requesting production certificate (mocking ZATCA)...');
