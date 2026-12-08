@@ -64,6 +64,7 @@ import {
   syncSqliteFromDpapi,
 } from './zatca/onboarding.js';
 import { getOfficialSdkRuntime, checkOfficialSdkConfiguration, signWithKsp } from './zatca/runtime-sdk.js';
+import { certificateRevocationState, requireCertificateRevocationEvidence } from './zatca/revocation.js';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const appVersion = JSON.parse(fs.readFileSync(path.join(here,'..','package.json'),'utf8').replace(/^\uFEFF/, '')).version;
@@ -212,6 +213,7 @@ export function createApp({ dbFile, licensePath, tls, complianceIssuance = null,
       }
       const credentials = await complianceSecretStore.load();
       const certificatePem = credentials.certificate_pem;
+      const environment = getSetting(db,'compliance').mode;
       
       let signed;
       if (credentials.key_id) {
@@ -220,6 +222,7 @@ export function createApp({ dbFile, licensePath, tls, complianceIssuance = null,
           invoiceXml,
           keyName: credentials.key_id,
           certificatePem,
+          environment,
         });
       } else if (credentials.private_key_pem && getSetting(db,'compliance').mode !== 'production') {
         // Software signing is reserved for non-production environments.
@@ -228,6 +231,7 @@ export function createApp({ dbFile, licensePath, tls, complianceIssuance = null,
           invoiceXml,
           privateKeyPem: credentials.private_key_pem,
           certificatePem,
+          environment,
         });
       } else {
         throw new HttpError(409, 'مفتاح التوقيع غير متاح');
@@ -277,7 +281,9 @@ export function createApp({ dbFile, licensePath, tls, complianceIssuance = null,
         try { await assertProductionKey(active); } catch (error) { return {state:'unknown',expiresAt:null,message:error.message}; }
       }
       if(credentials?.environment!==getSetting(db,'compliance').mode||!credentials?.binarySecurityToken||!credentials?.secret)return {state:'missing',expiresAt:null,message:'شهادة التشغيل المطابقة للبيئة غير مهيأة'};
-      return { state: 'valid', expiresAt: stored.certificate_expires_at, message: 'الشهادة والمفتاح مهيأان محلياً' };
+      const state = await certificateRevocationState(active.certificate_pem, credentials.environment);
+      return { state, expiresAt: stored.certificate_expires_at,
+        ...(state === 'unknown' ? { message: 'تعذر إثبات حالة الشهادة بقائمة إلغاء موقعة وسارية' } : {}) };
     };
     complianceIssuanceInstance = createComplianceIssuance({ signer, validateXml, transport, certificateStatus });
   }
@@ -493,6 +499,9 @@ export function createApp({ dbFile, licensePath, tls, complianceIssuance = null,
     const credentials = await complianceSecretStore.load();
     if(credentials.certificate_revoked||unresolvedRenewal.has(credentials.renewal?.status))throw new HttpError(409,'الاعتماد موقوف محلياً أو قيد التجديد');
     const certificatePem = credentials.certificate_pem;
+    const certificateEnvironment = credentials.production_credential?.environment ||
+      credentials.compliance_credential?.environment || getSetting(db,'compliance').mode;
+    await requireCertificateRevocationEvidence(certificatePem, certificateEnvironment);
 
     // بناء XML المرشح من بيانات الفاتورة
     const company = getSetting(db, 'company');

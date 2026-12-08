@@ -184,6 +184,7 @@ public final class VerifyXades {
 
     List<String> referenceResults = new ArrayList<>();
     boolean referencesValid = true;
+    byte[] invoiceDigest = null;
 
     NodeList references = signedInfoElement.getElementsByTagNameNS(DS, "Reference");
     for (int i = 0; i < references.getLength(); i++) {
@@ -196,6 +197,7 @@ public final class VerifyXades {
       byte[] calculatedDigest;
       if ("".equals(uri)) {
         calculatedDigest = canonicalizeInvoiceAndHash(document);
+        invoiceDigest = calculatedDigest;
       } else if ("#xadesSignedProperties".equals(uri)) {
         calculatedDigest = canonicalizeSignedPropertiesFromDocument(document);
       } else {
@@ -210,7 +212,22 @@ public final class VerifyXades {
     }
 
     boolean valid = signatureValueValid && referencesValid;
+    // Report the SDK convention separately. This result cannot satisfy strict SignedInfo verification.
+    boolean invoiceDigestSignatureValid = false;
+    boolean hashedInvoiceDigestSignatureValid = false;
+    if (invoiceDigest != null) {
+      Signature digestVerifier = Signature.getInstance("NONEwithECDSA", "BC");
+      digestVerifier.initVerify(certificate.getPublicKey());
+      digestVerifier.update(invoiceDigest);
+      invoiceDigestSignatureValid = digestVerifier.verify(signatureBytes);
+      Signature hashedDigestVerifier = Signature.getInstance("SHA256withECDSA", "BC");
+      hashedDigestVerifier.initVerify(certificate.getPublicKey());
+      hashedDigestVerifier.update(invoiceDigest);
+      hashedInvoiceDigestSignatureValid = hashedDigestVerifier.verify(signatureBytes);
+    }
     System.out.println("{\"signatureValueValid\":" + signatureValueValid +
+        ",\"invoiceDigestSignatureValid\":" + invoiceDigestSignatureValid +
+        ",\"hashedInvoiceDigestSignatureValid\":" + hashedInvoiceDigestSignatureValid +
         ",\"signedInfoCanonicalSha256\":\"" + Base64.getEncoder().encodeToString(signedInfoCanonicalSha256) + "\"" +
         ",\"referencesValid\":" + referencesValid + ",\"references\":[" +
         String.join(",", referenceResults) + "],\"valid\":" + valid + "}");

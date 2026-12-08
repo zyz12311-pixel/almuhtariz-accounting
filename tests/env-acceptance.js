@@ -85,7 +85,7 @@ async function run() {
   // 6. QR generate + decode
   try {
     const qr = await import('../server/zatca/qr.js');
-    const code = qr.buildZatcaQr({ sellerName: 's', vatNumber: '300000000000003', timestamp: '2026-12-04T10:00:00Z', total: '100.00', vat: '15.00', invoiceHash: 'H', signatureValue: 'S', publicKey: Buffer.from('PUBKEY', 'utf8'), certificateSignature: Buffer.from('CERTSIG', 'utf8') });
+    const code = qr.buildZatcaQr({ sellerName: 's', vatNumber: '300000000000003', timestamp: '2026-12-04T10:00:00Z', total: '100.00', vat: '15.00', invoiceHash: crypto.createHash('sha256').update('H').digest('base64'), signatureValue: 'S', publicKey: Buffer.from('PUBKEY', 'utf8'), certificateSignature: Buffer.from('CERTSIG', 'utf8') });
     const back = qr.extractZatcaQr ? 'has-decode' : 'no-decode';
     rec('QR generate + decode', typeof code === 'string' && code.length > 0, back + ' len=' + code.length);
   } catch (e) { rec('QR generate + decode', false, e.message); }

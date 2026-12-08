@@ -64,8 +64,15 @@ export function buildZatcaQr({
     binaryBytes(publicKey, 'Public key'),
     binaryBytes(certificateSignature, 'Certificate signature'),
   ];
-  return Buffer.concat(values.flatMap((value, index) => [
+  // SDK 3.4.8 encodes the 32-byte digest as its canonical 44-character Base64 text in Tag 6.
+  const digest = Buffer.from(invoiceHash, 'base64');
+  if (digest.length !== 32 || digest.toString('base64') !== invoiceHash) {
+    throw new TypeError('QR invoice hash must be a canonical Base64 SHA-256 digest');
+  }
+  const qr = Buffer.concat(values.flatMap((value, index) => [
     Buffer.from([index + 1, value.length]),
     value,
   ])).toString('base64');
+  if (qr.length > 700) throw new RangeError('ZATCA QR exceeds the 700 Base64 character limit');
+  return qr;
 }

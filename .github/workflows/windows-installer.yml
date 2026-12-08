@@ -1,7 +1,7 @@
 name: Windows installer
 on:
   push:
-    branches: [main, fix/compliance-lifecycle-main]
+    branches: [main, fix/compliance-lifecycle-main, fix/zatca-production-lifecycle]
   pull_request:
     branches: [main]
   workflow_dispatch:
@@ -105,6 +105,7 @@ jobs:
           $p = Start-Process $installer -ArgumentList $arguments -Wait -PassThru -WindowStyle Hidden
           if ($p.ExitCode -ne 0) { throw "Installer exit $($p.ExitCode)" }
           if (!(Test-Path "$target/installer/provision-official-sdk.ps1")) { throw 'Missing installed SDK provisioner' }
+          if (!(Test-Path "$target/installer/provision-zatca-crl.mjs") -or !(Test-Path "$target/server/zatca/java/build/CheckCrl.class")) { throw 'Missing installed CRL provisioner or verifier' }
           $sourceCompliance = (Get-FileHash -Algorithm SHA256 -LiteralPath 'web/compliance.js').Hash
           $installedCompliance = (Get-FileHash -Algorithm SHA256 -LiteralPath "$target/web/compliance.js").Hash
           if ($sourceCompliance -ne $installedCompliance) { throw 'Installed compliance UI differs from the source revision' }
@@ -121,6 +122,11 @@ jobs:
           $env:ZATCA_JAVA = "$target/runtime/java/bin/java.exe"
           $env:ZATCA_XMLSEC_HELPER_DIR = "$target/server/zatca/java/build"
           $env:ZATCA_XMLSEC_CLASSPATH = (Get-ChildItem "$target/tools/zatca-lib" -Filter '*.jar').FullName -join ';'
+          $env:ZATCA_OPENSSL = (Resolve-Path 'C:/Program Files/Git/usr/bin/openssl.exe').Path
+          $env:ZATCA_QA_INSTALL_ROOT = $target
+          $env:ZATCA_QA_REINSTALLER = (Resolve-Path $installer).Path
+          node --no-warnings tests/zatca-revocation.js
+          if ($LASTEXITCODE -ne 0) { throw 'Installed CRL provisioning and reinstall smoke test failed' }
           $env:PORT = '19300'
           $cp = "$env:ZATCA_XMLSEC_HELPER_DIR;$env:ZATCA_XMLSEC_CLASSPATH"
           '<root b="2" a="1"/>' | & $env:ZATCA_JAVA -cp $cp C14n11 subtree

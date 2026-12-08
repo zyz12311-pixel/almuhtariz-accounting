@@ -1,6 +1,7 @@
 import {trackingInput} from './tracking.js';
 import crypto from 'node:crypto';
 import { createInvoice } from './core.js';
+import { assertSupported } from './compliance.js';
 import { tx } from './db.js';
 import {scaledInteger} from './money.js';
 import {nowRiyadh} from './lib.js';
@@ -116,6 +117,7 @@ export function canonicalPosSale(db,user,body) {
 }
 
 export function createPosSale(db,user,body) {
+ assertSupported(body);
  const key=body.request_id;if(typeof key!=='string'||!/^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(key))throw Error('معرّف طلب البيع مطلوب');
  const request={pos_id:Number(body.pos_id),party_id:Number(body.party_id)||null,payment:body.payment||'cash',supply_date:body.supply_date||null,lines:Array.isArray(body.lines)?body.lines.map(l=>{
   const tracking=trackingInput(l.tracking),scaleCode=normalizeBarcode(l.scale_code),{discount,override}=priceTerms(l);

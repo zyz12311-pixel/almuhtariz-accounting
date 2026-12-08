@@ -468,6 +468,7 @@ export const remainingQty = (db, invId) => db.prepare(`
 
 // إشعار دائن كامل أو جزئي. body.lines = [{line_no, qty}] وإن غابت فالمتبقي كله.
 export const createCreditNote = (db, user, origId, b) => tx(db, () => {
+  assertSupported(b);
   const o = db.prepare('SELECT * FROM invoices WHERE id=?').get(origId);
   const isStandard = o?.invoice_kind === 'standard';
   const validOriginal = isStandard 
