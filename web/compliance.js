@@ -95,6 +95,11 @@ export async function renderCompliance({api,shell,esc,loadSignal}){
 
   ${flowState.warnings.length?`<section class="compliance-alert" role="status">${flowState.warnings.map(w=>'<p>'+esc(w)+'</p>').join('')}</section>`:''}
   ${flowState.errors.length?`<section class="compliance-alert" role="status" style="background:#fdeaea;border-color:#e53935;color:#c62828;"><strong>متطلبات معلقة</strong>${flowState.errors.map(e=>'<p>'+esc(e)+'</p>').join('')}</section>`:''}
+  ${issuer?`<section class="card"><h2>إدارة دورة الربط</h2>
+    <p>تحديث التطبيق يحفظ البيانات وحالة الربط. تجديد الشهادة يحفظ هوية الوحدة وسلسلة ICV وPIH. إعادة الربط تمسح بيانات دورة التسجيل المحلية وتبقي الفواتير والقيود.</p>
+    <button type="button" id="compliance-reinitialize">إعادة الربط من البداية</button>
+    <p id="compliance-reinitialize-result" role="status"></p>
+  </section>`:''}
   ${productionAlert}
 
   <section class="flow-progress" aria-label="تقدم مسار الربط">
@@ -513,6 +518,39 @@ export async function renderCompliance({api,shell,esc,loadSignal}){
       result.textContent = error.message;
       result.className = 'hint error';
       flowCsrDelete.disabled = false;
+    }
+  };
+
+  const reinitialize=document.querySelector('#compliance-reinitialize');
+  if(reinitialize)reinitialize.onclick=async()=>{
+    if(!window.confirm('ستُحذف بيانات دورة الربط المحلية، بما فيها المفتاح وCSR والشهادات ونتائج الامتثال. ستبقى الفواتير والقيود، ولن يُرسل طلب إلغاء إلى الهيئة. هل تريد المتابعة؟'))return;
+    const result=document.querySelector('#compliance-reinitialize-result');
+    reinitialize.disabled=true;
+    result.textContent='جارٍ إعادة تهيئة دورة الربط…';
+    let outcome;
+    try{
+      outcome=await api('compliance/issuer/reinitialize',{method:'POST',body:{confirm:true}});
+      if(outcome.sandboxClosureRequired){
+        if(!window.confirm('تعذر استرداد استجابة Sandbox القديمة. هل تؤكد إنهاء دورة الاختبار وأرشفة أدلتها محلياً، ثم العودة إلى الخطوة الأولى؟')){
+          result.textContent='بقيت دورة الاختبار وأدلتها كما هي.';
+          reinitialize.disabled=false;
+          return;
+        }
+        outcome=await api('compliance/issuer/reinitialize',{method:'POST',body:{confirm:true,closeSandbox:true}});
+      }
+    }catch(error){
+      result.textContent=error.message;
+      reinitialize.disabled=false;
+      return;
+    }
+    try{
+      await renderCompliance({api,shell,esc});
+      document.querySelector('#compliance-reinitialize-result').textContent=outcome.recovered
+        ?'تم استرداد الاستجابة المحفوظة. راجع حالة الربط الحالية.'
+        :outcome.sandboxArchived?'أُرشفت أدلة دورة Sandbox. ابدأ دورة الربط الجديدة من الخطوة الأولى.'
+        :'تمت إعادة التهيئة. ابدأ من الخطوة الأولى بحفظ بيئة التسجيل.';
+    }catch{
+      result.textContent='أعد فتح صفحة الربط لعرض الحالة المحدّثة.';
     }
   };
 

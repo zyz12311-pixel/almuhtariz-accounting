@@ -64,6 +64,17 @@ export function createWindowsDpapiStore(filePath) {
   if (typeof filePath !== 'string' || !path.isAbsolute(filePath)) throw new TypeError('مسار مخزن DPAPI يجب أن يكون مطلقاً');
 
   return {
+    async loadSandboxOnboardingArchive(id) {
+      if(!/^[a-f0-9-]{36}$/i.test(id))throw new Error('Invalid Sandbox archive ID');
+      const archive=path.join(path.dirname(filePath),'onboarding-archive',`${id}.dpapi`);
+      return createWindowsDpapiStore(archive).load();
+    },
+    async archiveSandboxOnboarding(evidence) {
+      const id = randomUUID();
+      const archive = path.join(path.dirname(filePath), 'onboarding-archive', `${id}.dpapi`);
+      await createWindowsDpapiStore(archive).save(evidence);
+      return id;
+    },
     has() {
       return existsSync(filePath);
     },

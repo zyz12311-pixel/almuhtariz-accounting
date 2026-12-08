@@ -157,8 +157,9 @@ export function createApp({ dbFile, licensePath, tls, complianceIssuance = null,
 
   // Phase 3: Startup onboarding recovery detection (after issuerProfile is defined)
   let onboardingRecovery = null;
-  if (complianceSecretStore && complianceSecretStore.has()) {
-    (async () => {
+  let startupOnboardingRecovery;
+  if (complianceSecretStore?.has() && !complianceValue('issuer_reset_pending')) {
+    startupOnboardingRecovery=(async () => {
       try {
         const profile = issuerProfile();
         if (profile) {
@@ -264,7 +265,7 @@ export function createApp({ dbFile, licensePath, tls, complianceIssuance = null,
       const profile=issuerProfile();
       const stored=await complianceSecretStore.load();
       const credentials=stored.production_credential;
-      if(stored.certificate_revoked||unresolvedRenewal.has(stored.renewal?.status)||!profile?.company_vat_matches||stored.issuer_id!==profile.local_id||!['simulation','production','sandbox'].includes(environment)||credentials?.environment!==environment||!credentials.binarySecurityToken||!credentials.secret){
+      if(complianceValue('issuer_reset_pending')||stored.certificate_revoked||unresolvedRenewal.has(stored.renewal?.status)||!profile?.company_vat_matches||stored.issuer_id!==profile.local_id||!['simulation','production','sandbox'].includes(environment)||credentials?.environment!==environment||!credentials.binarySecurityToken||!credentials.secret){
         return {state:'blocked',reason:'شهادة التشغيل وبيانات المصادقة المطابقة للبيئة غير مهيأة'};
       }
       return createTransport({environment,binarySecurityToken:credentials.binarySecurityToken,secret:credentials.secret}).submit(request);
@@ -282,6 +283,7 @@ export function createApp({ dbFile, licensePath, tls, complianceIssuance = null,
       }
       if(credentials?.environment!==getSetting(db,'compliance').mode||!credentials?.binarySecurityToken||!credentials?.secret)return {state:'missing',expiresAt:null,message:'شهادة التشغيل المطابقة للبيئة غير مهيأة'};
       const state = await certificateRevocationState(active.certificate_pem, credentials.environment);
+      if(complianceValue('issuer_reset_pending'))return {state:'missing',expiresAt:null,message:'إعادة الربط قيد التنفيذ'};
       return { state, expiresAt: stored.certificate_expires_at,
         ...(state === 'unknown' ? { message: 'تعذر إثبات حالة الشهادة بقائمة إلغاء موقعة وسارية' } : {}) };
     };
@@ -1085,15 +1087,15 @@ export function createApp({ dbFile, licensePath, tls, complianceIssuance = null,
     appendAudit(db,{actor:user.id,event:'compliance.issuer_key_generated',entity_type:'issuer_key',entity_id:profile.local_id,details:{fingerprint:result.fingerprint,algorithm:result.algorithm}});
     return result;
   }
-  route('POST','/api/compliance/issuer/key/generate',async({user})=>({
+  route('POST','/api/compliance/issuer/key/generate',({user})=>onboardingExclusive(async()=>({
     generated:true,...await generateIssuerKey(user),
-  }),{owner:true,external:true});
+  }),{allowDevelopment:true}),{owner:true,external:true});
   route('GET','/api/compliance/certificate',async()=>{
     const profile=issuerProfile(),stored=await storedCredentialState(profile?.local_id);
     const configured=stored.issuer_matches&&stored.has_certificate;
     return {configured,has_certificate:configured,migration_required:legacyComplianceCredentialsExist(),revoked:stored.revoked,revocation_type:stored.revocation_type,revoked_at:stored.revoked_at};
   },{owner:true});
-  route('PUT','/api/compliance/certificate',async({body,user})=>{
+  route('PUT','/api/compliance/certificate',({body,user})=>onboardingExclusive(async()=>{
     if(user.role!=='owner')throw new HttpError(403,'للاللمك');
     const profile=issuerProfile();
     if(!profile)throw new HttpError(409,'أنشئ ملف وحدة الإصدار المحلي قبل حفظ بيانات اعتمادها');
@@ -1126,8 +1128,8 @@ export function createApp({ dbFile, licensePath, tls, complianceIssuance = null,
     }
     await complianceSecretStore.save({...stored,certificate_pem:pem});
     return {ok:true,configured:true};
-  },{owner:true,external:true});
-route('POST','/api/compliance/certificate/migrate',async()=>{
+  },{allowDevelopment:true}),{owner:true,external:true});
+  route('POST','/api/compliance/certificate/migrate',()=>onboardingExclusive(async()=>{
     if(!complianceSecretStore)throw new HttpError(503,'مخزن أسرار Windows DPAPI غير مهيأ؛ لم تُنقل بيانات الاعتماد القديمة');
     const profile=issuerProfile();
     if(!profile)throw new HttpError(409,'أنشئ ملف وحدة الإصدار المحلي قبل ترحيل بيانات اعتمادها');
@@ -1143,22 +1145,23 @@ route('POST','/api/compliance/certificate/migrate',async()=>{
     }else await complianceSecretStore.save(migratedCredentials);
     tx(db,()=>setSetting(db,'compliance',{mode:settings.mode}));
     return {migrated:true,configured:true};
-  },{owner:true,external:true});
+  },{allowDevelopment:true}),{owner:true,external:true});
 
   // Onboarding credentials remain in the issuer-bound DPAPI store.
   const fixedOnboardingEnvironment=['simulation','production','sandbox'].includes(releaseEnvironment)?releaseEnvironment:null;
   const onboardingEnvironment=()=>fixedOnboardingEnvironment||complianceValue('onboarding_environment')||'simulation';
   async function acceptanceForCurrentIssuer(){
     const profile=issuerProfile();
-    const stored=profile && await complianceSecretStore?.load();
+    const stored=profile&&complianceSecretStore?.has()?await complianceSecretStore.load():null;
     const credential=stored?.issuer_id===profile?.local_id ? stored?.compliance_credential : null;
     return complianceAcceptance({ db, credential, environment:onboardingEnvironment() });
   }
   const onboardingKey=path.resolve(dbFile);
   const onboardingBusy=()=>onboardingOperations.has(onboardingKey);
-  async function onboardingExclusive(fn){
-    if(releaseEnvironment==='development')throw new HttpError(409,'الربط متاح في بيئة المحاكاة أو الإنتاج أو مطوّرون (Sandbox)');
+  async function onboardingExclusive(fn,{reinitialize=false,allowDevelopment=false}={}){
+    if(!allowDevelopment&&releaseEnvironment==='development')throw new HttpError(409,'الربط متاح في بيئة المحاكاة أو الإنتاج أو مطوّرون (Sandbox)');
     if(onboardingBusy())throw new HttpError(409,'يوجد طلب ربط قيد التنفيذ');
+    if(!reinitialize&&complianceValue('issuer_reset_pending'))throw new HttpError(409,'أكمل إعادة الربط المعلقة أولاً');
     onboardingOperations.add(onboardingKey);try{return await fn();}finally{onboardingOperations.delete(onboardingKey);}
   }
   const sandboxCertificateMismatch='أعادت Sandbox شهادة تشغيل بمفتاح عام مختلف عن مفتاح الوحدة. رفض المحترز حفظها.';
@@ -1354,7 +1357,7 @@ route('POST','/api/compliance/certificate/migrate',async()=>{
     const complianceCsid = db.prepare("SELECT value FROM compliance_state WHERE key='csid_compliance'").get()?.value;
     const productionCsid = db.prepare("SELECT value FROM compliance_state WHERE key='csid_production'").get()?.value;
     const certStatus = await storedCredentialState(profile.local_id);
-    const storedCreds = await complianceSecretStore?.load();
+    const storedCreds = complianceSecretStore?.has()?await complianceSecretStore.load():null;
     const credential = storedCreds?.compliance_credential;
     const complianceCredRequestID = credential?.requestID;
     const environment = onboardingEnvironment();
@@ -1500,24 +1503,140 @@ route('POST','/api/compliance/certificate/migrate',async()=>{
 
   route('POST','/api/compliance/issuer/reinitialize',({body,user})=>onboardingExclusive(async()=>{
     if(body.confirm!==true)throw new HttpError(400,'يلزم تأكيد إعادة تهيئة الاعتماد');
-    const {profile,stored}=await lifecycleCredential();
-    if(!stored.certificate_revoked&&!complianceValue('issuer_reset_pending'))throw new HttpError(409,'أوقف الاعتماد محلياً قبل إعادة التهيئة');
-    tx(db,()=>{
+    await startupOnboardingRecovery;
+    if(!complianceSecretStore)throw new HttpError(503,'مخزن اعتماد الوحدة غير متاح');
+    const profile=issuerProfile();
+    if(!profile)throw new HttpError(409,'ملف وحدة الإصدار غير موجود');
+    const stored=complianceSecretStore.has()?await complianceSecretStore.load():null;
+    if(stored&&stored.issuer_id!==profile.local_id)throw new HttpError(409,'مخزن الاعتماد لا يطابق الوحدة');
+    const requestRows=db.prepare("SELECT key,value FROM compliance_state WHERE key GLOB 'onboarding_request_*'").all();
+    const isUnsettled=request=>!['resolved','failed'].includes(request?.status);
+    const parseResetState=value=>{
+      try{return JSON.parse(value);}catch{throw new HttpError(409,'تعذر التحقق من سجلات الربط القديمة. يلزم مراجعتها قبل إعادة الربط');}
+    };
+    const requests=[...requestRows.map(({key,value})=>[key,parseResetState(value)]),...Object.entries(stored?.onboarding_requests||{})];
+    const csid=complianceValue('csid_production');
+    const savedOperatingCsid=csid?parseResetState(csid):null;
+    const hasProductionCredential=credential=>credential&&!['simulation','sandbox'].includes(credential.environment);
+    // A local stop does not establish that a production certificate was retired at ZATCA.
+    if((csid&&(!savedOperatingCsid||hasProductionCredential(savedOperatingCsid)))||hasProductionCredential(stored?.production_credential)||
+      hasProductionCredential(stored?.production_raw_response)||hasProductionCredential(stored?.renewal_raw_response)||
+      (stored?.certificate_pem&&!stored.production_credential&&!stored.compliance_credential)||
+      legacyComplianceCredentials().certificatePem){
+      throw new HttpError(409,'يوجد اعتماد تشغيلي إنتاجي أو اعتماد لا يمكن تحديد بيئته. يلزم تسويته رسمياً قبل إعادة الربط');
+    }
+    const pendingReset=complianceValue('issuer_reset_pending');
+    const previousClosure=pendingReset.startsWith('{')?parseResetState(pendingReset):null;
+    const sandboxRequest='onboarding_request_production_sandbox';
+    const raw=stored?.production_raw_response;
+    const compliance=stored?.compliance_credential;
+    const pendingRequests=requests.filter(([,request])=>isUnsettled(request));
+    const hasOtherResponses=(stored?.compliance_raw_response&&!compliance)||
+      (stored?.renewal_raw_response&&stored.renewal?.status!=='completed');
+    const sandboxOnly=onboardingEnvironment()==='sandbox'&&
+      ['development','sandbox'].includes(getSetting(db,'compliance').mode)&&!csid&&!stored?.production_credential&&
+      !stored?.renewal_raw_response&&!stored?.renewal&&
+      requests.every(([key,request])=>(key.endsWith('_sandbox')&&(!request?.environment||request.environment==='sandbox'))||
+        (key.endsWith('_simulation')&&request?.status==='failed'&&(!request.environment||request.environment==='simulation')));
+    const matchesSandboxRequest=(key,request,requestId)=>key===sandboxRequest&&request?.status==='pending'&&
+      request.stage==='production'&&request.environment==='sandbox'&&String(request.requestId)===String(requestId);
+    let closure=previousClosure;
+    let sandboxEvidence;
+    if(closure){
+      let archive;
+      try{archive=await complianceSecretStore.loadSandboxOnboardingArchive?.(closure.archiveId);}catch{}
+      if(!sandboxOnly||hasOtherResponses||closure.issuerId!==profile.local_id||archive?.environment!=='sandbox'||
+        archive.issuerId!==closure.issuerId||String(archive.response?.requestID)!==String(closure.requestId)||
+        !pendingRequests.every(([key,request])=>matchesSandboxRequest(key,request,closure.requestId))||
+        (raw&&(raw.environment!=='sandbox'||String(raw.requestID)!==String(closure.requestId)))){
+        throw new HttpError(409,'تعذر مطابقة أرشيف دورة Sandbox مع بيانات الربط الحالية');
+      }
+    }else if(sandboxOnly&&raw?.environment==='sandbox'&&raw.requestID&&compliance?.environment==='sandbox'&&!hasOtherResponses&&
+      pendingRequests.length===2&&pendingRequests.every(([key,request])=>matchesSandboxRequest(key,request,raw.requestID))){
+      let recoveryError;
+      try{
+        await handleUnknownOnboardingResult({
+          profile,db,complianceSecretStore,releaseEnvironment,saveNewOnboardingCredential,stage:'production',environment:'sandbox',
+        });
+        return {recovered:true};
+      }catch(error){recoveryError=error;}
+      const localCsid=parseResetState(complianceValue('csid_compliance')||'null');
+      const legacyUnbound=raw.issuerId==null&&raw.vat==null&&raw.csrFingerprint==null&&raw.complianceRequestId==null;
+      if(recoveryError instanceof OnboardingGatewayError&&recoveryError.status===409&&legacyUnbound&&
+        profile.company_vat_matches&&localCsid?.environment==='sandbox'&&String(localCsid.csid)===String(compliance.requestID)){
+        const returned=decodeZatcaCertificate(raw.binarySecurityToken).certificate;
+        const installed=loadEcdsaCertificate(stored.certificate_pem);
+        const complianceCertificate=decodeZatcaCertificate(compliance.binarySecurityToken).certificate;
+        if(installed.fingerprint256===complianceCertificate.fingerprint256&&!await matchesOnboardingKey(stored,returned)){
+          if(!complianceSecretStore.archiveSandboxOnboarding)throw new HttpError(503,'أرشيف DPAPI غير متاح');
+          if(body.closeSandbox!==true)return {sandboxClosureRequired:true};
+          sandboxEvidence={
+            environment:'sandbox',issuerId:profile.local_id,closedAt:new Date().toISOString(),actorId:user.id,
+            reason:'legacy_response_unbound_and_certificate_key_mismatch',
+            response:{requestID:raw.requestID,environment:raw.environment,binarySecurityToken:raw.binarySecurityToken,received_at:raw.received_at},
+            request:stored.onboarding_requests[sandboxRequest],complianceCsid:localCsid,
+            complianceCertificate:complianceCertificate.toString(),
+            state:db.prepare(`SELECT key,value FROM compliance_state
+              WHERE key IN ('csr_pem','csr_fingerprint','csr_config','onboarding_checks')
+              OR key GLOB 'onboarding_request_*_sandbox' OR key GLOB 'compliance_batch_*_sandbox'
+              OR key GLOB 'acceptance_evidence_*_sandbox'`).all(),
+          };
+        }
+      }
+    }
+    if(!closure&&!sandboxEvidence){
+      if(pendingRequests.length||unresolvedRenewal.has(stored?.renewal?.status)){
+        throw new HttpError(409,'يوجد طلب شهادة غير محسوم. سوِّ نتيجة الطلب عبر بوابة فاتورة قبل إعادة الربط');
+      }
+      if(hasOtherResponses||(raw&&!stored?.production_credential)){
+        throw new HttpError(409,'توجد استجابة شهادة لم تُسترد بعد. استردها وسوِّ الطلب قبل إعادة الربط');
+      }
+      if(body.closeSandbox===true)throw new HttpError(409,'لا توجد دورة Sandbox مطابقة للتأكيد');
+    }
+    const requireEmptyQueue=()=>{
       if(db.prepare("SELECT 1 FROM regulatory_queue q JOIN invoices i ON i.id=q.invoice_id WHERE i.environment<>'development' AND q.state IN ('ready','sending','retry','blocked') LIMIT 1").get()){
         throw new HttpError(409,'توجد مستندات تنظيمية معلقة؛ بقيت السجلات والاعتماد محفوظة');
       }
-      db.prepare("INSERT OR REPLACE INTO compliance_state(key,value) VALUES('issuer_reset_pending',?)").run(profile.local_id);
+    };
+    requireEmptyQueue();
+    if(sandboxEvidence){
+      let archiveId;
+      try{archiveId=await complianceSecretStore.archiveSandboxOnboarding(sandboxEvidence);}
+      catch{throw new HttpError(503,'تعذر حفظ أرشيف دورة Sandbox. بقي الاعتماد الحالي محفوظاً');}
+      closure={issuerId:profile.local_id,requestId:raw.requestID,archiveId};
+    }
+    tx(db,()=>{
+      requireEmptyQueue();
+      db.prepare("INSERT OR REPLACE INTO compliance_state(key,value) VALUES('issuer_reset_pending',?)")
+        .run(closure?JSON.stringify(closure):profile.local_id);
     });
-    await complianceSecretStore.save({issuer_id:profile.local_id,certificate_revoked:true,revocation_type:'local_revoked'});
+    if(stored){
+      await complianceSecretStore.save({...stored,certificate_revoked:true});
+      const {deleteKey}=await import('./zatca/windows-ksp.js');
+      for(const keyId of new Set([stored.key_id,stored.renewal_key_id].filter(Boolean)))await deleteKey(keyId);
+      await complianceSecretStore.save({issuer_id:profile.local_id});
+    }
     tx(db,()=>{
       const updated={...profile,registration_status:'not_registered',official_identifier:null};
       delete updated.company_vat_matches;
       db.prepare("UPDATE compliance_state SET value=? WHERE key='issuer_profile'").run(JSON.stringify(updated));
-      db.prepare("DELETE FROM compliance_state WHERE key IN ('csid_compliance','csid_production','csr_pem','csr_fingerprint','csr_config','onboarding_checks','issuer_reset_pending') OR key GLOB 'credential_*' OR key GLOB 'onboarding_request_*'").run();
-      appendAudit(db,{actor:user.id,event:'compliance.issuer_reinitialized',entity_type:'issuer_profile',entity_id:profile.local_id,details:{}});
+      db.prepare(`DELETE FROM compliance_state
+        WHERE key IN ('csid_compliance','csid_production','csr_pem','csr_fingerprint','csr_config','otp','otp_verified','onboarding_checks','issuer_reset_pending')
+        OR key GLOB 'credential_*'
+        OR ((key GLOB 'onboarding_request_*' OR key GLOB 'compliance_batch_*' OR key GLOB 'acceptance_evidence_*')
+            AND (?=0 OR key GLOB '*_sandbox'))`).run(closure?1:0);
+      // The next cycle starts at environment confirmation, including on a fixed deployment.
+      db.prepare("INSERT OR REPLACE INTO compliance_state(key,value) VALUES('onboarding_environment','')").run();
+      if(legacyComplianceCredentials().privateKeyPem){
+        const {private_key_pem,...settings}=getSetting(db,'compliance');
+        setSetting(db,'compliance',settings);
+      }
+      appendAudit(db,{actor:user.id,event:'compliance.issuer_reinitialized',entity_type:'issuer_profile',entity_id:profile.local_id,
+        details:closure?{environment:'sandbox',sandbox_archive_id:closure.archiveId}:{}});
     });
-    return {ok:true};
-  }),{owner:true,external:true});
+    for(const [userId,otp] of otpMemoryStore)if(otp.profileLocalId===profile.local_id)otpMemoryStore.delete(userId);
+    return closure?{ok:true,sandboxArchived:true}:{ok:true};
+  },{reinitialize:true,allowDevelopment:true}),{owner:true,external:true});
 
   route('POST','/api/compliance/certificate/revoke/verify-official',()=>{
     throw new HttpError(501,'تحقق من إلغاء الشهادة في قائمة الوحدات ببوابة فاتورة');
@@ -1738,7 +1857,7 @@ route('POST','/api/compliance/certificate/migrate',async()=>{
     const acceptance=await acceptanceForCurrentIssuer();
     const mode = getSetting(db,'compliance').mode;
     const onboardingEnvRow = db.prepare("SELECT value FROM compliance_state WHERE key='onboarding_environment'").get();
-    const onboardingEnvExplicit = Boolean(fixedOnboardingEnvironment || onboardingEnvRow);
+    const onboardingEnvExplicit = onboardingEnvRow ? Boolean(onboardingEnvRow.value) : Boolean(fixedOnboardingEnvironment);
     const onboardingEnv = onboardingEnvironment();
 
     // Determine current step (1-10) - stop at first incomplete step
@@ -2187,7 +2306,7 @@ const environment = await getOnboardingEnvironment(db, releaseEnvironment);
   // The guided flow now calls PUT /api/settings/compliance with mode: 'production' and confirm: true
   // All validation is handled by the original gate in the settings route
 
-  route('POST','/api/compliance/key/generate',({user})=>generateIssuerKey(user),{owner:true,external:true});
+  route('POST','/api/compliance/key/generate',({user})=>onboardingExclusive(()=>generateIssuerKey(user),{allowDevelopment:true}),{owner:true,external:true});
 
   route('POST','/api/invoices/:id/sign',async({params,user})=>{
     if(user.role!=='owner')throw new HttpError(403, 'للمالك فقط');

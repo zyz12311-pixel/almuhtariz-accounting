@@ -123,8 +123,10 @@ public class NcryptSecp {
     $signature = $formatter.SignHash($hash)
     [Console]::Out.Write([Convert]::ToBase64String($signature))
   } elseif ($operation -eq 'delete') {
-    $key = [System.Security.Cryptography.CngKey]::Open($keyName, $provider)
-    $key.Delete()
+    if ([System.Security.Cryptography.CngKey]::Exists($keyName, $provider)) {
+      $key = [System.Security.Cryptography.CngKey]::Open($keyName, $provider)
+      $key.Delete()
+    }
     [Console]::Out.Write('deleted')
   } elseif ($operation -eq 'test-export') {
     $key = [System.Security.Cryptography.CngKey]::Open($keyName, $provider)
