@@ -627,7 +627,7 @@ export function createApp({ dbFile, licensePath, tls, complianceIssuance = null,
     const setting=getSetting(db,params.g);
     return params.g==='compliance'?{mode:setting.mode}:setting;
   });
-  route('PUT', '/api/settings/:g', async ({ params, body }) => {
+  route('PUT', '/api/settings/:g', async ({ params, body, user }) => {
     need(DEFAULTS[params.g], 'مجموعة غير معروفة');
     if (params.g === 'invoice' && String(body.logo || '').length > 600000) throw new HttpError(400, 'الشعار كبير جدًا (الحد 400 كيلوبايت تقريبًا)');
     if (params.g === 'invoice' && body.logo && !/^data:image\/(png|jpeg|svg\+xml|webp);base64,/.test(body.logo)) throw new HttpError(400, 'صيغة الشعار غير مدعومة');

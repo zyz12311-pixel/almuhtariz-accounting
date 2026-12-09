@@ -10,8 +10,9 @@ const [output, mode] = process.argv.slice(2);
 const portalAcceptance = mode === '--portal-acceptance';
 if (!output || process.platform !== 'win32' ||
     (mode && !portalAcceptance) ||
-    !['ZATCA_JAVA','ZATCA_XMLSEC_CLASSPATH','ZATCA_SDK_HOME'].every(name => process.env[name])) {
-  throw new Error('Usage on Windows with Java, Santuario and SDK configured: node tools/collect-acceptance-evidence.js <new-output-directory> [--portal-acceptance]');
+    !process.env.ZATCA_JAVA || !process.env.ZATCA_XMLSEC_CLASSPATH ||
+    (!portalAcceptance && !process.env.ZATCA_SDK_HOME)) {
+  throw new Error('Usage on Windows with Java and Santuario: node tools/collect-acceptance-evidence.js <new-output-directory> [--portal-acceptance]. The full run also requires the SDK.');
 }
 
 const root = fileURLToPath(new URL('../', import.meta.url));
