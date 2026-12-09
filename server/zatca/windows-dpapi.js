@@ -107,6 +107,7 @@ export function createWindowsDpapiStore(filePath) {
           binarySecurityToken: rawResponse.binarySecurityToken,
           secret: rawResponse.secret,
           requestID: rawResponse.requestID,
+          httpStatus: rawResponse.httpStatus,
           environment: rawResponse.environment,
           issuerId: rawResponse.issuerId,
           vat: rawResponse.vat,

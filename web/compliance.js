@@ -882,6 +882,12 @@ export async function renderCompliance({api,shell,esc,loadSignal}){
         }
       }
     } catch (error) {
+      if (startStep === 9 && flowState.onboarding_environment === 'sandbox') {
+        try {
+          await renderCompliance({api,shell,esc});
+          if (document.querySelector('#flow-sandbox-example-passed')) return;
+        } catch { /* Preserve the request error when the status cannot be refreshed. */ }
+      }
       updateStep(startStep, startStep===7?keepComplianceRequestError(error):formatAuthorityError(error), true);
       manualButtons.forEach(id => setButtonState(id, false));
       const retry = document.querySelector('#flow-otp-verify');
@@ -1000,7 +1006,10 @@ export async function renderCompliance({api,shell,esc,loadSignal}){
         }
       } catch (error) {
         if (flowState.onboarding_environment === 'sandbox') {
-          try { await renderCompliance({api,shell,esc}); } catch { /* Keep the original request error visible. */ }
+          try {
+            await renderCompliance({api,shell,esc});
+            if (document.querySelector('#flow-sandbox-example-passed')) return;
+          } catch { /* Keep the original request error visible. */ }
         }
         result = document.querySelector('#flow-prod-result');
         if (result) {
@@ -1377,21 +1386,24 @@ export async function renderCompliance({api,shell,esc,loadSignal}){
         const sandbox = flowState.onboarding_environment === 'sandbox';
         const certificateLabel = sandbox ? 'طلب شهادة تشغيل Sandbox' : 'طلب CSID الإنتاج';
         const sandboxCertificateActive = productionCsid?.status === 'active' && productionCsid.environment === 'sandbox';
+        const sandboxExamplePassed = sandbox && stepData.sandboxTestPassed === true;
         if (sandbox) {
-          const passed = Boolean(stepRejection || sandboxCertificateActive);
-          const testResult = passed ? 'نجح اختبار طلب الشهادة في Sandbox' : 'اختبار طلب الشهادة في Sandbox بانتظار نتيجة';
+          const passed = sandboxExamplePassed || sandboxCertificateActive;
+          const testResult = passed ? 'نجح اختبار طلب الشهادة في Sandbox'
+            : stepRejection ? 'تعذّر قبول نتيجة اختبار طلب الشهادة في Sandbox' : 'اختبار طلب الشهادة في Sandbox بانتظار نتيجة';
           const certificateState = sandboxCertificateActive
             ? 'شهادة التشغيل محفوظة ونشطة في Sandbox'
-            : stepRejection ? 'شهادة التشغيل غير مفعّلة للوحدة. ' + stepRejection : 'شهادة التشغيل غير مفعّلة للوحدة.';
+            : sandboxExamplePassed ? 'أعادت البوابة شهادة تحمل مفتاح المثال. شهادة التشغيل غير مفعّلة للوحدة.'
+              : stepRejection ? 'شهادة التشغيل غير مفعّلة للوحدة. ' + stepRejection : 'شهادة التشغيل غير مفعّلة للوحدة.';
           actionHtml = `<div class="flow-action">
-            <p class="${passed ? 'compliance-ok' : 'hint'}">${esc(testResult)}</p>
+            <p ${sandboxExamplePassed ? 'id="flow-sandbox-example-passed"' : ''} class="${passed ? 'compliance-ok' : 'hint'}">${esc(testResult)}</p>
             <p class="${stepRejection ? 'flow-error' : 'hint'}">${esc(certificateState)}</p>
           </div>`;
         }
         if (!productionCsid) {
           actionHtml += `
             <div class="flow-action">
-              <button class="p" id="flow-prod-request" ${flowState.step===9 && csid.compliance?.status==='active' && csid.compliance.environment===flowState.onboarding_environment?'':'disabled'} title="${esc(certificateLabel)}">${esc(certificateLabel)}</button>
+              <button class="p" id="flow-prod-request" ${!sandboxExamplePassed && flowState.step===9 && csid.compliance?.status==='active' && csid.compliance.environment===flowState.onboarding_environment?'':'disabled'} title="${esc(certificateLabel)}">${esc(certificateLabel)}</button>
               <p id="flow-prod-result" role="status"></p>
               <p class="hint">يتطلب شهادة امتثال نشطة واجتياز فحوص المستندات المطلوبة في بيئة الربط.</p>
               <p id="flow-step-9-status" class="hint"></p>
