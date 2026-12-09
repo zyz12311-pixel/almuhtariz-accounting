@@ -1198,6 +1198,8 @@ export function createApp({ dbFile, licensePath, tls, complianceIssuance = null,
           String(complianceCsid.csid)!==String(complianceCredential.requestID)) {
           throw new Error('Production credential binding failed');
         }
+        const keyStatus=await getIssuerKeyStatus(complianceSecretStore,profile.local_id);
+        if(keyStatus?.configured!==true)throw new Error('Stored key metadata is not configured');
         await assertProductionKey(stored);
         const certificate=decodeZatcaCertificate(credential.binarySecurityToken).certificate;
         const installed=loadEcdsaCertificate(stored.certificate_pem);
