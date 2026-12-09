@@ -7,7 +7,9 @@ import { releasePaths } from '../server/release-paths.js';
 
 const root = fs.mkdtempSync(path.join(os.tmpdir(), 'almuhtariz-release-data-'));
 try {
-  const locations = [undefined, 'development', 'simulation', 'production'].map(mode => releasePaths(root, mode));
+  const portalAcceptance = process.argv.includes('--portal-acceptance');
+  const locations = [undefined, 'development', portalAcceptance ? 'sandbox' : 'simulation', 'production']
+    .map(mode => releasePaths(root, mode));
   assert.equal(locations[0].data, root);
   assert.equal(new Set(locations.map(location => path.resolve(location.data, '..', 'backups'))).size, 4);
   assert.equal(new Set(locations.slice(1).map(location => location.credentials)).size, 3);

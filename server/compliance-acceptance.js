@@ -83,7 +83,6 @@ export function complianceAcceptance({ db, credential, environment } = {}) {
   const storedBatch = read.get(`compliance_batch_${requestID}_${environment}`)?.value;
   let batch;
   let checks;
-  let bundle;
   try {
     batch = JSON.parse(storedBatch || 'null');
     checks = JSON.parse(read.get('onboarding_checks')?.value || 'null');
@@ -94,14 +93,6 @@ export function complianceAcceptance({ db, credential, environment } = {}) {
       !Array.isArray(batch.documents) || !checks) {
     return { total: items.length, passed: 0, pending: items.length, failed: 0, items };
   }
-  try {
-    bundle = JSON.parse(read.get(`acceptance_evidence_${requestID}_${environment}`)?.value || 'null');
-  } catch {
-    bundle = null;
-  }
-  const batchDigest = createHash('sha256').update(storedBatch).digest('hex');
-  const testEvidence = environment === 'sandbox' && bundle?.environment === environment &&
-    bundle.batchDigest === batchDigest ? bundle.items : null;
   const standardKeys = ['388:01','381:01','383:01'];
   const simplifiedKeys = ['388:02','381:02','383:02'];
   let lockedScope;
@@ -124,9 +115,9 @@ export function complianceAcceptance({ db, credential, environment } = {}) {
       required.every(name=>sdk.checks.some(row=>row.check===name && row.result==='PASSED'));
   };
   const sdkChecks = {'xml-hash':['XSD','EN','KSA'],'digital-signature':['SIGNATURE'],'qr-code':['QR'],'icv-pih':['PIH']};
-  const requiresVerifiedEvidence = environment === 'production' || environment === 'simulation';
-  const engineeringEvidence = requiresVerifiedEvidence ? trustedEngineeringEvidence() : null;
-  const scopedItems = requiresVerifiedEvidence && requiredKeys.length ? items.filter(item=>{
+  const linkedEnvironment = ['sandbox', 'production', 'simulation'].includes(environment);
+  const engineeringEvidence = linkedEnvironment ? trustedEngineeringEvidence() : null;
+  const scopedItems = linkedEnvironment && requiredKeys.length ? items.filter(item=>{
     const key=documentKeys.get(item.id);
     return key ? requiredKeys.includes(key) : lockedScope !== '1000' || !['digital-signature','qr-code'].includes(item.id);
   }) : items;
@@ -143,14 +134,10 @@ export function complianceAcceptance({ db, credential, environment } = {}) {
         }
         return item;
       }
-      const result = requiresVerifiedEvidence ? engineeringEvidence?.[item.id] : testEvidence?.[item.id];
-      if (!result || !['passed','failed'].includes(result.status) ||
-          !Number.isFinite(Date.parse(result.checkedAt)) || typeof result.detail !== 'string' ||
-          !Array.isArray(result.proofs) || !result.proofs.length ||
-          !result.proofs.every(proof => typeof proof?.file === 'string' && /^[a-z0-9_.-]{1,120}$/i.test(proof.file) &&
-            /^[a-f0-9]{64}$/i.test(proof.sha256))) return item;
+      const result = engineeringEvidence?.[item.id];
+      if (!result) return item;
       return { ...item, status: result.status, evidence: {
-        source: 'acceptance-test-run', environment: requiresVerifiedEvidence ? 'isolated' : environment, checkedAt: result.checkedAt,
+        source: 'acceptance-test-run', environment: 'isolated', checkedAt: result.checkedAt,
         detail: result.detail, proofs: result.proofs,
       } };
     }

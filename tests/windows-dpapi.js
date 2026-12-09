@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
+import { randomUUID } from 'node:crypto';
 import { createWindowsDpapiStore } from '../server/zatca/windows-dpapi.js';
 import { generateAndStoreIssuerKey, getIssuerKeyStatus } from '../server/zatca/keys.js';
 import { createZatcaCsr, createZatcaCsrWithKsp, verifyZatcaCsr } from '../server/zatca/csr.js';
@@ -14,6 +15,7 @@ if (process.platform === 'win32') {
   const restoredKeyPath = path.join(directory, 'restored-issuer-key.dpapi');
   const store = createWindowsDpapiStore(filePath);
   const testCredentials = { token: 'dummy-simulation-token', secret: 'dummy-simulation-secret' };
+  let fixtureKeyId;
   try {
     await store.save(testCredentials);
     const bytes = await readFile(filePath);
@@ -23,8 +25,9 @@ if (process.platform === 'win32') {
     assert.deepEqual(await createWindowsDpapiStore(restoredPath).load(),testCredentials);
 
     const keyStore=createWindowsDpapiStore(keyPath);
-    const issuerId='84a3f801-5f6e-4bd0-8d35-f4e25b8b4e17';
+    const issuerId=randomUUID();
     const generated=await generateAndStoreIssuerKey(keyStore,issuerId);
+    fixtureKeyId=(await keyStore.load()).key_id;
     assert.equal(generated.algorithm,'ECDSA-secp256k1-SHA256');
     assert.equal(Object.hasOwn(generated,'private_key_pem'),false);
     const keyBytes=await readFile(keyPath);
@@ -66,7 +69,14 @@ if (process.platform === 'win32') {
     // Both are valid; signature verification proves key ownership
     assert.equal(csr.csrPem.includes('PRIVATE KEY'),false);
   } finally {
-    await rm(directory, { recursive: true, force: true });
+    try {
+      if (fixtureKeyId) {
+        const { deleteKey } = await import('../server/zatca/windows-ksp.js');
+        await deleteKey(fixtureKeyId);
+      }
+    } finally {
+      await rm(directory, { recursive: true, force: true });
+    }
   }
 } else {
   assert.throws(() => createWindowsDpapiStore(path.join(os.tmpdir(), 'dpapi-test')), /Windows فقط/);

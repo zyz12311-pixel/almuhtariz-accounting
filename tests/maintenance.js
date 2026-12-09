@@ -2,7 +2,8 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';import os from 'node:os';import path from 'node:path';import {DatabaseSync} from 'node:sqlite';
 import {createApp} from '../server/index.js';import {seedCompany} from '../server/core.js';import {hashPass} from '../server/lib.js';import {appendAudit,verifyAudit} from '../server/audit.js';import {maintenance} from '../server/maintenance.js';
 const folder=fs.mkdtempSync(path.join(os.tmpdir(),'muhtariz-maintenance-')),file=path.join(folder,'branch.db');
-const {server,db}=createApp({dbFile:file,licensePath:path.join(folder,'absent.json')});
+const {server,db}=createApp({dbFile:file,licensePath:path.join(folder,'absent.json'),
+ complianceCredentialsPath:path.join(folder,'test-credentials.dpapi')});
 try{
  seedCompany(db,'اختبار صيانة');db.prepare("INSERT INTO users(username,pass,role) VALUES('owner',?,'owner')").run(hashPass('maintenance-test-only!'));
  db.prepare("INSERT INTO items(name_ar,unit_price) VALUES('بيان WAL',100)").run();
