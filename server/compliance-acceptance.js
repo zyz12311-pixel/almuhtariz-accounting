@@ -45,9 +45,11 @@ export function acceptanceRuntimeDigest() {
   return digest.digest('hex');
 }
 
-function trustedEngineeringEvidence() {
-  const evidenceFile=process.env.ZATCA_ACCEPTANCE_EVIDENCE;
-  const keyFile=process.env.ZATCA_ACCEPTANCE_PUBLIC_KEY;
+function trustedEngineeringEvidence(environment, { installed = false } = {}) {
+  const bundled = ['sandbox', 'production'].includes(environment) &&
+    (installed || (!process.env.ZATCA_ACCEPTANCE_EVIDENCE && !process.env.ZATCA_ACCEPTANCE_PUBLIC_KEY));
+  const evidenceFile = bundled ? path.join(root, 'acceptance-evidence', 'signed-report.json') : process.env.ZATCA_ACCEPTANCE_EVIDENCE;
+  const keyFile = bundled ? path.join(root, 'acceptance-evidence', 'public-key.pem') : process.env.ZATCA_ACCEPTANCE_PUBLIC_KEY;
   if (!evidenceFile || !keyFile) return null;
   try {
     const {payload,signature}=JSON.parse(fs.readFileSync(evidenceFile,'utf8'));
@@ -72,6 +74,15 @@ function trustedEngineeringEvidence() {
     }
     return matching;
   } catch { return null; }
+}
+
+export function verifyInstalledEngineeringEvidence() {
+  for (const environment of ['sandbox', 'production']) {
+    const evidence = trustedEngineeringEvidence(environment, { installed: true });
+    if (![...engineeringIds].every(id => evidence?.[id]?.status === 'passed')) {
+      throw new Error(`Installed acceptance evidence is incomplete or invalid for ${environment}`);
+    }
+  }
 }
 
 export function complianceAcceptance({ db, credential, environment } = {}) {
@@ -116,7 +127,7 @@ export function complianceAcceptance({ db, credential, environment } = {}) {
   };
   const sdkChecks = {'xml-hash':['XSD','EN','KSA'],'digital-signature':['SIGNATURE'],'qr-code':['QR'],'icv-pih':['PIH']};
   const linkedEnvironment = ['sandbox', 'production', 'simulation'].includes(environment);
-  const engineeringEvidence = linkedEnvironment ? trustedEngineeringEvidence() : null;
+  const engineeringEvidence = linkedEnvironment ? trustedEngineeringEvidence(environment) : null;
   const scopedItems = linkedEnvironment && requiredKeys.length ? items.filter(item=>{
     const key=documentKeys.get(item.id);
     return key ? requiredKeys.includes(key) : lockedScope !== '1000' || !['digital-signature','qr-code'].includes(item.id);

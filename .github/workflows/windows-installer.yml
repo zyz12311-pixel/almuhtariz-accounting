@@ -70,6 +70,19 @@ jobs:
           Copy-Item $env:JAVA_HOME "$runtime/java" -Recurse
           if (!(Test-Path "$runtime/java/bin/java.exe")) { throw 'Missing bundled Java' }
           if (Get-ChildItem $stage -Recurse -File -Include '*.pfx','*.p12','*.db','*.key','credentials*.json','csid*.json','zatca-einvoicing-sdk-*.jar') { throw 'Unexpected sensitive or SDK file in package' }
+      - name: Generate acceptance evidence for the installer
+        shell: pwsh
+        run: |
+          $env:ZATCA_JAVA = "$env:JAVA_HOME/bin/java.exe"
+          $env:ZATCA_XMLSEC_HELPER_DIR = (Resolve-Path 'server/zatca/java/build').Path
+          $env:ZATCA_XMLSEC_CLASSPATH = (Get-ChildItem tools/zatca-lib -Filter '*.jar' -File).FullName -join ';'
+          $evidence = 'installer-stage/acceptance-evidence'
+          node --no-warnings tools/collect-acceptance-evidence.js $evidence --portal-acceptance
+          if ($LASTEXITCODE -ne 0) { throw 'Local acceptance tests failed' }
+          node --no-warnings tools/seal-acceptance-evidence.js "$evidence/acceptance-report.json" --installer-bundle
+          if ($LASTEXITCODE -ne 0) { throw 'Acceptance evidence signing failed' }
+          node --no-warnings installer-stage/tools/seal-acceptance-evidence.js --verify-installer-bundle
+          if ($LASTEXITCODE -ne 0) { throw 'Staged acceptance evidence verification failed' }
       - shell: pwsh
         run: |
           npm install --prefix "$env:RUNNER_TEMP/desktop-tools" --no-audit --no-fund --save-exact electron@39.8.5 rcedit@4.0.1
@@ -118,6 +131,8 @@ jobs:
           $pkg = Get-Content "$target/package.json" -Raw | ConvertFrom-Json
           $desktopPkg = Get-Content "$target/resources/app/package.json" -Raw | ConvertFrom-Json
           if ($pkg.version -ne $env:APP_VERSION -or $desktopPkg.version -ne $env:APP_VERSION) { throw 'Installed version mismatch' }
+          & "$target/runtime/node.exe" --no-warnings "$target/tools/seal-acceptance-evidence.js" --verify-installer-bundle
+          if ($LASTEXITCODE -ne 0) { throw 'Installed acceptance evidence verification failed' }
           $env:ALMUHTARIZ_DATA = Join-Path $env:RUNNER_TEMP 'Almuhtariz-test-data'
           $env:ZATCA_JAVA = "$target/runtime/java/bin/java.exe"
           $env:ZATCA_XMLSEC_HELPER_DIR = "$target/server/zatca/java/build"
