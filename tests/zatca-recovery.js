@@ -361,6 +361,8 @@ MIID3jCCA4SgAwIBAgITEQAAOAPF90Ajs/xcXwABAAA4AzAKBggqhkjOPQQDAjBiMRUwEwYKCZImiZPy
   const putState=db2.prepare('INSERT OR REPLACE INTO compliance_state(key,value) VALUES(?,?)');
   const pendingKey='onboarding_request_production_sandbox';
   const pending={status:'pending',environment:'sandbox'};
+  // The unresolved-request guard remains active outside development mode.
+  setSetting(db2,'compliance',{mode:'production'});
   putState.run(pendingKey,JSON.stringify(pending));
   assert.match((await reset()).j.error,/غير محسوم/);
   assert.deepEqual(await complianceSecretStore.load(),beforeReset);
@@ -376,6 +378,7 @@ MIID3jCCA4SgAwIBAgITEQAAOAPF90Ajs/xcXwABAAA4AzAKBggqhkjOPQQDAjBiMRUwEwYKCZImiZPy
   putState.run('csid_production',JSON.stringify({status:'active',environment:'production'}));
   assert.match((await reset()).j.error,/تسويته رسمياً/);
   putState.run('csid_production',csidBefore);
+  setSetting(db2,'compliance',{mode:'development'});
   putState.run('compliance_batch_qa_simulation','{}');
   putState.run('acceptance_evidence_qa_simulation','{}');
   const accounting=()=>['invoices','invoice_documents','journal_entries','journal_lines','egs_environment_chain'].map(table=>db2.prepare(`SELECT * FROM ${table}`).all());
