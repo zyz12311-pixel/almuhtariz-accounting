@@ -9,7 +9,7 @@ permissions:
   contents: read
 jobs:
   installer:
-    if: github.event_name != 'pull_request' || github.head_ref == 'fix/compliance-lifecycle-main' || github.head_ref == 'fix/zatca-linux-key-windows-build' || github.head_ref == 'fix/zatca-locked-csr-delete'
+    if: github.event_name != 'pull_request' || github.head_ref == 'fix/compliance-lifecycle-main' || github.head_ref == 'fix/zatca-linux-key-windows-build' || github.head_ref == 'fix/zatca-locked-csr-delete' || github.head_ref == 'fix/production-readiness-status'
     runs-on: windows-latest
     timeout-minutes: 40
     steps:
