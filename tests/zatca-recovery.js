@@ -415,6 +415,7 @@ MIID3jCCA4SgAwIBAgITEQAAOAPF90Ajs/xcXwABAAA4AzAKBggqhkjOPQQDAjBiMRUwEwYKCZImiZPy
   assert.equal((await call2('GET','/api/compliance/flow/status',null,cookie2)).j.step,1);
 
   await complianceSecretStore.save(sandboxStore);
+  putState.run('onboarding_environment','sandbox');
   putState.run('onboarding_request_production_production',JSON.stringify({stage:'production',status:'pending',environment:'production'}));
   const saveCredentials=complianceSecretStore.save;
   complianceSecretStore.save=async value=>{
