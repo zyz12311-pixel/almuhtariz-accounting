@@ -133,7 +133,7 @@ export function complianceAcceptance({ db, credential, environment } = {}) {
   const evaluated = scopedItems.map(item => {
     const key = documentKeys.get(item.id);
     if (!key) {
-      if (requiresVerifiedEvidence && sdkChecks[item.id]) {
+      if (sdkChecks[item.id]) {
         const targets = ['digital-signature','qr-code'].includes(item.id)
           ? orderedDocuments.filter(doc=>doc.key.endsWith(':02')) : orderedDocuments;
         if (targets.length && targets.every((doc,index)=>sdkEvidence(doc,sdkChecks[item.id]) &&
@@ -161,8 +161,8 @@ export function complianceAcceptance({ db, credential, environment } = {}) {
         !document.uuid || document.uuid !== check.uuid ||
         !document.invoiceHash || document.invoiceHash !== check.invoiceHash ||
         !Number.isFinite(Date.parse(check.checked_at))) return item;
-    if (requiresVerifiedEvidence && (check.environment !== environment ||
-        (check.passed && !sdkEvidence(document,['XSD','EN','KSA','PIH'])))) return item;
+    if (check.environment !== environment ||
+        (check.passed && !sdkEvidence(document,['XSD','EN','KSA','PIH']))) return item;
     const passed = check.passed === true && ['PASS', 'WARNING'].includes(check.status);
     return { ...item, status: passed ? 'passed' : 'failed', evidence: {
       source: 'zatca-onboarding-check', environment, checkedAt: check.checked_at,

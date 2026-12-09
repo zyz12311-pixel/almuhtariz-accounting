@@ -701,12 +701,11 @@ async function performComplianceDocumentCheck({ profile, xml, key, db, complianc
   const sdk = await validateFn(signed.xml, {
     operation: 'onboarding-check', expectedPih,
     certificatePem: complianceCertificate,
-    collectInvoiceHash: requiresVerifiedEvidence,
+    collectInvoiceHash: true,
   });
   const xmlSha256 = crypto.createHash('sha256').update(signed.xml,'utf8').digest('base64');
-  if (!sdk?.passed || sdk.xmlSha256 !== xmlSha256 || (requiresVerifiedEvidence &&
-      (sdk.invoiceHash !== invoiceHash ||
-       (docKey.endsWith(':02') && !['QR','SIGNATURE'].every(name=>sdk.checks?.some(check=>check.check===name && check.result==='PASSED')))))) {
+  if (!sdk?.passed || sdk.xmlSha256 !== xmlSha256 || sdk.invoiceHash !== invoiceHash ||
+      (docKey.endsWith(':02') && !['QR','SIGNATURE'].every(name=>sdk.checks?.some(check=>check.check===name && check.result==='PASSED')))) {
     throw new Error('XML failed the official SDK hash, QR or signature evidence check');
   }
 
