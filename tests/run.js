@@ -7,6 +7,7 @@ await import('./pos-catalog.js');
 await import('./migrations.js');
 await import('./compliance.js');
 await import('./compliance-step9-ui.js');
+await import('./production-readiness.js');
 await import('./compliance-xml.js');
 await import('./zatca-crypto.js');
 await import('./zatca-csr.js');
