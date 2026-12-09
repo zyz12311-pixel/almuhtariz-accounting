@@ -1542,25 +1542,25 @@ export function createApp({ dbFile, licensePath, tls, complianceIssuance = null,
     const pendingRequests=requests.filter(([,request])=>isUnsettled(request));
     const hasOtherResponses=(stored?.compliance_raw_response&&!compliance)||
       (stored?.renewal_raw_response&&stored.renewal?.status!=='completed');
-    const sandboxOnly=onboardingEnvironment()==='sandbox'&&
-      ['development','sandbox'].includes(getSetting(db,'compliance').mode)&&!csid&&!stored?.production_credential&&
-      !stored?.renewal_raw_response&&!stored?.renewal&&
-      requests.every(([key,request])=>(key.endsWith('_sandbox')&&(!request?.environment||request.environment==='sandbox'))||
-        (key.endsWith('_simulation')&&request?.status==='failed'&&(!request.environment||request.environment==='simulation')));
+    // In development mode an unresolved Sandbox request is archived as unknown
+    // and cleared locally; it must not force an operator to resolve it in Fatoora.
+    const sandboxMode=getSetting(db,'compliance').mode;
+    const sandboxEnvironmentActive=onboardingEnvironment()==='sandbox'&&['development','sandbox'].includes(sandboxMode);
+    const sandboxOnly=sandboxEnvironmentActive&&sandboxMode==='development';
     const matchesSandboxRequest=(key,request,requestId)=>key===sandboxRequest&&request?.status==='pending'&&
       request.stage==='production'&&request.environment==='sandbox'&&String(request.requestId)===String(requestId);
     const matchesSandboxCompliance=(key,request,fingerprint)=>key===sandboxComplianceRequest&&
       request?.status==='pending'&&request.stage==='compliance'&&request.environment==='sandbox'&&
       request.requestId==null&&request.csrFingerprint===fingerprint;
-    const sandboxComplianceOnly=sandboxOnly&&complianceValue('onboarding_environment')==='sandbox'&&
+    const sandboxComplianceOnly=sandboxEnvironmentActive&&
       !raw&&!stored?.compliance_raw_response&&!compliance&&
       !stored?.certificate_pem&&!complianceValue('csid_compliance')&&profile.company_vat_matches&&
       profile.registration_status==='not_registered'&&!profile.official_identifier;
     const csr=complianceValue('csr_pem');
     const csrFingerprint=csr?computeCsrFingerprint(csr):null;
-    let closure=previousClosure;
+    let closure=sandboxOnly?null:previousClosure;
     let sandboxEvidence;
-    if(closure){
+    if(closure&&!sandboxOnly){
       let archive;
       try{archive=await complianceSecretStore.loadSandboxOnboardingArchive?.(closure.archiveId);}catch{}
       const matchesArchivedRequest=closure.stage==='compliance'
@@ -1571,11 +1571,11 @@ export function createApp({ dbFile, licensePath, tls, complianceIssuance = null,
         :String(archive?.response?.requestID)===String(closure.requestId)&&
           pendingRequests.every(([key,request])=>matchesSandboxRequest(key,request,closure.requestId))&&
           (!raw||(raw.environment==='sandbox'&&String(raw.requestID)===String(closure.requestId)));
-      if(!sandboxOnly||hasOtherResponses||closure.issuerId!==profile.local_id||archive?.environment!=='sandbox'||
+      if(!sandboxEnvironmentActive||hasOtherResponses||closure.issuerId!==profile.local_id||archive?.environment!=='sandbox'||
         archive.issuerId!==closure.issuerId||!matchesArchivedRequest){
         throw new HttpError(409,'تعذر مطابقة أرشيف دورة Sandbox مع بيانات الربط الحالية');
       }
-    }else if(sandboxComplianceOnly&&csrFingerprint&&csrFingerprint===complianceValue('csr_fingerprint')&&
+    }else if(!sandboxOnly&&sandboxComplianceOnly&&csrFingerprint&&csrFingerprint===complianceValue('csr_fingerprint')&&
       pendingRequests.length===2&&pendingRequests.every(([key,request])=>matchesSandboxCompliance(key,request,csrFingerprint))&&
       requestRows.some(({key})=>key===sandboxComplianceRequest)&&stored?.onboarding_requests?.[sandboxComplianceRequest]){
       if(!complianceSecretStore.archiveSandboxOnboarding)throw new HttpError(503,'أرشيف DPAPI غير متاح');
@@ -1586,40 +1586,28 @@ export function createApp({ dbFile, licensePath, tls, complianceIssuance = null,
         request:stored.onboarding_requests[sandboxComplianceRequest],
         state:db.prepare("SELECT key,value FROM compliance_state WHERE key IN ('csr_pem','csr_fingerprint','csr_config',?)").all(sandboxComplianceRequest),
       };
-    }else if(sandboxOnly&&raw?.environment==='sandbox'&&raw.requestID&&compliance?.environment==='sandbox'&&!hasOtherResponses&&
-      pendingRequests.length===2&&pendingRequests.every(([key,request])=>matchesSandboxRequest(key,request,raw.requestID))){
-      let recoveryError;
-      try{
-        await handleUnknownOnboardingResult({
-          profile,db,complianceSecretStore,releaseEnvironment,saveNewOnboardingCredential,stage:'production',environment:'sandbox',
-        });
-        return {recovered:true};
-      }catch(error){recoveryError=error;}
-      const localCsid=parseResetState(complianceValue('csid_compliance')||'null');
-      const legacyUnbound=raw.issuerId==null&&raw.vat==null&&raw.csrFingerprint==null&&raw.complianceRequestId==null;
-      if(recoveryError instanceof OnboardingGatewayError&&recoveryError.status===409&&legacyUnbound&&
-        profile.company_vat_matches&&localCsid?.environment==='sandbox'&&String(localCsid.csid)===String(compliance.requestID)){
-        const returned=decodeZatcaCertificate(raw.binarySecurityToken).certificate;
-        const installed=loadEcdsaCertificate(stored.certificate_pem);
-        const complianceCertificate=decodeZatcaCertificate(compliance.binarySecurityToken).certificate;
-        if(installed.fingerprint256===complianceCertificate.fingerprint256&&!await matchesOnboardingKey(stored,returned)){
-          if(!complianceSecretStore.archiveSandboxOnboarding)throw new HttpError(503,'أرشيف DPAPI غير متاح');
-          if(body.closeSandbox!==true)return {sandboxClosureRequired:true};
-          sandboxEvidence={
-            environment:'sandbox',issuerId:profile.local_id,closedAt:new Date().toISOString(),actorId:user.id,
-            reason:'legacy_response_unbound_and_certificate_key_mismatch',
-            response:{requestID:raw.requestID,environment:raw.environment,binarySecurityToken:raw.binarySecurityToken,received_at:raw.received_at},
-            request:stored.onboarding_requests[sandboxRequest],complianceCsid:localCsid,
-            complianceCertificate:complianceCertificate.toString(),
-            state:db.prepare(`SELECT key,value FROM compliance_state
-              WHERE key IN ('csr_pem','csr_fingerprint','csr_config','onboarding_checks')
-              OR key GLOB 'onboarding_request_*_sandbox' OR key GLOB 'compliance_batch_*_sandbox'
-              OR key GLOB 'acceptance_evidence_*_sandbox'`).all(),
-          };
-        }
-      }
     }
-    if(!closure&&!sandboxEvidence){
+    if(sandboxOnly){
+      const requestSummary=requests.map(([key,request])=>({
+        key,stage:request?.stage||null,status:request?.status||'unreadable',
+        environment:request?.environment||'sandbox',requestId:request?.requestId||null,
+        csrFingerprint:request?.csrFingerprint||null,
+      }));
+      sandboxEvidence={
+        environment:'sandbox',issuerId:profile.local_id,closedAt:new Date().toISOString(),actorId:user.id,
+        reason:'development_sandbox_reinitialized_with_unresolved_requests',authorityOutcome:'unknown',
+        requests:requestSummary,
+        responses:{
+          compliance:stored?.compliance_raw_response?{requestID:stored.compliance_raw_response.requestID,environment:stored.compliance_raw_response.environment,received_at:stored.compliance_raw_response.received_at}:null,
+          production:raw?{requestID:raw.requestID,environment:raw.environment,received_at:raw.received_at}:null,
+        },
+        state:db.prepare(`SELECT key,value FROM compliance_state
+          WHERE key IN ('csr_pem','csr_fingerprint','csr_config','onboarding_checks','csid_compliance','csid_production')
+          OR key GLOB 'onboarding_request_*' OR key GLOB 'compliance_batch_*'
+          OR key GLOB 'acceptance_evidence_*'`).all(),
+      };
+    }
+    if(!sandboxOnly&&!closure&&!sandboxEvidence){
       if(pendingRequests.length||unresolvedRenewal.has(stored?.renewal?.status)){
         throw new HttpError(409,'يوجد طلب شهادة غير محسوم. سوِّ نتيجة الطلب عبر بوابة فاتورة قبل إعادة الربط');
       }
@@ -1633,16 +1621,17 @@ export function createApp({ dbFile, licensePath, tls, complianceIssuance = null,
         throw new HttpError(409,'توجد مستندات تنظيمية معلقة؛ بقيت السجلات والاعتماد محفوظة');
       }
     };
-    requireEmptyQueue();
+    if(!sandboxOnly)requireEmptyQueue();
+    let sandboxArchiveId=null;
+    let sandboxArchiveUnavailable=false;
     if(sandboxEvidence){
-      let archiveId;
-      try{archiveId=await complianceSecretStore.archiveSandboxOnboarding(sandboxEvidence);}
-      catch{throw new HttpError(503,'تعذر حفظ أرشيف دورة Sandbox. بقي الاعتماد الحالي محفوظاً');}
-      closure={issuerId:profile.local_id,archiveId,...(sandboxEvidence.authorityOutcome==='unknown'
-        ?{stage:'compliance',csrFingerprint}:{requestId:raw.requestID})};
+      try{
+        if(!complianceSecretStore.archiveSandboxOnboarding)throw new Error('أرشيف DPAPI غير متاح');
+        sandboxArchiveId=await complianceSecretStore.archiveSandboxOnboarding(sandboxEvidence);
+      }catch{sandboxArchiveUnavailable=true;}
     }
     tx(db,()=>{
-      requireEmptyQueue();
+      if(!sandboxOnly)requireEmptyQueue();
       db.prepare("INSERT OR REPLACE INTO compliance_state(key,value) VALUES('issuer_reset_pending',?)")
         .run(closure?JSON.stringify(closure):profile.local_id);
     });
@@ -1668,10 +1657,12 @@ export function createApp({ dbFile, licensePath, tls, complianceIssuance = null,
         setSetting(db,'compliance',settings);
       }
       appendAudit(db,{actor:user.id,event:'compliance.issuer_reinitialized',entity_type:'issuer_profile',entity_id:profile.local_id,
-        details:closure?{environment:'sandbox',sandbox_archive_id:closure.archiveId}:{}});
+        details:sandboxOnly?{environment:'sandbox',unresolved_requests:pendingRequests.length,
+          ...(sandboxArchiveId?{sandbox_archive_id:sandboxArchiveId}:{}),
+          ...(sandboxArchiveUnavailable?{sandbox_archive_unavailable:true}:{})}:closure?{environment:'sandbox',sandbox_archive_id:closure.archiveId}:{}});
     });
     for(const [userId,otp] of otpMemoryStore)if(otp.profileLocalId===profile.local_id)otpMemoryStore.delete(userId);
-    return closure?{ok:true,sandboxArchived:true}:{ok:true};
+    return sandboxOnly?{ok:true,sandboxArchived:Boolean(sandboxArchiveId),sandboxArchiveUnavailable}:{ok:true};
   },{reinitialize:true,allowDevelopment:true}),{owner:true,external:true});
 
   route('POST','/api/compliance/certificate/revoke/verify-official',()=>{

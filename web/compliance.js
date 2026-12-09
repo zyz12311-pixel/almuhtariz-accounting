@@ -548,24 +548,13 @@ export async function renderCompliance({api,shell,esc,loadSignal}){
     dialog.showModal();
   });
   if(reinitialize)reinitialize.onclick=async()=>{
-    if(!await confirmReinitialize('ستُحذف بيانات دورة الربط المحلية، بما فيها المفتاح وCSR والشهادات ونتائج الامتثال. ستبقى الفواتير والقيود، ولن يُرسل طلب إلغاء إلى الهيئة. هل تريد المتابعة؟'))return;
+    if(!await confirmReinitialize('ستُحذف بيانات دورة الربط المحلية، بما فيها المفتاح وCSR والشهادات ونتائج الامتثال. ستبقى الفواتير والقيود. في بيئة التطوير ستُؤرشف الطلبات غير المحسومة محلياً إن أمكن، ولن يُرسل طلب إلغاء إلى الهيئة. هل تريد المتابعة؟'))return;
     const result=document.querySelector('#compliance-reinitialize-result');
     reinitialize.disabled=true;
     result.textContent='جارٍ إعادة تهيئة دورة الربط…';
     let outcome;
     try{
       outcome=await api('compliance/issuer/reinitialize',{method:'POST',body:{confirm:true}});
-      if(outcome.sandboxClosureRequired){
-        const warning=outcome.sandboxClosureReason==='unknown_compliance_result'
-          ?'لا توجد استجابة محفوظة لطلب امتثال Sandbox ونتيجته لدى الهيئة غير معروفة. هل تؤكد إنهاء دورة الاختبار محلياً وأرشفة أدلتها، ثم العودة إلى الخطوة الأولى؟'
-          :'تعذر استرداد استجابة Sandbox القديمة. هل تؤكد إنهاء دورة الاختبار وأرشفة أدلتها محلياً، ثم العودة إلى الخطوة الأولى؟';
-        if(!await confirmReinitialize(warning)){
-          result.textContent='بقيت دورة الاختبار وأدلتها كما هي.';
-          reinitialize.disabled=false;
-          return;
-        }
-        outcome=await api('compliance/issuer/reinitialize',{method:'POST',body:{confirm:true,closeSandbox:true}});
-      }
     }catch(error){
       result.textContent=error.message;
       reinitialize.disabled=false;
@@ -576,6 +565,7 @@ export async function renderCompliance({api,shell,esc,loadSignal}){
       document.querySelector('#compliance-reinitialize-result').textContent=outcome.recovered
         ?'تم استرداد الاستجابة المحفوظة. راجع حالة الربط الحالية.'
         :outcome.sandboxArchived?'أُرشفت أدلة دورة Sandbox. ابدأ دورة الربط الجديدة من الخطوة الأولى.'
+        :outcome.sandboxArchiveUnavailable?'بدأت دورة جديدة. تعذر إنشاء أرشيف Sandbox محلي، وسُجل ذلك في سجل التدقيق.'
         :'تمت إعادة التهيئة. ابدأ من الخطوة الأولى بحفظ بيئة التسجيل.';
     }catch{
       result.textContent='أعد فتح صفحة الربط لعرض الحالة المحدّثة.';
