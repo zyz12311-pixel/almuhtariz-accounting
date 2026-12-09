@@ -6,6 +6,11 @@
   "vars": {
     "SUPABASE_URL": "https://tdpozajnzuaevtwmtrzo.supabase.co"
   },
+  "previews": {
+    "vars": {
+      "SUPABASE_URL": "https://preview.invalid"
+    }
+  },
   "assets": {
     "directory": "./web",
     "binding": "ASSETS",
