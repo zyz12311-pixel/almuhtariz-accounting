@@ -47,6 +47,7 @@ import { loadEcdsaCertificate, loadEcdsaPrivateKey, decodeZatcaCertificate, comp
 import { signInvoiceXml, signInvoiceXmlWithKsp } from './zatca/signature.js';
 import { buildInvoiceXml, candidateHash, regulatoryCandidateHash } from './zatca/xml.js';
 import { createComplianceIssuance } from './zatca/issuance.js';
+import { evaluateActiveProductionReadiness } from './zatca/production-readiness.js';
 import { createTransport, OnboardingGatewayError, requestOnboarding, redactLogText } from './zatca/transport.js';
 import { extractZatcaQr } from './zatca/qr.js';
 import {
@@ -931,6 +932,9 @@ export function createApp({ dbFile, licensePath, tls, complianceIssuance = null,
     const issuerKey=await getIssuerKeyStatus(complianceSecretStore,issuer?.local_id);
     const csrPem=db.prepare("SELECT value FROM compliance_state WHERE key='csr_pem'").get()?.value;
     const csrFingerprint=db.prepare("SELECT value FROM compliance_state WHERE key='csr_fingerprint'").get()?.value;
+    const acceptance=await acceptanceForCurrentIssuer();
+    const readiness=getSetting(db,'compliance').mode==='production'
+      ? await activeProductionReadiness({profile:issuer,acceptance}) : null;
     const counts=db.prepare(`SELECT
       SUM(CASE WHEN operation='clearance' AND state='accepted' THEN 1 ELSE 0 END) cleared,
       SUM(CASE WHEN operation='reporting' AND state='accepted' THEN 1 ELSE 0 END) reported,
@@ -943,8 +947,9 @@ export function createApp({ dbFile, licensePath, tls, complianceIssuance = null,
       seller_errors:validateIdentity(company),
       company:{name_ar:company.name_ar,vat_number:company.vat_number,business_activity:savedBusinessActivity(company)},
       ...jobs.auditStatus(db),
-      production_ready:false,
-      official_sdk_validated:false,
+      production_ready:readiness?.productionReady === true,
+      official_sdk_validated:readiness?.officialSdkValidated === true,
+      production_readiness:readiness,
       issuer_configured:Boolean(issuer?.company_vat_matches&&issuer.registration_status==='registered'&&stored.issuer_matches&&stored.has_certificate&&stored.has_private_key),
       issuer_status:issuer?(issuer.registration_status==='registered'?'registered':'local_profile_unregistered'):'unconfigured',
       restart_required:getSetting(db,'compliance').mode!=='development'&&!complianceIssuanceInstance,
@@ -960,7 +965,7 @@ export function createApp({ dbFile, licensePath, tls, complianceIssuance = null,
       retries:db.prepare("SELECT COUNT(*) n FROM regulatory_queue WHERE state='retry'").get().n,
       uncertain:db.prepare("SELECT COUNT(*) n FROM regulatory_queue WHERE state='sending'").get().n,
       blocked:counts.blocked||0,
-      acceptance:await acceptanceForCurrentIssuer(),
+      acceptance,
       csr_generated:Boolean(csrPem),
       csr_regeneration_required:!hasIssuedCertificate(issuer, stored) && csrNeedsRegeneration(csrPem, savedBusinessActivity(company)),
       csr_pem:csrPem||null,
@@ -1156,6 +1161,54 @@ export function createApp({ dbFile, licensePath, tls, complianceIssuance = null,
     const stored=profile&&complianceSecretStore?.has()?await complianceSecretStore.load():null;
     const credential=stored?.issuer_id===profile?.local_id ? stored?.compliance_credential : null;
     return complianceAcceptance({ db, credential, environment:onboardingEnvironment() });
+  }
+  // One read-only, fail-closed readiness decision for all active-production views.
+  async function activeProductionReadiness({profile=issuerProfile(),acceptance}={}) {
+    const mode=getSetting(db,'compliance').mode;
+    const environment=onboardingEnvironment();
+    const currentAcceptance=acceptance??await acceptanceForCurrentIssuer();
+    return evaluateActiveProductionReadiness({
+      mode, environment,
+      engineConfigured:Boolean(complianceIssuanceInstance),
+      issuerConfigured:Boolean(profile?.company_vat_matches && profile.registration_status==='registered'),
+      csrConfigured:Boolean(complianceValue('csr_pem') && complianceValue('csr_config') && complianceValue('csr_fingerprint')),
+      resetPending:Boolean(complianceValue('issuer_reset_pending')),
+      legacyCredentials:legacyComplianceCredentialsExist(),
+      acceptance:currentAcceptance,
+      readOnboardingReadiness:()=>checkReadiness({
+        profile, db, complianceSecretStore, releaseEnvironment, storedCredentialState,
+        getSetting, validateIdentity, issuerProfile, complianceValue,
+        complianceAcceptance:async()=>currentAcceptance,
+        getOfficialSdkRuntime, checkOfficialSdkConfiguration
+      }),
+      verifyBinding:async()=>{
+        const stored=await complianceSecretStore.load();
+        const credential=stored?.production_credential;
+        const complianceCredential=stored?.compliance_credential;
+        const productionCsid=JSON.parse(complianceValue('csid_production')||'null');
+        const complianceCsid=JSON.parse(complianceValue('csid_compliance')||'null');
+        if(stored?.issuer_id!==profile.local_id || stored.certificate_revoked ||
+          unresolvedRenewal.has(stored.renewal?.status) ||
+          credential?.environment!=='production' || !credential.binarySecurityToken || !credential.secret ||
+          !credential.requestID || complianceCredential?.environment!=='production' ||
+          !complianceCredential.requestID || !complianceCredential.binarySecurityToken || !complianceCredential.secret ||
+          productionCsid?.status!=='active' || productionCsid.environment!=='production' ||
+          String(productionCsid.csid)!==String(credential.requestID) ||
+          complianceCsid?.status!=='active' || complianceCsid.environment!=='production' ||
+          String(complianceCsid.csid)!==String(complianceCredential.requestID)) {
+          throw new Error('Production credential binding failed');
+        }
+        await assertProductionKey(stored);
+        const certificate=decodeZatcaCertificate(credential.binarySecurityToken).certificate;
+        const installed=loadEcdsaCertificate(stored.certificate_pem);
+        const now=Date.now();
+        if(!certificate.raw.equals(installed.raw) ||
+          !(Date.parse(installed.validFrom)<=now && now<Date.parse(installed.validTo)) ||
+          !await matchesOnboardingKey(stored,certificate)) throw new Error('Production key/certificate mismatch');
+        return stored.certificate_pem;
+      },
+      verifyRevocation:certificate=>certificateRevocationState(certificate,'production')
+    });
   }
   const onboardingKey=path.resolve(dbFile);
   const onboardingBusy=()=>onboardingOperations.has(onboardingKey);
@@ -2011,7 +2064,15 @@ export function createApp({ dbFile, licensePath, tls, complianceIssuance = null,
     }
     step = 10; stepStatus = 'completed';
 
-    // Step 10: Readiness & activation
+    // Active production uses the same checks as the general status and manual recheck.
+    if (mode === 'production') {
+      const readiness=await activeProductionReadiness({profile:issuer,acceptance});
+      stepStatus=readiness.productionReady?'completed':'current';
+      if (!readiness.productionReady) errors.push(...readiness.checks.filter(row=>!row.passed).map(row=>row.name+': '+row.message));
+      return await buildFlowResponse(step, stepStatus, errors, warnings, { company, issuer, stored, csrPem, csrFingerprint, complianceCsid, productionCsid, otpData, complianceChecks, acceptance, mode, onboardingEnv, readiness });
+    }
+
+    // Step 10: Readiness & activation (non-production environments)
     const hasProductionCsid = productionCsid ? JSON.parse(productionCsid).status === 'active' : false;
     const engineReady = Boolean(complianceIssuanceInstance && stored.has_certificate && stored.has_private_key && stored.issuer_matches);
     const acceptancePassed = acceptance.pending === 0 && acceptance.passed === acceptance.total;
@@ -2059,7 +2120,8 @@ export function createApp({ dbFile, licensePath, tls, complianceIssuance = null,
         productionCsid: productionCsid ? JSON.parse(productionCsid) : null,
         production: data.sandboxTestPassed ? { sandboxTestPassed: true }
           : data.productionRejection ? { rejection: data.productionRejection } : undefined,
-        productionReady: onboardingEnv === 'production' && step === 10 && stepStatus === 'completed',
+        productionReady: data.readiness?.productionReady === true,
+        readiness: data.readiness,
       }
     };
   }
@@ -2317,6 +2379,8 @@ const environment = await getOnboardingEnvironment(db, releaseEnvironment);
     if(user.role!=='owner')throw new HttpError(403,'للمالك فقط');
     const profile=issuerProfile();
     if(!profile)throw new HttpError(409,'أنشئ ملف وحدة الإصدار المحلي أولاً');
+
+    if(getSetting(db,'compliance').mode==='production')return {ok:true,...await activeProductionReadiness({profile})};
 
     const result = await checkReadiness({
       profile,
