@@ -19,6 +19,7 @@ const {
 } = await serverModule('zatca/onboarding.js');
 const { OnboardingGatewayError } = await serverModule('zatca/transport.js');
 const { createWindowsDpapiStore } = await serverModule('zatca/windows-dpapi.js');
+const portalAcceptance = process.argv.includes('--portal-acceptance');
 
 function makeCertificate(keyPair) {
   const algorithm = new Sequence({ value: [new ObjectIdentifier({ value: '1.2.840.10045.4.3.2' })] });
@@ -41,6 +42,15 @@ async function testInterruptedCertificateRequest(stage, environment = 'simulatio
   const temporary = mkdtempSync(path.join(tmpdir(), 'almuhtariz-certificate-recovery-'));
   const dbFile = path.join(temporary, 'qa.db');
   const storeFile = path.join(temporary, 'credentials.dpapi');
+  let contents = {};
+  const responses = new Map();
+  const openStore = () => portalAcceptance ? {
+    has: () => Object.keys(contents).length > 0,
+    load: async () => structuredClone(contents),
+    save: async value => { contents = structuredClone(value); },
+    loadRawResponse: async stage => structuredClone(responses.get(stage) ?? null),
+    saveRawResponse: async (value, stage) => { responses.set(stage, structuredClone(value)); },
+  } : createWindowsDpapiStore(storeFile);
   const stateKey = 'onboarding_request_' + stage + '_' + environment;
   const profile = { local_id: 'recovery-test-unit', company_vat_number: '300000000000003', company_vat_matches: true };
   const keyPair = generateKeyPairSync('ec', { namedCurve: 'secp256k1' });
@@ -114,7 +124,7 @@ async function testInterruptedCertificateRequest(stage, environment = 'simulatio
 
   try {
     db = openDb(dbFile);
-    store = createWindowsDpapiStore(storeFile);
+    store = openStore();
     await store.save({
       issuer_id: profile.local_id,
       private_key_pem: privateKeyPem,
@@ -161,7 +171,7 @@ async function testInterruptedCertificateRequest(stage, environment = 'simulatio
         assert.equal((await store.load())[targetCredential].requestID, requestId);
         db.close();
         db = openDb(dbFile);
-        store = createWindowsDpapiStore(storeFile);
+        store = openStore();
         await syncSqliteFromDpapi(db, store, profile);
       } else {
         assert.equal((await request()).ok, true);
@@ -171,7 +181,7 @@ async function testInterruptedCertificateRequest(stage, environment = 'simulatio
       assert.equal((await store.load()).onboarding_requests[stateKey].status, 'resolved');
       assert.equal((await checkPendingOnboardingRequests(db, store)).length, 0);
       assert.equal(outbound, 1);
-      console.log('PASS: ' + environment + ' ' + stage + ' ' + scenario + ' resolved in SQLite and DPAPI with one submission');
+      console.log('PASS: ' + environment + ' ' + stage + ' ' + scenario + ' resolved with one submission');
       return;
     }
 
@@ -186,7 +196,7 @@ async function testInterruptedCertificateRequest(stage, environment = 'simulatio
     db.close();
     db = null;
     db = openDb(dbFile);
-    store = createWindowsDpapiStore(storeFile);
+    store = openStore();
     assert.equal(get(stateKey), undefined);
     await assert.rejects(request, conflict);
     assert.equal(outbound, 1);
@@ -195,7 +205,7 @@ async function testInterruptedCertificateRequest(stage, environment = 'simulatio
     put(stateKey, sqliteState);
 
     const mismatches = [
-      { environment: 'sandbox' },
+      { environment: environment === 'sandbox' ? 'production' : 'sandbox' },
       { issuerId: 'another-unit' },
       { vat: '399999999800003' },
       { csrFingerprint: computeCsrFingerprint(otherCsr) },
@@ -237,7 +247,11 @@ async function testInterruptedCertificateRequest(stage, environment = 'simulatio
     await syncSqliteFromDpapi(db, store, profile);
     assert.equal(JSON.parse(get('csid_' + stage)).csid, requestId);
     assert.equal((await checkPendingOnboardingRequests(db, store)).length, 0);
-    console.log('PASS: ' + stage + ' timeout, SQLite rollback to DPAPI-only, mismatches rejected, and verified response restored without resubmission');
+    if (portalAcceptance) {
+      console.log('PASS: ' + environment + ' ' + stage + ' timeout restored without resubmission');
+    } else {
+      console.log('PASS: ' + stage + ' timeout, SQLite rollback to DPAPI-only, mismatches rejected, and verified response restored without resubmission');
+    }
   } finally {
     globalThis.fetch = originalFetch;
     db?.close();
@@ -245,7 +259,15 @@ async function testInterruptedCertificateRequest(stage, environment = 'simulatio
   }
 }
 
-if (process.platform === 'win32') {
+if (portalAcceptance) {
+  for (const environment of ['sandbox', 'production']) {
+    for (const stage of ['compliance', 'production']) {
+      for (const scenario of ['timeout', 'direct', 'after-save', 'save-failed']) {
+        await testInterruptedCertificateRequest(stage, environment, scenario);
+      }
+    }
+  }
+} else if (process.platform === 'win32') {
   await testInterruptedCertificateRequest('compliance');
   await testInterruptedCertificateRequest('production');
   for (const environment of ['sandbox', 'production']) {

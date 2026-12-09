@@ -110,5 +110,12 @@ try{
 }finally{
   await new Promise(resolve=>server.close(resolve));
   db.close();
-  fs.rmSync(directory,{recursive:true,force:true});
+  try {
+    if (storedCredentials?.key_id) {
+      const { deleteKey } = await import('../server/zatca/windows-ksp.js');
+      await deleteKey(storedCredentials.key_id);
+    }
+  } finally {
+    fs.rmSync(directory,{recursive:true,force:true});
+  }
 }

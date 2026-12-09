@@ -2222,7 +2222,6 @@ const environment = await getOnboardingEnvironment(db, releaseEnvironment);
       const storedCredentials = await complianceSecretStore.load();
       const complianceRequestID = storedCredentials.compliance_credential?.requestID;
       const environment = storedCredentials.compliance_credential?.environment;
-      const requiresVerifiedEvidence = environment === 'simulation' || environment === 'production';
       const checkResults = [];
       for (const doc of samples.documents) {
         const existing = JSON.parse(complianceValue('onboarding_checks') || '{}')[doc.key];
@@ -2232,7 +2231,7 @@ const environment = await getOnboardingEnvironment(db, releaseEnvironment);
           && existing.environment === environment
           && ['PASS', 'WARNING'].includes(existing.status)
           && existing.sdk?.xmlSha256 === crypto.createHash('sha256').update(doc.xml).digest('base64')
-          && (!requiresVerifiedEvidence || existing.sdk?.invoiceHash === doc.invoiceHash)
+          && existing.sdk?.invoiceHash === doc.invoiceHash
           && typeof existing.invoiceHash === 'string' && existing.invoiceHash
           && existing.invoiceHash === doc.invoiceHash
           && typeof existing.uuid === 'string' && existing.uuid
@@ -2253,6 +2252,7 @@ const environment = await getOnboardingEnvironment(db, releaseEnvironment);
           db,
           complianceSecretStore,
           releaseEnvironment,
+          reuseAuthorityEvidence: environment === 'sandbox' || environment === 'production',
           ...testHooks,
         });
         checkResults.push({ key: doc.key, ...result });

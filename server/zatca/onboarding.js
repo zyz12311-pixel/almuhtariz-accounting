@@ -579,7 +579,7 @@ export async function checkComplianceDocument(options) {
   }
 }
 
-async function performComplianceDocumentCheck({ profile, xml, key, db, complianceSecretStore, releaseEnvironment, signWithOfficialSdk: customSignWithOfficialSdk, validateWithOfficialSdk: customValidateWithOfficialSdk }, { persist, write, secrets, safeList }) {
+async function performComplianceDocumentCheck({ profile, xml, key, db, complianceSecretStore, releaseEnvironment, reuseAuthorityEvidence = false, signWithOfficialSdk: customSignWithOfficialSdk, validateWithOfficialSdk: customValidateWithOfficialSdk }, { persist, write, secrets, safeList }) {
   const environment = await getOnboardingEnvironment(db, releaseEnvironment);
   persist({ environment });
   const signFn = customSignWithOfficialSdk || signWithOfficialSdk;
@@ -709,6 +709,20 @@ async function performComplianceDocumentCheck({ profile, xml, key, db, complianc
     throw new Error('XML failed the official SDK hash, QR or signature evidence check');
   }
 
+  const sdkEvidence = { xmlSha256, invoiceHash: sdk.invoiceHash, checks: sdk.checks, validatedAt: sdk.validatedAt, expectedPih };
+  const previous = checks[docKey];
+  if (reuseAuthorityEvidence && previous?.passed === true && ['PASS', 'WARNING'].includes(previous.status) &&
+      previous.environment === environment && previous.requestID === credentials.requestID &&
+      previous.uuid === uuid && previous.invoiceHash === invoiceHash && previous.sdk?.xmlSha256 === xmlSha256 &&
+      Number.isFinite(Date.parse(previous.checked_at))) {
+    const attempt = tx(db, () => {
+      checks[docKey] = { ...previous, sdk: sdkEvidence };
+      write.run('onboarding_checks', JSON.stringify(checks));
+      return persist({ stage: 'save_result', outcome: 'passed', validationStatus: previous.status, reusedAuthorityResult: true });
+    });
+    return { key: docKey, passed: true, uuid, invoiceHash, attempt, checks };
+  }
+
   persist({ stage: 'authority' });
   const result = await requestOnboarding({
     environment,
@@ -747,9 +761,7 @@ async function performComplianceDocumentCheck({ profile, xml, key, db, complianc
     uuid,
     checked_at: new Date().toISOString(),
     status: validation?.status || 'UNKNOWN',
-    sdk: sdk?.passed && sdk.xmlSha256 === xmlSha256 ? {
-      xmlSha256, invoiceHash: sdk.invoiceHash, checks: sdk.checks, validatedAt: sdk.validatedAt, expectedPih,
-    } : null,
+    sdk: sdkEvidence,
     warnings,
     errors,
   };

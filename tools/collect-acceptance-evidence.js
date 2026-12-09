@@ -6,10 +6,12 @@ import { createHash } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { acceptanceRuntimeDigest } from '../server/compliance-acceptance.js';
 
-const [output] = process.argv.slice(2);
+const [output, mode] = process.argv.slice(2);
+const portalAcceptance = mode === '--portal-acceptance';
 if (!output || process.platform !== 'win32' ||
+    (mode && !portalAcceptance) ||
     !['ZATCA_JAVA','ZATCA_XMLSEC_CLASSPATH','ZATCA_SDK_HOME'].every(name => process.env[name])) {
-  throw new Error('Usage on Windows with Java, Santuario and SDK configured: node tools/collect-acceptance-evidence.js <new-output-directory>');
+  throw new Error('Usage on Windows with Java, Santuario and SDK configured: node tools/collect-acceptance-evidence.js <new-output-directory> [--portal-acceptance]');
 }
 
 const root = fileURLToPath(new URL('../', import.meta.url));
@@ -23,15 +25,15 @@ globalThis.fetch = (input, options) => {
   return fetchLocal(input, options);
 };`;
 
-function runTest(file, log, localProfile) {
+function runTest(file, log, localProfile, ...args) {
   const outputFile = path.join(directory, log);
   const env = { ...process.env, LOCALAPPDATA: localProfile };
   for (const name of ['ZATCA_ACCEPTANCE_EVIDENCE','ZATCA_ACCEPTANCE_PUBLIC_KEY','AL_MUHTARIZ_TEST_SANDBOX','AL_MUHTARIZ_TEST_PRODUCTION']) delete env[name];
   const descriptor = fs.openSync(outputFile, 'wx');
   let result;
   try {
-    result = spawnSync(process.execPath, ['--no-warnings', '--import', `data:text/javascript,${encodeURIComponent(importGuard)}`, file], {
-      cwd: root, env, stdio: ['ignore', descriptor, descriptor], windowsHide: true,
+    result = spawnSync(process.execPath, ['--no-warnings', '--import', `data:text/javascript,${encodeURIComponent(importGuard)}`, file, ...args], {
+      cwd: root, env, stdio: ['ignore', descriptor, descriptor], windowsHide: true, timeout: portalAcceptance ? 180_000 : undefined,
     });
   } finally { fs.closeSync(descriptor); }
   fs.appendFileSync(outputFile, `\n${file} exit=${result.status}\n`);
@@ -43,18 +45,39 @@ function runTest(file, log, localProfile) {
 
 const profile = fs.mkdtempSync(path.join(os.tmpdir(), 'almuhtariz-acceptance-profile-'));
 try {
-  const paths = runTest('tests/release-paths.js', 'release-paths.log', profile);
-  const suite = runTest('tests/run.js', 'tests-run.log', profile);
+  const run = (name, ...args) => runTest(`tests/${name}.js`, `${name}.log`, profile, ...args);
+  const paths = run('release-paths', ...(portalAcceptance ? [mode] : []));
+  const suite = portalAcceptance ? null : runTest('tests/run.js', 'tests-run.log', profile);
+  const check = (name, ...args) => suite ?? run(name, ...args);
+  const issuanceApi = check('zatca-issuance-api');
+  const interruption = check('zatca-failure-injection', mode);
+  const issuance = check('zatca-issuance');
+  const maintenance = check('maintenance');
+  const dpapi = check('windows-dpapi');
+  const identity = check('issuer-identity');
+  const accounting = check('test');
+  const migrations = check('migrations', mode);
+  const c14n = check('zatca-c14n-vectors');
+  const ksp = check('windows-ksp');
   const requirements = {
-    'concurrent-issuance': [[suite, 'PASS: concurrent invoice requests preserve consecutive ICV/PIH']],
-    'network-interruption': [[suite, 'PASS: compliance timeout, SQLite rollback to DPAPI-only'],
-      [suite, 'PASS: production timeout, SQLite rollback to DPAPI-only']],
-    'certificate-expiry': [[suite, 'PASS: expired and revoked certificates block issuance before transport']],
-    'backup-restore': [[suite, 'verified WAL backup restore'], [suite, 'PASS: Windows DPAPI store protects test keys, restores them']],
-    'entity-isolation': [[paths, 'separate data, backup and credential paths'], [suite, 'owner-only local EGS profile, stable identity, VAT binding, and credential-to-issuer binding']],
-    'accounting-regression': [[suite, 'نجحت 30 مجموعة اختبارات'], [suite, 'PASS: v28/v30 to v31 preserve populated rows, XML, journals'],
-      [suite, 'PASS: first sandbox invoice after v30 upgrade'], [suite, 'PASS: C14N 1.1'], [suite, 'PASS: production KSP secp256k1']],
+    'concurrent-issuance': [[issuanceApi, 'PASS: concurrent invoice requests preserve consecutive ICV/PIH']],
+    'network-interruption': portalAcceptance ? ['sandbox', 'production'].flatMap(environment =>
+      ['compliance', 'production'].map(stage => [interruption, `PASS: ${environment} ${stage} timeout restored without resubmission`]))
+      : [[interruption, 'PASS: compliance timeout, SQLite rollback to DPAPI-only'],
+        [interruption, 'PASS: production timeout, SQLite rollback to DPAPI-only']],
+    'certificate-expiry': [[issuance, 'PASS: expired and revoked certificates block issuance before transport']],
+    'backup-restore': [[maintenance, 'verified WAL backup restore'], [dpapi, 'PASS: Windows DPAPI store protects test keys, restores them']],
+    'entity-isolation': [[paths, 'separate data, backup and credential paths'], [identity, 'owner-only local EGS profile, stable identity, VAT binding, and credential-to-issuer binding']],
+    'accounting-regression': [[accounting, 'نجحت 30 مجموعة اختبارات'], [migrations, 'PASS: v28/v30 to v31 preserve populated rows, XML, journals'],
+      [migrations, 'PASS: first sandbox invoice after v30 upgrade'], [c14n, 'PASS: C14N 1.1'], [ksp, 'PASS: production KSP secp256k1']],
   };
+  if (portalAcceptance) {
+    requirements['network-interruption'].push([dpapi, 'PASS: Windows DPAPI store protects test keys, restores them']);
+    requirements['accounting-regression'].push(
+      [run('commercial'), 'PASS: purchases, unit conversions, linked returns'],
+      [run('inventory'), 'عدم تكرار الحركة والترقية'],
+    );
+  }
   const items = {};
   for (const [id, expected] of Object.entries(requirements)) {
     if (!expected.every(([log, marker]) => log.content.includes(marker))) {

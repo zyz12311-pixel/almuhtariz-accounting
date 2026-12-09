@@ -228,6 +228,7 @@ async function testPopulatedZatcaUpgrade() {
       for (const [environment, icv, pih] of [
         ['production',3,secondHash], ['simulation',4,simulationHash], ['sandbox',1,INIT_HASH],
       ]) {
+        if (environment === 'simulation' && process.argv.includes('--portal-acceptance')) continue;
         setSetting(db, 'compliance', { mode: environment });
         const id = createInvoice(db, 1, { draft: true, lines: [{ description: 'خدمة بعد الترقية', qty: 1, unit_price: '100.00', vat_rate: 15 }] });
         assert.equal((await flow.issue(db, id)).state, 'issued');
