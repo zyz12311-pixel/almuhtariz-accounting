@@ -272,5 +272,6 @@ export async function requestOnboarding({environment, stage, otp, csr, requestId
     }
     throw new OnboardingGatewayError('رد الهيئة لا يحتوي على بيانات الربط المطلوبة. راجع حالة الوحدة في بوابة فاتورة', 502, 502, {stage, timestamp: new Date().toISOString()});
   }
-  return stage === 'check' ? {...result, httpStatus: response.status} : result;
+  return stage === 'check' || (environment === 'sandbox' && stage === 'production')
+    ? {...result, httpStatus: response.status} : result;
 }

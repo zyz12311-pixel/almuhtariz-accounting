@@ -61,6 +61,7 @@ import {
   resumeOnboarding,
   checkPendingOnboardingRequests,
   handleUnknownOnboardingResult,
+  isSandboxOperatingExample,
   syncSqliteFromDpapi,
 } from './zatca/onboarding.js';
 import { getOfficialSdkRuntime, checkOfficialSdkConfiguration, signWithKsp } from './zatca/runtime-sdk.js';
@@ -1994,7 +1995,9 @@ export function createApp({ dbFile, licensePath, tls, complianceIssuance = null,
       step = 9; stepStatus = 'current';
       let productionRejection;
       const raw=storedCreds?.production_raw_response;
-      if(onboardingEnv==='sandbox' && raw?.environment===onboardingEnv &&
+      const sandboxTestPassed = onboardingEnv === 'sandbox' &&
+        isSandboxOperatingExample({ profile: issuer, stored: storedCreds, csrPem });
+      if(!sandboxTestPassed && onboardingEnv==='sandbox' && raw?.environment===onboardingEnv &&
           storedCreds.issuer_id===issuer?.local_id && raw.binarySecurityToken){
         try {
           const {certificate}=decodeZatcaCertificate(raw.binarySecurityToken);
@@ -2003,8 +2006,8 @@ export function createApp({ dbFile, licensePath, tls, complianceIssuance = null,
           // An unreadable response cannot establish a key mismatch.
         }
       }
-      if(!productionRejection)errors.push('يجب طلب CSID الإنتاج بعد اجتياز فحوصات الامتثال.');
-      return await buildFlowResponse(step, stepStatus, errors, warnings, { company, issuer, stored, csrPem, csrFingerprint, complianceCsid, productionCsid, otpData, complianceChecks, acceptance, mode, onboardingEnv, productionRejection });
+      if(!sandboxTestPassed && !productionRejection)errors.push('يجب طلب CSID الإنتاج بعد اجتياز فحوصات الامتثال.');
+      return await buildFlowResponse(step, stepStatus, errors, warnings, { company, issuer, stored, csrPem, csrFingerprint, complianceCsid, productionCsid, otpData, complianceChecks, acceptance, mode, onboardingEnv, productionRejection, sandboxTestPassed });
     }
     step = 10; stepStatus = 'completed';
 
@@ -2054,7 +2057,8 @@ export function createApp({ dbFile, licensePath, tls, complianceIssuance = null,
         complianceChecks: complianceChecks ? JSON.parse(complianceChecks) : null,
         acceptance: { total: acceptance.total, passed: acceptance.passed, pending: acceptance.pending, failed: acceptance.failed },
         productionCsid: productionCsid ? JSON.parse(productionCsid) : null,
-        production: data.productionRejection ? { rejection: data.productionRejection } : undefined,
+        production: data.sandboxTestPassed ? { sandboxTestPassed: true }
+          : data.productionRejection ? { rejection: data.productionRejection } : undefined,
         productionReady: onboardingEnv === 'production' && step === 10 && stepStatus === 'completed',
       }
     };

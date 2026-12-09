@@ -57,6 +57,7 @@ async function testInterruptedCertificateRequest(stage, environment = 'simulatio
   const privateKeyPem = keyPair.privateKey.export({ type: 'pkcs8', format: 'pem' });
   const certificate = makeCertificate(keyPair);
   const token = certificate.raw.toString('base64');
+  const unrelatedPair = generateKeyPairSync('ec', { namedCurve: 'secp256k1' });
   const csrConfig = {
     commonName: 'QA-original-unit', serialNumber: '1-QA|2-Test|3-recovery-test-unit',
     organizationIdentifier: profile.company_vat_number, organizationUnitName: 'QA Branch',
@@ -69,8 +70,10 @@ async function testInterruptedCertificateRequest(stage, environment = 'simulatio
   const complianceId = 'qa-compliance-id';
   const requestId = stage === 'production' ? 'qa-production-id' : complianceId;
   const isProduction = stage === 'production';
+  const responseToken = scenario === 'mismatched-operating-certificate'
+    ? makeCertificate(unrelatedPair).raw.toString('base64') : token;
   const raw = {
-    binarySecurityToken: token, secret: 'isolated-test-secret', requestID: requestId,
+    binarySecurityToken: responseToken, secret: 'isolated-test-secret', requestID: requestId,
     environment, issuerId: profile.local_id, vat: profile.company_vat_number, csrFingerprint,
     ...(isProduction ? { complianceRequestId: complianceId } : {}),
   };
@@ -133,9 +136,16 @@ async function testInterruptedCertificateRequest(stage, environment = 'simulatio
         compliance_credential: { binarySecurityToken: token, secret: raw.secret, requestID: complianceId, environment },
       } : {}),
     });
-    put('csr_pem', csrPem);
+    put('csr_pem', scenario === 'mismatched-csr'
+      ? createZatcaCsr({ privateKeyPem: unrelatedPair.privateKey.export({ type: 'pkcs8', format: 'pem' }), config: csrConfig }).csrPem
+      : csrPem);
     put('csr_config', JSON.stringify(csrConfig));
     if (isProduction) {
+      if (scenario === 'mismatched-compliance-certificate') {
+        const stored = await store.load();
+        await store.save({ ...stored, compliance_credential: { ...stored.compliance_credential,
+          binarySecurityToken: makeCertificate(unrelatedPair).raw.toString('base64') } });
+      }
       put('csid_compliance', JSON.stringify({ csid: complianceId, environment, status: 'active' }));
       put('onboarding_checks', JSON.stringify(Object.fromEntries(getRequiredComplianceKeys('1000')
         .map(key => [key, { requestID: complianceId, passed: true }]))));
@@ -145,9 +155,34 @@ async function testInterruptedCertificateRequest(stage, environment = 'simulatio
       const path = { simulation: 'simulation', sandbox: 'developer-portal', production: 'core' }[environment];
       assert.equal(new URL(url).pathname, '/e-invoicing/' + path + (isProduction ? '/production/csids' : '/compliance'));
       assert.equal(options.method, 'POST');
+      if (isProduction) {
+        assert.equal(options.headers['Accept-Version'], 'V2');
+        assert.equal(options.headers.Authorization, 'Basic ' + Buffer.from(token + ':' + raw.secret).toString('base64'));
+        assert.deepEqual(JSON.parse(options.body), { compliance_request_id: complianceId });
+      }
       if (scenario !== 'timeout') return Response.json(raw);
       throw Object.assign(new Error('Isolated authority timeout'), { name: 'TimeoutError' });
     };
+
+    if (scenario === 'mismatched-csr' || scenario === 'mismatched-compliance-certificate') {
+      await assert.rejects(request, conflict);
+      assert.equal(outbound, 0);
+      assert.equal(get(stateKey), undefined);
+      console.log(`PASS: ${environment} ${scenario} blocked before transmission`);
+      return;
+    }
+    if (scenario === 'mismatched-operating-certificate') {
+      await assert.rejects(request, conflict);
+      assert.equal(JSON.parse(get(stateKey)).status, 'pending');
+      assert.equal(get('csid_production'), undefined);
+      assert.equal((await store.load()).production_credential, undefined);
+      assert.equal((await store.loadRawResponse('production')).binarySecurityToken, responseToken);
+      await assert.rejects(request, conflict);
+      assert.equal(outbound, 1);
+      assert.equal(saved, 0);
+      console.log(`PASS: ${environment} mismatched operating certificate preserved for review without resubmission`);
+      return;
+    }
 
     if (scenario !== 'timeout') {
       const interrupted = new Error('Interrupted before request closure');
@@ -265,6 +300,9 @@ if (portalAcceptance) {
       for (const scenario of ['timeout', 'direct', 'after-save', 'save-failed']) {
         await testInterruptedCertificateRequest(stage, environment, scenario);
       }
+    }
+    for (const scenario of ['mismatched-csr', 'mismatched-compliance-certificate', 'mismatched-operating-certificate']) {
+      await testInterruptedCertificateRequest('production', environment, scenario);
     }
   }
 } else if (process.platform === 'win32') {

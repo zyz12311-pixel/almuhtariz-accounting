@@ -8,7 +8,8 @@ import { getSetting as readSetting, INIT_HASH } from '../core.js';
 import { signWithOfficialSdk } from './runtime-sdk.js';
 import { validateWithOfficialSdk } from './runtime-sdk.js';
 import { getOfficialSdkRuntime, checkOfficialSdkConfiguration } from './runtime-sdk.js';
-import { decodeZatcaCertificate, computeCsrFingerprint } from './node-crypto.js';
+import { decodeZatcaCertificate, computeCsrFingerprint, loadEcdsaPrivateKey } from './node-crypto.js';
+import { verifyZatcaCsr } from './csr.js';
 
 export async function getOnboardingEnvironment(db, releaseEnvironment) {
   return ['simulation', 'production', 'sandbox'].includes(releaseEnvironment)
@@ -113,6 +114,79 @@ function readOnboardingState(db, key) {
   return row ? JSON.parse(row.value) : null;
 }
 
+function certificatePublicKeyFingerprint(certificate) {
+  return crypto.createHash('sha256').update(certificate.publicKey.export({ format: 'der', type: 'spki' })).digest('hex');
+}
+
+// SHA-256 of the public key in the documented Developer Portal Swagger response.
+const sandboxExamplePublicKey = '54f60513569c656c93d0818103368442b6ff9b95d5d7078c0bceef3a45dd8682';
+
+export function isSandboxOperatingExample({ profile, stored, csrPem }) {
+  const response = stored?.production_raw_response;
+  const compliance = stored?.compliance_credential;
+  if (!profile?.company_vat_matches || !csrPem || stored?.issuer_id !== profile.local_id ||
+      compliance?.environment !== 'sandbox' || response?.environment !== 'sandbox' ||
+      !response.requestID || !response.secret || !compliance.requestID ||
+      (response.httpStatus !== undefined && response.httpStatus !== 200) ||
+      response.issuerId !== profile.local_id || response.vat !== profile.company_vat_number ||
+      response.csrFingerprint !== computeCsrFingerprint(csrPem) ||
+      String(response.complianceRequestId) !== String(compliance.requestID)) return false;
+  try {
+    return certificatePublicKeyFingerprint(decodeZatcaCertificate(response.binarySecurityToken).certificate) === sandboxExamplePublicKey;
+  } catch {
+    return false;
+  }
+}
+
+async function verifyOperatingRequestLinkage(profile, stored, csr, environment) {
+  let verified;
+  let issuerKey;
+  try {
+    verified = verifyZatcaCsr(csr);
+    if (stored.key_id) {
+      const { getPublicKeySpki } = await import('./windows-ksp.js');
+      issuerKey = await getPublicKeySpki(stored.key_id);
+    } else {
+      const key = loadEcdsaPrivateKey(stored.private_key_pem).nodeKey;
+      issuerKey = crypto.createPublicKey(key).export({ format: 'der', type: 'spki' });
+    }
+  } catch {
+    throw new OnboardingGatewayError('تعذر التحقق من طلب CSR أو مفتاح وحدة الإصدار قبل طلب شهادة التشغيل', 409);
+  }
+  if (verified.config.organizationIdentifier !== profile.company_vat_number ||
+      verified.publicKeyFingerprint !== crypto.createHash('sha256').update(issuerKey).digest('hex')) {
+    throw new OnboardingGatewayError('طلب CSR لا يطابق هوية المنشأة أو مفتاح وحدة الإصدار', 409);
+  }
+
+  const compliance = stored.compliance_credential;
+  const recorded = stored.compliance_raw_response;
+  if (recorded?.csrFingerprint && (recorded.csrFingerprint !== computeCsrFingerprint(csr) ||
+      recorded.environment !== environment || recorded.issuerId !== profile.local_id ||
+      recorded.vat !== profile.company_vat_number || String(recorded.requestID) !== String(compliance.requestID))) {
+    throw new OnboardingGatewayError('بيانات طلب شهادة الامتثال المحفوظة لا تطابق CSR الحالي ووحدة الإصدار', 409);
+  }
+  const certificate = decodeZatcaCertificate(compliance.binarySecurityToken).certificate;
+  const now = Date.now();
+  if (!(Date.parse(certificate.validFrom) <= now && now < Date.parse(certificate.validTo)) ||
+      certificatePublicKeyFingerprint(certificate) !== verified.publicKeyFingerprint) {
+    throw new OnboardingGatewayError('شهادة الامتثال خارج فترة صلاحيتها أو لا تطابق المفتاح العام في CSR', 409);
+  }
+  return verified.publicKeyFingerprint;
+}
+
+function verifyOperatingResponse(result, fingerprint, environment) {
+  const certificate = decodeZatcaCertificate(result.binarySecurityToken).certificate;
+  if (certificatePublicKeyFingerprint(certificate) !== fingerprint) {
+    throw new OnboardingGatewayError(environment === 'sandbox'
+      ? 'أعادت Sandbox شهادة تشغيل بمفتاح عام مختلف عن مفتاح الوحدة. رفض المحترز حفظها.'
+      : 'شهادة التشغيل المستلمة لا تطابق المفتاح العام في CSR. راجع حالة الطلب في بوابة فاتورة.', 409);
+  }
+  const now = Date.now();
+  if (!(Date.parse(certificate.validFrom) <= now && now < Date.parse(certificate.validTo))) {
+    throw new OnboardingGatewayError('شهادة التشغيل المستلمة خارج فترة صلاحيتها', 409);
+  }
+}
+
 async function resolvePendingOnboardingRequest(db, store, stage, environment, status = 'failed') {
   const key = 'onboarding_request_' + stage + '_' + environment;
   const state = readOnboardingState(db, key);
@@ -152,6 +226,10 @@ export async function handleUnknownOnboardingResult({ profile, db, complianceSec
         (state.requestId && !matchingRequestIds.includes(String(state.requestId)))
       ))) {
     throw new OnboardingGatewayError('تعذر التحقق من الاستجابة المحفوظة للطلب المعلق. راجع حالة الطلب في بوابة فاتورة قبل إعادة الطلب.', 409);
+  }
+  if (stage === 'production' && ['sandbox', 'production'].includes(environment)) {
+    const publicKey = await verifyOperatingRequestLinkage(profile, stored, csr, environment);
+    verifyOperatingResponse(raw, publicKey, environment);
   }
   const result = await saveNewOnboardingCredential(profile, stage, raw, environment);
   await resolvePendingOnboardingRequest(db, complianceSecretStore, stage, environment, 'resolved');
@@ -819,14 +897,11 @@ export async function requestProductionCsid({ profile, db, complianceSecretStore
     throw new Error('أكمل فحوصات الامتثال المطلوبة أولاً');
   }
 
-  // Acceptance is a separate activation gate. The current acceptance catalog
-  // is static (16 pending), so it cannot prove whether the authority approved
-  // the six compliance documents; authoritative checks are validated above.
-  // Do not block requesting the production CSID on the static catalog.
-
   const csrPem = db.prepare("SELECT value FROM compliance_state WHERE key='csr_pem'").get()?.value;
   const savedResponse = await complianceSecretStore.loadRawResponse?.('production');
   if (savedResponse) return handleUnknownOnboardingResult({profile,db,complianceSecretStore,releaseEnvironment,saveNewOnboardingCredential,stage:'production',environment});
+  const publicKey = ['sandbox', 'production'].includes(environment)
+    ? await verifyOperatingRequestLinkage(profile, stored, csrPem, environment) : null;
 
   const result = await submitCertificateRequest({ db,complianceSecretStore,environment,stage:'production', csrPem, requestId: credentials.requestID,
     send: () => requestOnboarding({
@@ -846,6 +921,7 @@ export async function requestProductionCsid({ profile, db, complianceSecretStore
   // Update request state with ZATCA production requestID (may differ from compliance requestID)
   await recordOnboardingRequestState(db, complianceSecretStore, 'production', environment, csrPem, result.requestID);
 
+  if (publicKey) verifyOperatingResponse(result, publicKey, environment);
   const credential = await saveNewOnboardingCredential(profile, 'production', result, environment);
   await resolvePendingOnboardingRequest(db, complianceSecretStore, 'production', environment, 'resolved');
   return credential;

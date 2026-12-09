@@ -1,11 +1,13 @@
 import assert from 'node:assert/strict';
 import { renderCompliance } from '../web/compliance.js';
 
-for (const [environment, step, label, rejectionSaved, activeCertificate] of [
+for (const [environment, step, label, rejectionSaved, activeCertificate, sandboxExamplePassed] of [
   ['sandbox', 9, 'طلب شهادة تشغيل Sandbox', true],
   ['sandbox', 9, 'طلب شهادة تشغيل Sandbox', false],
+  ['sandbox', 9, 'طلب شهادة تشغيل Sandbox', false, false, true],
   ['sandbox', 10, 'طلب شهادة تشغيل Sandbox', false, true],
   ['production', 9, 'طلب CSID الإنتاج'],
+  ['production', 9, 'طلب CSID الإنتاج', false, false, true],
   ['production', 8, 'طلب CSID الإنتاج'],
   ['simulation', 10, 'طلب CSID الإنتاج', false, true],
 ]) {
@@ -16,7 +18,7 @@ for (const [environment, step, label, rejectionSaved, activeCertificate] of [
     step, totalSteps: 10, onboarding_environment: environment, errors: [], warnings: [],
     details: {
       acceptance, company: {}, key: {}, csr: {}, otp: {}, complianceCsid,
-      production: rejectionSaved ? { rejection } : undefined,
+      production: rejectionSaved ? { rejection } : sandboxExamplePassed ? { sandboxTestPassed: true } : undefined,
     },
   };
   const samples = ['388:01', '381:01', '383:01', '388:02', '381:02', '383:02']
@@ -43,7 +45,8 @@ for (const [environment, step, label, rejectionSaved, activeCertificate] of [
   const button = html.match(/<button[^>]+id="flow-prod-request"[^>]*>[^<]+<\/button>/)?.[0];
   if (activeCertificate) assert.equal(button, undefined);
   else assert.ok(button?.includes(label));
-  if (!activeCertificate) assert.equal(/\bdisabled\b/.test(button), step !== 9);
+  const sampleRecognized = environment === 'sandbox' && Boolean(sandboxExamplePassed);
+  if (!activeCertificate) assert.equal(/\bdisabled\b/.test(button), step !== 9 || sampleRecognized);
   const selector = html.match(/<select id="onboarding-check-source"[^>]*>[\s\S]*?<\/select>/)?.[0];
   assert.ok(selector);
   for (const { key, number } of samples) {
@@ -54,7 +57,9 @@ for (const [environment, step, label, rejectionSaved, activeCertificate] of [
   assert.match(html, /<input id="onboarding-check-xml"[^>]+\bhidden\b/);
   const trialSucceeded = 'نجح اختبار طلب الشهادة في Sandbox';
   const operatingInactive = 'شهادة التشغيل غير مفعّلة للوحدة.';
-  assert.equal(html.includes(trialSucceeded), environment === 'sandbox' && Boolean(rejectionSaved || activeCertificate));
+  assert.equal(html.includes(trialSucceeded), environment === 'sandbox' && Boolean(sandboxExamplePassed || activeCertificate));
+  assert.equal(html.includes('أعادت البوابة شهادة تحمل مفتاح المثال'), sampleRecognized);
+  assert.equal(html.includes('id="flow-sandbox-example-passed"'), sampleRecognized);
   assert.equal(html.includes(operatingInactive), environment === 'sandbox' && !activeCertificate);
   assert.equal(html.includes(rejection), Boolean(rejectionSaved));
   assert.equal(html.includes('شهادة التشغيل محفوظة ونشطة في Sandbox'), environment === 'sandbox' && Boolean(activeCertificate));
