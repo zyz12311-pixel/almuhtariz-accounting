@@ -64,6 +64,10 @@ export async function renderCompliance({api,shell,esc,loadSignal}){
     const acceptancePassed = state.acceptance?.pending === 0 && state.acceptance?.passed === state.acceptance?.total;
     if (state.production_ready) {
       productionAlert = '<section class="compliance-alert" role="status" style="background:#e8f5e9;border-color:#4caf50;color:#2e7d32;"><strong>الإنتاج مفعّل وجاهز</strong><span>محرك الإصدار الرسمي جاهز، شهادة الإنتاج نشطة، وقائمة القبول مكتملة.</span></section>';
+    } else if (Array.isArray(state.production_readiness?.checks)) {
+      const blockers=state.production_readiness.checks.filter(check=>!check.passed);
+      const explanation=blockers.map(check=>esc(check.name+': '+check.message)).join('؛ ');
+      productionAlert = '<section class="compliance-alert" role="status"><strong>الإنتاج مفعّل لكن الجاهزية غير مكتملة</strong><span>'+ (explanation || 'أعد فحص الجاهزية') +'</span></section>';
     } else if (hasProductionCsid && engineReady && acceptancePassed) {
       productionAlert = '<section class="compliance-alert" role="status" style="background:#fff3e0;border-color:#ff9800;color:#e65100;"><strong>الإنتاج مفعّل لكن المحرك غير جاهز</strong><span>يرجى التحقق من حالة محرك الإصدار والشهادة.</span></section>';
     } else if (hasProductionCsid) {
