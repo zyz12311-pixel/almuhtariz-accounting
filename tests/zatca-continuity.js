@@ -1,0 +1,166 @@
+import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
+import fs from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
+import { openDb } from '../server/db.js';
+import { nowRiyadh } from '../server/lib.js';
+import { claimComplianceWork, createInvoice, getInvoice, legacyCrlBlock, missingCrlBlock, prepareComplianceIssue,
+  recordClearanceAccepted, recordComplianceCredentialStatus, resumeCrlBlockedWork, seedCompany, setSetting } from '../server/core.js';
+import { createComplianceIssuance } from '../server/zatca/issuance.js';
+import { createOnlineCrlFetcher } from '../server/zatca/online-revocation.js';
+import { certificateRevocationEvidence } from '../server/zatca/revocation.js';
+import { archivedSigningCertificate } from '../server/zatca/runtime-sdk.js';
+import { renderInvoice } from '../server/render.js';
+import { invoiceIssued, pendingInvoiceMessage } from '../web/invoice-outcome.js';
+import { diagnosticPki } from './fixtures/zatca-diagnostic-pki.js';
+
+const root = await fs.mkdtemp(path.join(os.tmpdir(), 'almuhtariz-continuity-'));
+const db = openDb(path.join(root, 'continuity.db'));
+const company = { name_ar:'منشأة اختبار الاستمرارية',vat_number:'300000000000003',cr_number:'1234567890',street:'شارع الاختبار',
+  building_number:'1234',district:'حي الاختبار',city:'الرياض',postal_code:'12345',country_code:'SA' };
+const pki = diagnosticPki();
+const expiry = pki.leaf.validToDate.toISOString();
+const valid = {state:'valid',expiresAt:expiry};
+const missing = {state:'unknown',code:'crl-missing',expiresAt:expiry};
+const authorized = {state:'authorized',evidence:'crl-missing',expiresAt:expiry};
+const partner = () => Number(db.prepare(`INSERT INTO parties(name_ar,vat_number,entity_type,street,building_number,district,city,postal_code,country_code)
+  VALUES(?,?,?,?,?,?,?,?,?)`).run('عميل اختبار','399999999800003','business',company.street,company.building_number,company.district,company.city,company.postal_code,'SA').lastInsertRowid);
+const qr = Buffer.from('test qr').toString('base64');
+const withQr = xml => xml.replace('</Invoice>',`<cac:AdditionalDocumentReference><cbc:ID>QR</cbc:ID><cac:Attachment><cbc:EmbeddedDocumentBinaryObject>${qr}</cbc:EmbeddedDocumentBinaryObject></cac:Attachment></cac:AdditionalDocumentReference></Invoice>`);
+const hash = xml => createHash('sha256').update(xml).digest('base64');
+const queue = id => db.prepare('SELECT state,last_error FROM regulatory_queue WHERE invoice_id=?').get(id);
+const archived = (id,kind) => db.prepare('SELECT content,sha256 FROM invoice_documents WHERE invoice_id=? AND kind=?').get(id,kind);
+const journals = id => db.prepare("SELECT count(*) AS total FROM journal_entries WHERE source_type='invoice' AND source_id=?").get(id).total;
+const emissions = [];
+let signCount = 0, stamp = valid, reporting = authorized, clearance = authorized;
+let sdkFailure;
+const flow = createComplianceIssuance({
+  signer: async ({invoiceXml,invoiceHash}) => { signCount++; return {xml:withQr(invoiceXml),invoiceHash,qr}; },
+  certificateStatus: async purpose => purpose==='stamp'?stamp:purpose==='reporting'?reporting:clearance,
+  validateXml: async (xml,{operation}) => {
+    if(operation===sdkFailure)throw new Error('توقف مدقق مسار واحد في الاختبار');
+    return {passed:true,xmlSha256:hash(xml)};
+  },
+  transport:{async submit(request){
+    emissions.push({operation:request.operation,uuid:request.uuid,hash:request.invoiceHash,xml:request.xml});
+    return request.operation==='reporting'?{state:'accepted',httpStatus:200,result:{reportingStatus:'REPORTED'}}:
+      {state:'accepted',httpStatus:200,result:{clearanceStatus:'CLEARED',clearedInvoice:Buffer.from(withQr(request.xml)).toString('base64')}};
+  }},
+});
+
+try {
+  seedCompany(db,company.name_ar);
+  setSetting(db,'company',company);
+  const customer = partner();
+  const invoice = standard => createInvoice(db,1,{draft:true,...(standard?{invoice_kind:'standard',party_id:customer,supply_date:nowRiyadh().date}:{}),
+    lines:[{description:'خدمة اختبار',qty:1,unit_price:'100.00',vat_rate:15}]});
+  const first = invoice(false);
+  assert.equal((await flow.issue(db,first)).state,'issued');
+  const firstDocument = archived(first,'signed_xml');
+  const firstIdentity = getInvoice(db,first).uuid;
+  db.prepare("UPDATE regulatory_queue SET state='blocked',last_error=? WHERE invoice_id=?").run(missingCrlBlock,first);
+
+  const blockedStandard = invoice(true);
+  const prepared = prepareComplianceIssue(db,blockedStandard);
+  db.prepare("UPDATE regulatory_queue SET state='retry' WHERE invoice_id=?").run(blockedStandard);
+  clearance = {state:'mismatch',message:'اعتماد تخليص غير مطابق'};
+  stamp = missing;
+  const parallel = await flow.processQueue(db);
+  assert.equal(parallel.clearance[0].state,'error');
+  assert.equal(parallel.reporting[0].state,'accepted');
+  assert.equal(queue(blockedStandard).state,'blocked');
+  assert.match(queue(blockedStandard).last_error,/credential:mismatch/);
+  assert.equal(journals(first),1);
+  assert.deepEqual(archived(first,'signed_xml'),firstDocument);
+  assert.deepEqual(emissions,[{operation:'reporting',uuid:firstIdentity,hash:getInvoice(db,first).hash,xml:firstDocument.content}]);
+  assert.equal(signCount,1);
+  assert.equal((await flow.reportReady(db)).length,0);
+
+  // Auth/identity failures and acceptance from an earlier attempt are never released as CRL holds.
+  recordComplianceCredentialStatus(db,valid);
+  assert.equal(queue(blockedStandard).state,'blocked');
+  assert.equal(resumeCrlBlockedWork(db,blockedStandard,'clearance',{allowLegacy:true}),false);
+  assert.equal(resumeCrlBlockedWork(db,first,'reporting',{allowLegacy:true}),false);
+  assert.equal(getInvoice(db,blockedStandard).uuid,prepared.uuid);
+  assert.equal(getInvoice(db,blockedStandard).hash,prepared.hash);
+  db.prepare("UPDATE regulatory_queue SET state='rejected' WHERE invoice_id=?").run(blockedStandard);
+
+  const unsigned = invoice(false);
+  const waiting = await flow.issue(db,unsigned);
+  assert.equal(waiting.state,'draft');
+  assert.equal(waiting.code,'crl-missing');
+  assert.ok(!invoiceIssued(waiting));
+  assert.match(pendingInvoiceMessage(waiting),/لم يصدر/);
+  assert.equal(queue(unsigned),undefined);
+  assert.equal(journals(unsigned),0);
+  assert.equal(signCount,1);
+  assert.equal(getInvoice(db,unsigned).status,'draft');
+  const draftHtml = renderInvoice({inv:getInvoice(db,unsigned),company,s:{showSignature:true}});
+  assert.match(draftHtml,/مسودة غير صادرة/);
+  assert.doesNotMatch(draftHtml,/onclick="print\(\)"|id="qr"|ختم المنشأة/);
+
+  stamp = valid;
+  const waitsForReporting = invoice(false);
+  assert.equal((await flow.issue(db,waitsForReporting)).state,'issued');
+  stamp = missing;
+  const second = invoice(true);
+  const prior = prepareComplianceIssue(db,second);
+  db.prepare("UPDATE regulatory_queue SET state='blocked',last_error=? WHERE invoice_id=?").run(missingCrlBlock,second);
+  clearance = authorized;
+  reporting = {state:'unavailable',message:'محاكاة تعذر الإبلاغ'};
+  const result = await flow.processQueue(db);
+  assert.equal(result.clearance[0].state,'issued');
+  assert.equal(result.reporting[0].state,'error');
+  assert.equal(queue(waitsForReporting).state,'ready');
+  assert.equal(journals(second),1);
+  const sent = emissions.at(-1);
+  assert.deepEqual(sent,{operation:'clearance',uuid:prior.uuid,hash:prior.hash,xml:prior.xml});
+  assert.equal(signCount,2);
+  assert.equal((await flow.issue(db,second)).replayed,true);
+  assert.equal(emissions.length,2);
+
+  const cleared = invoice(true);
+  const {xml} = prepareComplianceIssue(db,cleared);
+  const {startedAt} = claimComplianceWork(db,cleared,'clearance');
+  recordClearanceAccepted(db,cleared,{startedAt,clearedXml:withQr(xml),responseCode:200});
+  clearance = {state:'unknown'};
+  assert.equal((await flow.retryClearances(db))[0].id,cleared);
+  assert.equal(journals(cleared),1);
+  assert.equal(emissions.length,2);
+
+  const legacy = invoice(true);
+  prepareComplianceIssue(db,legacy);
+  db.prepare("UPDATE regulatory_queue SET state='blocked',last_error=? WHERE invoice_id=?").run(legacyCrlBlock,legacy);
+  clearance = authorized;
+  assert.equal((await flow.issue(db,legacy)).state,'blocked');
+  assert.equal(queue(legacy).last_error,legacyCrlBlock);
+  clearance = {...authorized,evidence:'verified'};
+  sdkFailure = 'standard-clearance';
+  await assert.rejects(()=>flow.issue(db,legacy),/توقف مدقق/);
+  assert.equal(journals(legacy),0);
+  assert.equal(emissions.length,2);
+  assert.equal((await flow.issue(db,legacy)).state,'blocked');
+
+  const certNode = `<Signed xmlns:ds="http://www.w3.org/2000/09/xmldsig#"><ds:Signature><ds:KeyInfo><ds:X509Data><ds:X509Certificate>${pki.leaf.raw.toString('base64')}</ds:X509Certificate></ds:X509Data></ds:KeyInfo></ds:Signature></Signed>`;
+  assert.equal(archivedSigningCertificate(certNode),pki.leaf.toString());
+  assert.throws(()=>archivedSigningCertificate('<Unsigned/>'),/شهادة التوقيع/);
+
+  const request = async (_uri,{kind}) => ({items:[kind==='issuer'?pki.ca.raw:pki.makeCrl()]});
+  const online = createOnlineCrlFetcher({request});
+  assert.deepEqual(await online(pki.leaf,'production',pki.pin),{state:'valid',source:'online-crl'});
+  assert.equal(await online(pki.leaf,'production','0'.repeat(64)),null);
+  const stale = createOnlineCrlFetcher({request:async (_uri,{kind}) => ({items:[kind==='issuer'?pki.ca.raw:pki.makeCrl({expired:true})]})});
+  assert.equal(await stale(pki.leaf,'production',pki.pin),null);
+  const revoked = createOnlineCrlFetcher({request:async (_uri,{kind}) => ({items:[kind==='issuer'?pki.ca.raw:pki.makeCrl({revoked:true})]})});
+  assert.deepEqual(await revoked(pki.leaf,'production',pki.pin),{state:'revoked',source:'online-crl'});
+
+  process.env.ZATCA_PRODUCTION_CRL = path.join(root,'absent.crl');
+  process.env.ZATCA_PRODUCTION_ISSUER_CA = path.join(root,'absent.pem');
+  assert.deepEqual(await certificateRevocationEvidence(pki.leaf,'production',{online:false}),{state:'unknown',code:'crl-missing'});
+  console.log('PASS: absent CRL preserves unsigned drafts, authenticated reporting and standard clearance stay independent, confirmed outcomes remain immutable, and trusted online CRL evidence is verified');
+} finally {
+  db.close();
+  assert.ok(path.basename(root).startsWith('almuhtariz-continuity-')&&path.dirname(root)===path.resolve(os.tmpdir()));
+  await fs.rm(root,{recursive:true,force:true});
+}

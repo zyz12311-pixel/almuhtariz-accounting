@@ -1,8 +1,9 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import vm from 'node:vm';
+import { invoiceIssued, pendingInvoiceMessage } from '../web/invoice-outcome.js';
 const source=fs.readFileSync(new URL('../web/app.js',import.meta.url),'utf8');
-const withoutBoot=source.slice(0,source.lastIndexOf('(async () => {'));
+const withoutBoot=source.slice(0,source.lastIndexOf('(async () => {')).replace("import { invoiceIssued, pendingInvoiceMessage } from './invoice-outcome.js';",'');
 function environment(reduced=false, initial={}) {
  const storage=new Map(Object.entries(initial));
  const session={almuhtarizOpened:'1'};const location={hash:''};
@@ -20,6 +21,7 @@ function environment(reduced=false, initial={}) {
  doc.querySelectorAll=selector=>doc.nodes.filter(n=>matches(n,selector));
  doc.documentElement={dataset:{},style:{setProperty(){}}};
  const context=vm.createContext({document:doc,localStorage:{getItem:k=>storage.get(k)??null,setItem:(k,v)=>storage.set(k,String(v))},sessionStorage:session,location,history:{replaceState:(_a,_b,url)=>{location.hash=url}},matchMedia:()=>({matches:reduced}),console,setTimeout,clearTimeout,fetch:async()=>({ok:false,text:async()=>JSON.stringify({error:'بيانات الدخول غير صحيحة'})})});
+ Object.assign(context,{invoiceIssued,pendingInvoiceMessage});
  vm.runInContext(withoutBoot+';globalThis.hooks={S,route,activityScreen,pages,shell};',context);
  context.hooks.S.state={setup_needed:true,user:null,activity:'engineering'};
  return {doc,app,storage,session,location,hooks:context.hooks};

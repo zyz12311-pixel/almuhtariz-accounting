@@ -1,3 +1,5 @@
+import { invoiceIssued, pendingInvoiceMessage } from './invoice-outcome.js';
+
 const $ = (s, r = document) => r.querySelector(s);
 const $$ = (s, r = document) => [...r.querySelectorAll(s)];
 const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
@@ -207,7 +209,7 @@ const pages = {
     shell(`<div class="page-heading"><div><span class="eyebrow">المبيعات</span><h1>الفواتير</h1><p>ابحث عن مستنداتك وراجع حالتها في مكان واحد</p></div></div><div class="toolbar"><input id="invoice-search" type="search" aria-label="البحث في الفواتير" placeholder="ابحث برقم الفاتورة أو اسم العميل"><select id="invoice-status" aria-label="حالة الفاتورة"><option value="all">جميع الحالات</option><option value="issued">صادرة</option><option value="draft">مسودات</option><option value="credit">إشعارات دائنة</option></select></div><div class="card"><table><thead><tr><th>الرقم</th><th>النوع</th><th>التاريخ</th><th>الاستحقاق</th><th>العميل</th><th>الإجمالي</th><th></th></tr></thead><tbody id="invoice-list">
     ${invoiceHtml(rows)}</tbody></table></div>`);
     const bindInvoices=()=>{
-    $$('[data-is]').forEach(a => a.onclick = guard(async e => { e.preventDefault(); const invoice = await api(`invoices/${a.dataset.is}`); if (!(await reviewInvoice('الإجمالي ' + money(invoice.total / 100) + ' ر.س', invoice.lines.length))) return; await api(`invoices/${a.dataset.is}/issue`, { method: 'POST', body: {} }); pages.invoices(); }));
+    $$('[data-is]').forEach(a => a.onclick = guard(async e => { e.preventDefault(); const invoice = await api(`invoices/${a.dataset.is}`); if (!(await reviewInvoice('الإجمالي ' + money(invoice.total / 100) + ' ر.س', invoice.lines.length))) return; const result=await api(`invoices/${a.dataset.is}/issue`, { method: 'POST', body: {} }); if(!invoiceIssued(result)) { msg(pendingInvoiceMessage(result)); return; } await pages.invoices(); }));
     $$('[data-dn]').forEach(a=>a.onclick=guard(async e=>{e.preventDefault();debitDialog(a.dataset.dn);}));
     $$('[data-cn]').forEach(a => a.onclick = guard(async e => { e.preventDefault(); creditDialog(a.dataset.cn); }));
     };
@@ -251,6 +253,7 @@ const pages = {
       $$('tr',tb).forEach(updatePosPrice);
       calc();
     });
+    const issueRequestId = newSaleRequestId();
     const save = draft => guard(async () => {
       if (isPos && Number($('#barcode-form')?.dataset.pending)) throw Error('انتظر اكتمال قراءة الباركود');
       if ($$('tr', tb).some(row => row.trackingItem?.unavailable)) throw Error('أزل البنود غير المتاحة من السلة قبل الإصدار');
@@ -267,7 +270,12 @@ const pages = {
       if (!draft && !(await reviewInvoice($('#tt').textContent, lines.length))) return;
       $('#issue').disabled = true; $('#draft').disabled = true;
       const dueDate=$('#due-date')?.value||undefined; const terms=Math.max(0,Number($('#payment-terms-days')?.value||0));
-      let r; try { r = await api(isPos?'pos/sales':'invoices', { method: 'POST', body: { request_id:isPos?S.saleRequestId:undefined,price_level:isPos?$('#pos-price-level')?.value:undefined,invoice_kind:$('#invoice-kind').value||undefined,supply_date:$('#supply-date').value, due_date:dueDate, payment_terms_days:terms, lines, party_id: +$('#party').value || null, pos_id: +$('#pos').value, payment: $('#pay').value, draft } }); } catch(e) { $('#issue').disabled = false; $('#draft').disabled = false; throw e; }
+      let r; try { r = await api(isPos?'pos/sales':'invoices', { method: 'POST', body: { request_id:isPos?S.saleRequestId:draft?undefined:issueRequestId,price_level:isPos?$('#pos-price-level')?.value:undefined,invoice_kind:$('#invoice-kind').value||undefined,supply_date:$('#supply-date').value, due_date:dueDate, payment_terms_days:terms, lines, party_id: +$('#party').value || null, pos_id: +$('#pos').value, payment: $('#pay').value, draft } }); } catch(e) { $('#issue').disabled = false; $('#draft').disabled = false; throw e; }
+      if (!draft && !invoiceIssued(r)) {
+        $('#issue').disabled = false;
+        msg(pendingInvoiceMessage(r));
+        return;
+      }
       if(isPos)await globalThis.AlmuhtarizStore?.remove(localScope(),'sale','drafts');
       if (!draft) openPrintWindow(`/api/invoices/${r.id}/html?profile=${location.hash.slice(1)==='pos'||S.state.user.role==='staff'?'pos':'accountant'}`); if(isPos){await pages.pos();msg('تم إصدار البيع وحفظه محليًا',true);}else location.hash='invoices'; });
     const syncDue=()=>{const d=$('#supply-date')?.value||S.state.today;const terms=Math.max(0,Number($('#payment-terms-days')?.value||0));if($('#due-date')&&!$('#due-date').dataset.manual){const dt=new Date(d+'T00:00:00Z');dt.setUTCDate(dt.getUTCDate()+terms);$('#due-date').value=dt.toISOString().slice(0,10);}};
@@ -422,11 +430,18 @@ const pages = {
   },
   async print() { sessionStorage.tab='invoice'; await pages.settings(); },
   async settings() {
-    const tab = sessionStorage.tab || 'ui', owner = S.state.user.role === 'owner';
+    const owner = S.state.user.role === 'owner';
+    const diagnosticsAvailable = owner && ['127.0.0.1', 'localhost', '[::1]'].includes(location.hostname);
     const T = [['ui', 'الواجهة'], ['invoice', 'طباعة الفواتير'], ['company', 'الشركة'], ['pos', 'نقاط البيع'], ['users', 'المستخدمون'], ['sys', 'النسخ والترخيص']];
+    if (diagnosticsAvailable) T.push(['certificate-diagnostics', 'تشخيص شهادة الإنتاج']);
+    const tab = T.some(([key]) => key === sessionStorage.tab) ? sessionStorage.tab : 'ui';
     shell(`<h1>الإعدادات</h1>${owner ? '' : '<div class="msg">للمالك فقط</div>'}<div class="tabs">${T.map(([k, t]) => `<button class="${k === tab ? 'on' : ''}" data-t="${k}">${t}</button>`).join('')}</div><div id="tab"></div>`);
     $$('[data-t]').forEach(b => b.onclick = () => { sessionStorage.tab = b.dataset.t; pages.settings(); });
-    if (owner) await tabs[tab]();
+    if (tab === 'certificate-diagnostics' && diagnosticsAvailable) {
+      const container = $('#tab');
+      const { renderCertificateDiagnostics } = await import('./certificate-diagnostics.js');
+      if (container.isConnected) renderCertificateDiagnostics(container, api);
+    } else if (owner) await tabs[tab]();
   }
 };
 
@@ -778,10 +793,10 @@ const tabs = {
 };
 
 // ---------- إشعار دائن ----------
-async function debitDialog(id){const d=$('#dlg');d.innerHTML='<h3>إشعار مدين · زيادة على الفاتورة الأصلية</h3><p class="hint">لخدمة إضافية خاضعة للنسبة الأساسية 15%. التصحيح بالنقص يتم بإشعار دائن.</p><label>وصف الخدمة<input id="debit-description"></label><label>القيمة قبل الضريبة<input id="debit-value" type="number" min="0.01" step="0.01"></label><label>السبب<input id="debit-reason"></label><div id="debit-error" class="msg" hidden></div><div class="row"><button class="p" id="debit-confirm">إصدار الإشعار المدين</button><button id="debit-cancel">إلغاء</button></div>';d.showModal();$('#debit-cancel').onclick=()=>d.close();$('#debit-confirm').onclick=async()=>{try{const response=await api('invoices/'+id+'/debit-note',{method:'POST',body:{reason:$('#debit-reason').value,lines:[{description:$('#debit-description').value,qty:1,unit_price:$('#debit-value').value,vat_rate:15}]}});d.close();openPrintWindow('/api/invoices/'+response.id+'/html');pages.invoices();}catch(e){$('#debit-error').textContent=e.message;$('#debit-error').hidden=false;}};}
+async function debitDialog(id){const d=$('#dlg'),requestId=newSaleRequestId();d.innerHTML='<h3>إشعار مدين · زيادة على الفاتورة الأصلية</h3><p class="hint">لخدمة إضافية خاضعة للنسبة الأساسية 15%. التصحيح بالنقص يتم بإشعار دائن.</p><label>وصف الخدمة<input id="debit-description"></label><label>القيمة قبل الضريبة<input id="debit-value" type="number" min="0.01" step="0.01"></label><label>السبب<input id="debit-reason"></label><div id="debit-error" class="msg" hidden></div><div class="row"><button class="p" id="debit-confirm">إصدار الإشعار المدين</button><button id="debit-cancel">إلغاء</button></div>';d.showModal();$('#debit-cancel').onclick=()=>d.close();$('#debit-confirm').onclick=async()=>{try{const response=await api('invoices/'+id+'/debit-note',{method:'POST',body:{request_id:requestId,reason:$('#debit-reason').value,lines:[{description:$('#debit-description').value,qty:1,unit_price:$('#debit-value').value,vat_rate:15}]}});if(!invoiceIssued(response))throw new Error(pendingInvoiceMessage(response));d.close();openPrintWindow('/api/invoices/'+response.id+'/html');pages.invoices();}catch(e){$('#debit-error').textContent=e.message;$('#debit-error').hidden=false;}};}
 
 async function creditDialog(id) {
-  const inv = await api('invoices/' + id), d = $('#dlg');
+  const inv = await api('invoices/' + id), d = $('#dlg'), requestId = newSaleRequestId();
   d.innerHTML = `<h3>إشعار دائن للفاتورة ${esc(inv.number)}</h3><table><thead><tr><th>البند</th><th>المتبقي</th><th>الكمية المرجعة</th></tr></thead><tbody>
   ${inv.lines.map(l => `<tr><td>${esc(l.description)}</td><td>${l.remaining}</td><td><input type="number" min="0" max="${l.remaining}" step="any" value="0" data-l="${l.line_no}" style="width:90px"></td></tr>`).join('')}</tbody></table>
   <label>سبب الإشعار<input id="rs"></label><div id="dm" class="msg" hidden></div><div class="row"><button class="p" id="ok">إصدار</button><button id="x">إلغاء</button></div>`;
@@ -790,7 +805,7 @@ async function creditDialog(id) {
   for(const input of $$('[data-l]',d)){const line=inv.lines.find(l=>l.line_no===Number(input.dataset.l));attachReturnTracking({api,esc,line,input,incoming:true,onError:error=>{const out=$('#dm',d);out.textContent=error.message;out.hidden=false;}});}
   $('#ok', d).onclick = async () => { try { const lines = $$('[data-l]', d).filter(i => +i.value > 0).map(i => ({ line_no: +i.dataset.l, qty: +i.value, tracking:JSON.parse(i.dataset.tracking||'[]') }));
     if (!lines.length) throw new Error('حدد كمية واحدة على الأقل للإرجاع');
-    const r = await api(`invoices/${id}/credit-note`, { method: 'POST', body: { lines, reason: $('#rs', d).value } }); d.close(); openPrintWindow(`/api/invoices/${r.id}/html`); pages.invoices();
+    const r = await api(`invoices/${id}/credit-note`, { method: 'POST', body: { request_id:requestId,lines, reason: $('#rs', d).value } }); if(!invoiceIssued(r))throw new Error(pendingInvoiceMessage(r)); d.close(); openPrintWindow(`/api/invoices/${r.id}/html`); pages.invoices();
   } catch (e) { const m = $('#dm', d); m.textContent = e.message; m.hidden = false; } };
 }
 

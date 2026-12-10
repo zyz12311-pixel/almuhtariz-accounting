@@ -1,6 +1,7 @@
 import { execFile } from 'node:child_process';
 import { X509Certificate } from 'node:crypto';
 import { existsSync } from 'node:fs';
+import { stat } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
 import path from 'node:path';
 import { promisify } from 'node:util';
@@ -29,28 +30,53 @@ export async function runCrlVerifier(issuer, crl, { leaf, inspection } = {}) {
   return stdout.trim();
 }
 
-export async function certificateRevocationState(certificatePem, environment) {
-  if (environment !== 'production' && environment !== 'simulation') return 'valid';
+async function fileIsMissing(file) {
+  if (!file) return true;
+  try { await stat(file); return false; }
+  catch (error) { if (error.code === 'ENOENT') return true; throw error; }
+}
+
+export async function certificateRevocationEvidence(certificatePem, environment, { online = true } = {}) {
+  if (environment !== 'production' && environment !== 'simulation') return { state: 'valid', source: 'test-environment' };
   try {
-    const leaf = new X509Certificate(certificatePem);
-    if (Date.parse(leaf.validTo) <= Date.now()) return 'expired';
+    const leaf = certificatePem instanceof X509Certificate ? certificatePem : new X509Certificate(certificatePem);
+    if (leaf.validToDate <= new Date()) return { state: 'expired' };
+    if (leaf.validFromDate > new Date()) return { state: 'unknown', code: 'certificate-not-yet-valid' };
     const prefix = `ZATCA_${environment.toUpperCase()}`;
     const explicitIssuer = process.env[`${prefix}_ISSUER_CA`];
     const explicitCrl = process.env[`${prefix}_CRL`];
     const files = explicitIssuer || explicitCrl ? { issuer: explicitIssuer, crl: explicitCrl } : installedRevocationFiles(environment);
     const { issuer, crl } = files || {};
-    if (!issuer || !crl || !path.isAbsolute(issuer) || !path.isAbsolute(crl)) return 'unknown';
-
-    const state = await runCrlVerifier(issuer, crl, { leaf });
-    return ['valid','revoked','expired'].includes(state) ? state : 'unknown';
+    let code = 'revocation-unknown';
+    if (files && (!issuer || path.isAbsolute(issuer)) && (!crl || path.isAbsolute(crl))) {
+      try {
+        if (await fileIsMissing(crl)) code = 'crl-missing';
+        else if (await fileIsMissing(issuer)) code = 'issuer-missing';
+        else {
+          const state = await runCrlVerifier(issuer, crl, { leaf });
+          if (['valid','revoked','expired'].includes(state)) return { state, source: 'local-crl' };
+        }
+      } catch { /* Keep the state unknown when the local evidence is unreadable. */ }
+    }
+    const pin = process.env[`${prefix}_ONLINE_ISSUER_SHA256`];
+    if (online && pin) {
+      const { onlineCrlEvidence } = await import('./online-revocation.js');
+      const result = await onlineCrlEvidence(leaf, environment, pin);
+      if (result) return result;
+    }
+    return { state: 'unknown', code };
   } catch {
-    return 'unknown';
+    return { state: 'unknown', code: 'revocation-unknown' };
   }
 }
 
+export async function certificateRevocationState(certificatePem, environment) {
+  return (await certificateRevocationEvidence(certificatePem, environment)).state;
+}
+
 export async function requireCertificateRevocationEvidence(certificate, environment) {
-  const state = await certificateRevocationState(certificate, environment);
+  const { state, code } = await certificateRevocationEvidence(certificate, environment);
   if (state === 'revoked') throw new Error('الشهادة ملغاة في قائمة الإلغاء الموقعة');
   if (state === 'expired') throw new Error('الشهادة منتهية الصلاحية');
-  if (state !== 'valid') throw new Error('تعذر إثبات حالة الشهادة بقائمة إلغاء موقعة وسارية');
+  if (state !== 'valid') throw Object.assign(new Error('تعذر إثبات حالة الشهادة بقائمة إلغاء موقعة وسارية'), { code: code || 'revocation-unknown' });
 }

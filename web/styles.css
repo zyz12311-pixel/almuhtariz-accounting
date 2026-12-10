@@ -151,3 +151,14 @@ a{color:var(--accent);text-decoration:none}a:hover{text-decoration:underline}but
 .profile-switch .on{background:var(--accent);color:#fff;border-color:var(--accent)}
 @media(max-width:1100px){.print-intro{flex-direction:column;align-items:start}.print-split{grid-template-columns:1fr}.print-preview{position:static}.print-preview .pv{height:680px}}
 @media(max-width:800px){.company-form-grid{grid-template-columns:1fr}.profile-switch{width:100%}.profile-switch button{flex:1;font-size:11px}.print-intro h2{font-size:22px}}
+.certificate-diagnostics { max-width: 64rem; }
+.certificate-diagnostics-actions { display: flex; flex-wrap: wrap; gap: .5rem; margin-block: 1rem; }
+.certificate-diagnostics-inputs { margin-block: 1rem; }
+.certificate-diagnostics summary { cursor: pointer; font-weight: bold; margin-block: .5rem; }
+.certificate-diagnostics-inputs label { display: block; margin-block: .75rem; }
+.certificate-diagnostics-inputs input { display: block; max-width: 100%; }
+.certificate-diagnostics-fields { display: grid; grid-template-columns: fit-content(45%) minmax(0, 1fr); gap: .5rem 1rem; }
+.certificate-diagnostics-fields dt { font-weight: bold; }
+.certificate-diagnostics-fields dd { margin: 0; text-align: start; white-space: pre-line; }
+.certificate-diagnostics-fields dd, .certificate-diagnostics li { overflow-wrap: anywhere; }
+.certificate-diagnostics li { margin-block: .35rem; }

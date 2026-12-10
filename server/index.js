@@ -65,7 +65,8 @@ import {
   syncSqliteFromDpapi,
 } from './zatca/onboarding.js';
 import { getOfficialSdkRuntime, checkOfficialSdkConfiguration, signWithKsp } from './zatca/runtime-sdk.js';
-import { certificateRevocationState, requireCertificateRevocationEvidence } from './zatca/revocation.js';
+import { certificateRevocationEvidence, requireCertificateRevocationEvidence } from './zatca/revocation.js';
+import { archivedSigningCertificate } from './zatca/runtime-sdk.js';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const appVersion = JSON.parse(fs.readFileSync(path.join(here,'..','package.json'),'utf8').replace(/^\uFEFF/, '')).version;
@@ -135,6 +136,24 @@ export function createApp({ dbFile, licensePath, tls, complianceIssuance = null,
     };
   };
   const route = (m, p, fn, o = {}) => routes.push({ m, re: new RegExp('^' + p.replace(/:(\w+)/g, '(?<$1>[^/]+)') + '$'), fn, ...o });
+  let runCertificateDiagnostics;
+  const localDiagnostic = { owner: true, localDiagnostic: true };
+  route('POST', '/api/local-diagnostics/zatca', async ({ body }) => {
+    const { createZatcaDiagnostics } = await import('./zatca/diagnostics.js');
+    runCertificateDiagnostics ??= createZatcaDiagnostics({ store: complianceSecretStore });
+    try { return await runCertificateDiagnostics(body); }
+    catch (error) {
+      const { DiagnosticFailure } = await import('./zatca/diagnostics-network.js');
+      if (error instanceof DiagnosticFailure) throw new HttpError(error.code === 'BUSY' ? 409 : 400, error.message);
+      throw new HttpError(400, 'تعذر حفظ التشخيص. تحقق من مساحة القرص وإذن الكتابة في مجلد النتائج.');
+    }
+  }, { ...localDiagnostic, maxBodyBytes: 23 * 1024 * 1024 });
+  route('POST', '/api/local-diagnostics/zatca/folder', async ({ body }) => {
+    const { openDiagnosticFolder } = await import('./zatca/diagnostics.js');
+    try { await openDiagnosticFolder(body?.id); }
+    catch { throw new HttpError(400, 'تعذر فتح مجلد نتائج التشخيص'); }
+    return { ok: true };
+  }, localDiagnostic);
   const need = (c, m) => { if (!c) throw new HttpError(400, m); };
   const isSetup = () => !!db.prepare('SELECT 1 FROM users').get();
   const complianceValue=key=>db.prepare('SELECT value FROM compliance_state WHERE key=?').get(key)?.value||'';
@@ -255,38 +274,68 @@ export function createApp({ dbFile, licensePath, tls, complianceIssuance = null,
     const validateXml = async (xml, options) => {
       const { validateWithOfficialSdk } = await import('./zatca/runtime-sdk.js');
       if (options?.operation === 'simplified-reporting') {
-        const { certificate_pem: certificatePem } = await complianceSecretStore.load();
-        if (!certificatePem) throw new Error('شهادة وحدة الإصدار غير متاحة للتحقق من الفاتورة المبسطة');
-        return validateWithOfficialSdk(xml, { ...options, certificatePem });
+        return validateWithOfficialSdk(xml, { ...options, certificatePem: archivedSigningCertificate(xml) });
       }
       return validateWithOfficialSdk(xml, options);
     };
-    const transport = {async submit(request){
+    async function operatingCredential() {
       const environment=getSetting(db,'compliance').mode;
       const profile=issuerProfile();
       const stored=await complianceSecretStore.load();
       const credentials=stored.production_credential;
-      if(complianceValue('issuer_reset_pending')||stored.certificate_revoked||unresolvedRenewal.has(stored.renewal?.status)||!profile?.company_vat_matches||stored.issuer_id!==profile.local_id||!['simulation','production','sandbox'].includes(environment)||credentials?.environment!==environment||!credentials.binarySecurityToken||!credentials.secret){
-        return {state:'blocked',reason:'شهادة التشغيل وبيانات المصادقة المطابقة للبيئة غير مهيأة'};
+      if(stored.certificate_revoked)return {state:'revoked',message:'الشهادة موقوفة محليًا'};
+      if(complianceValue('issuer_reset_pending')||unresolvedRenewal.has(stored.renewal?.status)){
+        return {state:'unavailable',message:'يوجد تغيير غير مكتمل في اعتماد وحدة الإصدار'};
       }
+      if(!profile||!credentials?.binarySecurityToken||!credentials.secret||!stored.certificate_pem){
+        return {state:'unavailable',message:'شهادة التشغيل أو بيانات المصادقة غير مهيأة'};
+      }
+      let certificate, saved;
+      try {
+        certificate = decodeZatcaCertificate(credentials.binarySecurityToken).certificate;
+        saved = new crypto.X509Certificate(stored.certificate_pem);
+        const enrolled = JSON.parse(complianceValue('csid_production') || 'null');
+        if(!profile.company_vat_matches||stored.issuer_id!==profile.local_id||!['simulation','production','sandbox'].includes(environment)||credentials.environment!==environment||
+            !certificate.raw.equals(saved.raw)||!credentials.requestID||enrolled?.status!=='active'||enrolled.environment!==environment||String(enrolled.csid)!==String(credentials.requestID)||
+            (stored.public_key_pem && !certificate.publicKey.equals(crypto.createPublicKey(stored.public_key_pem)))) throw new Error();
+      } catch {
+        return {state:'mismatch',message:'لا يطابق اعتماد التشغيل الشهادة أو المفتاح العام أو وحدة الإصدار المسجلة'};
+      }
+      const { validFromDate, validToDate, fingerprint256: fingerprint } = certificate;
+      const expiresAt=validToDate.toISOString();
+      if(complianceValue('proven_revocation_fingerprint')===fingerprint)return {state:'revoked',fingerprint,expiresAt};
+      if(validToDate<=new Date())return {state:'expired',fingerprint,expiresAt};
+      if(validFromDate>new Date())return {state:'unavailable',fingerprint,expiresAt,message:'لم تبدأ صلاحية شهادة التشغيل'};
+      return {state:'authorized',environment,stored,credentials,certificate,fingerprint,expiresAt};
+    }
+    const transport = {async submit(request){
+      const operating=await operatingCredential();
+      if(operating.state!=='authorized')return {state:'blocked',reason:`credential:${operating.state}: ${operating.message||'اعتماد التشغيل غير صالح'}`};
+      if(request.environment&&request.environment!==operating.environment)return {state:'blocked',reason:'credential:mismatch: بيئة المستند تخالف اعتماد التشغيل'};
+      const {environment,credentials}=operating;
       return createTransport({environment,binarySecurityToken:credentials.binarySecurityToken,secret:credentials.secret}).submit(request);
     }};
-    const certificateStatus = async () => {
-      const profile = issuerProfile();
-      if (!profile) return { state: 'unconfigured', expiresAt: null, message: 'ملف وحدة الإصدار غير مهيأ' };
-      const stored = await storedCredentialState(profile.local_id);
-      if(stored.revoked)return {state:'revoked',expiresAt:stored.certificate_expires_at,message:'الشهادة موقوفة محلياً'};
-      if (!stored.issuer_matches || !stored.has_certificate || !stored.has_private_key) return { state: 'missing', expiresAt: null, message: 'الشهادة أو المفتاح غير مهيأ' };
-      const active = await complianceSecretStore.load();
-      const credentials = active.production_credential;
-      if (getSetting(db,'compliance').mode === 'production') {
-        try { await assertProductionKey(active); } catch (error) { return {state:'unknown',expiresAt:null,message:error.message}; }
+    const certificateStatus = async (purpose,invoice) => {
+      const operating=await operatingCredential();
+      if(operating.state!=='authorized')return operating;
+      const {environment,stored,certificate,fingerprint,expiresAt}=operating;
+      if(invoice?.hash&&(invoice.environment!==environment||(invoice.issuer_profile_id&&invoice.issuer_profile_id!==stored.issuer_id))){
+        return {state:'mismatch',documentMismatch:true,message:'لا تطابق بيئة المستند أو وحدة إصداره اعتماد التشغيل المسجل',fingerprint,expiresAt};
       }
-      if(credentials?.environment!==getSetting(db,'compliance').mode||!credentials?.binarySecurityToken||!credentials?.secret)return {state:'missing',expiresAt:null,message:'شهادة التشغيل المطابقة للبيئة غير مهيأة'};
-      const state = await certificateRevocationState(active.certificate_pem, credentials.environment);
-      if(complianceValue('issuer_reset_pending'))return {state:'missing',expiresAt:null,message:'إعادة الربط قيد التنفيذ'};
-      return { state, expiresAt: stored.certificate_expires_at,
-        ...(state === 'unknown' ? { message: 'تعذر إثبات حالة الشهادة بقائمة إلغاء موقعة وسارية' } : {}) };
+      if(purpose==='stamp'){
+        try {
+          if(environment==='production')await assertProductionKey(stored);
+          const key=stored.key_id ? crypto.createPublicKey({key:await (await import('./zatca/windows-ksp.js')).getPublicKeySpki(stored.key_id),format:'der',type:'spki'}) :
+            stored.private_key_pem ? crypto.createPublicKey(stored.private_key_pem) : null;
+          if(!key||!certificate.publicKey.equals(key))return {state:'mismatch',message:'مفتاح التوقيع الفعلي لا يطابق شهادة التشغيل',fingerprint,expiresAt};
+        } catch {
+          return {state:'unavailable',message:'تعذر الوصول إلى مفتاح التوقيع أو التحقق من سياسة حمايته',fingerprint,expiresAt};
+        }
+      }
+      const proof=await certificateRevocationEvidence(certificate,environment,{online:purpose==='stamp'});
+      const evidence=proof.state==='valid'?'verified':proof.code;
+      if(purpose!=='stamp'&&!['revoked','expired'].includes(proof.state))return {state:'authorized',fingerprint,expiresAt,evidence};
+      return {...proof,fingerprint,expiresAt,evidence,message:proof.state==='unknown'?'تعذر إثبات حالة الشهادة بقائمة إلغاء موقعة وسارية':undefined};
     };
     complianceIssuanceInstance = createComplianceIssuance({ signer, validateXml, transport, certificateStatus });
   }
@@ -502,6 +551,8 @@ export function createApp({ dbFile, licensePath, tls, complianceIssuance = null,
     const credentials = await complianceSecretStore.load();
     if(credentials.certificate_revoked||unresolvedRenewal.has(credentials.renewal?.status))throw new HttpError(409,'الاعتماد موقوف محلياً أو قيد التجديد');
     const certificatePem = credentials.certificate_pem;
+    const fingerprint=new crypto.X509Certificate(certificatePem).fingerprint256;
+    if(complianceValue('proven_revocation_fingerprint')===fingerprint)throw new HttpError(409,'الشهادة ملغاة وفق دليل تحقق مثبت');
     const certificateEnvironment = credentials.production_credential?.environment ||
       credentials.compliance_credential?.environment || getSetting(db,'compliance').mode;
     await requireCertificateRevocationEvidence(certificatePem, certificateEnvironment);
@@ -2400,18 +2451,24 @@ const environment = await getOnboardingEnvironment(db, releaseEnvironment);
       if (user?.role==='staff'&&!r.cashier)throw new HttpError(403,'حساب العامل مخصص لنقطة البيع فقط');
       if (r.accountant && !['owner','accountant'].includes(user.role)) throw new HttpError(403, 'هذه العملية للمحاسب أو المالك');
       if (r.owner && user.role !== 'owner') throw new HttpError(403, 'للمالك فقط');
+      if (r.localDiagnostic) {
+        const origin = new URL(`${req.socket.encrypted ? 'https' : 'http'}://${req.headers.host || 'invalid'}`);
+        if (process.platform !== 'win32' || !isLoopback(ip) || !['localhost', '127.0.0.1', '[::1]'].includes(origin.hostname) || req.headers.origin !== origin.origin) {
+          throw new HttpError(403, 'أداة التشخيص متاحة للمالك من جهاز Windows المضيف فقط');
+        }
+      }
       let body = {};
       if (req.method !== 'GET') {
         if (!String(req.headers['content-type'] || '').startsWith('application/json')) throw new HttpError(415, 'JSON فقط');
-        if (lic().readOnly && !['/api/login', '/api/logout'].includes(u.pathname) && !(u.pathname === '/api/license')) throw new HttpError(402, 'الترخيص منتهٍ أو غير مطابق: البرنامج للقراءة والتصدير فقط');
+        if (!r.localDiagnostic && lic().readOnly && !['/api/login', '/api/logout'].includes(u.pathname) && !(u.pathname === '/api/license')) throw new HttpError(402, 'الترخيص منتهٍ أو غير مطابق: البرنامج للقراءة والتصدير فقط');
         const chunks = []; let n = 0;
-        for await (const c of req) { n += c.length; if (n > 2e6) throw new HttpError(413, 'الطلب كبير'); chunks.push(c); }
+        for await (const c of req) { n += c.length; if (n > (r.maxBodyBytes ?? 2e6)) throw new HttpError(413, 'الطلب كبير'); chunks.push(c); }
         body = chunks.length ? JSON.parse(Buffer.concat(chunks).toString('utf8')) : {};
       }
       const context={db,req,body,params:{...r.re.exec(u.pathname).groups},query:Object.fromEntries(u.searchParams),user,token,ip,secure:access.secure};
       const recordResult=result=>appendAudit(db,{actor:user?.id||null,event:'api.'+req.method,entity_type:'api',entity_id:u.pathname,details:{fields:Object.keys(body).filter(k=>!/(password|secret|token|logo|csr|otp)/i.test(k)),result_id:result?.id||null}});
       let out;
-      if(req.method==='GET')out=await r.fn(context);
+      if(req.method==='GET'||r.localDiagnostic)out=await r.fn(context);
       else if(r.external){out=await r.fn(context);tx(db,()=>recordResult(out));}
       else out=tx(db,()=>{const result=r.fn(context);recordResult(result);return result;});
       if(out instanceof FileRaw){try{res.writeHead(200,{'Content-Type':'application/octet-stream','Cache-Control':'no-store','X-Content-Type-Options':'nosniff',...out.headers});await pipeline(fs.createReadStream(out.download.file),res);}finally{await out.download.dispose();}return;}

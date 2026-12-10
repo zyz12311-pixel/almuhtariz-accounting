@@ -57,6 +57,7 @@ $javaSources = @(
   (Join-Path $PSScriptRoot '..\server\zatca\java\SignedPropsAsXml.java'),
   (Join-Path $PSScriptRoot '..\server\zatca\java\VerifyXades.java')
   (Join-Path $PSScriptRoot '..\server\zatca\java\CheckCrl.java')
+  (Join-Path $PSScriptRoot '..\server\zatca\java\CheckDiagnosticCrl.java')
 ) | ForEach-Object { (Resolve-Path -LiteralPath $_).Path }
 
 $output = Join-Path $PSScriptRoot '..\server\zatca\java\build'

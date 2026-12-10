@@ -5,7 +5,8 @@ const money = c => fromCents(c);
 // يولّد صفحة الفاتورة القابلة للطباعة بحسب إعدادات الفاتورة. حقول الامتثال (الرقم الضريبي، التاريخ، الإجماليات، QR) ثابتة ولا تُخفى.
 export function renderInvoice({ inv, company, s, preview = false }) {
   s = validatePrintSettings(s);
-  const cn = inv.type === '381',debit=inv.document_code==='383',title=debit?'إشعار مدين':cn?s.creditTitle:inv.invoice_kind==='simplified'?'فاتورة ضريبية مبسطة':inv.invoice_kind==='standard'?'فاتورة ضريبية':s.title, w = { A4: '210mm', A5: '148mm', '80mm': '80mm' }[s.paper] || '210mm';
+  const draft=!preview&&inv.status==='draft';
+  const cn = inv.type === '381',debit=inv.document_code==='383',title=draft?'مسودة غير صادرة':debit?'إشعار مدين':cn?s.creditTitle:inv.invoice_kind==='simplified'?'فاتورة ضريبية مبسطة':inv.invoice_kind==='standard'?'فاتورة ضريبية':s.title, w = { A4: '210mm', A5: '148mm', '80mm': '80mm' }[s.paper] || '210mm';
   const just = { right: 'flex-start', left: 'flex-end', center: 'center' };
   const companyLogo = company.logo ?? s.logo;
 
@@ -75,8 +76,8 @@ td{padding:${s.cellPadding}px;border-bottom:${s.borderWidth}px solid #ddd;text-a
 @media print{.noprint{display:none}.page{margin:0;max-width:100%}thead{display:table-header-group}th{color:#111;background:#eee;print-color-adjust:exact;-webkit-print-color-adjust:exact}tr,.tot,.ft{break-inside:avoid}}
 </style></head><body><div class="page">
 ${preview ? '<div class="pv noprint">معاينة بيانات تجريبية</div>' : ''}${s.watermark ? `<div class="wm">${esc(s.watermark)}</div>` : ''}
-${inv.environment==='development'?'<div class="test-document">تجريبية — غير صالحة للاستخدام الضريبي</div>':''}${hd}<h1>${esc(title)}</h1>
-<div class="meta"><div>رقم: <b>${esc(inv.number || 'مسودة')}</b></div><div>التاريخ: <bdi dir="ltr">${esc(inv.issue_date || '')} ${esc(inv.issue_time || '')}</bdi></div>
+${draft?'<div class="test-document">مسودة للمراجعة فقط · غير صالحة كمستند ضريبي</div>':inv.environment==='development'?'<div class="test-document">تجريبية — غير صالحة للاستخدام الضريبي</div>':''}${hd}<h1>${esc(title)}</h1>
+<div class="meta">${draft?'<div>حالة المستند: مسودة</div>':`<div>رقم: <b>${esc(inv.number || 'مسودة')}</b></div><div>التاريخ: <bdi dir="ltr">${esc(inv.issue_date || '')} ${esc(inv.issue_time || '')}</bdi></div>`}
 ${inv.party_name ? `<div>العميل: ${esc(inv.party_name)}</div>` : ''}${inv.party_vat ? `<div>الرقم الضريبي للعميل: ${esc(inv.party_vat)}</div>` : ''}
 ${inv.supply_date?`<div>تاريخ التوريد: ${esc(inv.supply_date)}</div>`:''}${inv.party_snapshot?.street?`<div>عنوان العميل: ${esc([inv.party_snapshot.street,inv.party_snapshot.building_number,inv.party_snapshot.district,inv.party_snapshot.city,inv.party_snapshot.postal_code,inv.party_snapshot.country_code].filter(Boolean).join('، '))}</div>`:''}${inv.party_snapshot?.id_number?`<div>معرف العميل: ${esc(inv.party_snapshot.id_number)}</div>`:''}
 ${s.showPayment ? `<div>الدفع: ${{ cash: 'نقدًا', bank: 'بنك', credit: 'آجل' }[inv.payment] || ''}</div>` : ''}
@@ -86,9 +87,9 @@ ${cn||debit ? `<div>مرجع الفاتورة: ${esc(inv.ref_number)}</div><div>
 <div><span>ضريبة القيمة المضافة</span><span>${money(inv.vat)} ${esc(s.currency)}</span></div>
 <div class="g"><span>الإجمالي</span><span>${money(inv.total)} ${esc(s.currency)}</span></div></div>
 ${s.terms ? `<div class="note"><b>الشروط:</b>\n${esc(s.terms)}</div>` : ''}
-<div class="ft">${qrBlock}</div>${s.footerText ? `<div class="note" style="${footerStyle}">${esc(s.footerText)}</div>` : ''}
-${s.showSignature ? '<div class="sig"><div>توقيع المستلم</div><div>ختم المنشأة</div></div>' : ''}
-</div>${preview ? '' : '<button class="noprint" onclick="print()" style="position:fixed;bottom:12px;left:12px;padding:8px 16px">طباعة</button>'}
+${draft?'':`<div class="ft">${qrBlock}</div>`}${s.footerText ? `<div class="note" style="${footerStyle}">${esc(s.footerText)}</div>` : ''}
+${s.showSignature && !draft ? '<div class="sig"><div>توقيع المستلم</div><div>ختم المنشأة</div></div>' : ''}
+</div>${preview || draft ? '' : '<button class="noprint" onclick="print()" style="position:fixed;bottom:12px;left:12px;padding:8px 16px">طباعة</button>'}
 <script src="/vendor/qr.js"></script><script>(function(){var e=document.getElementById('qr'),v=e&&e.dataset.v;if(!e||!v)return;try{e.innerHTML=qrSvg(v,e.clientWidth||110);}catch(x){e.textContent='تعذر توليد QR';}})();</script></body></html>`;
 }
 

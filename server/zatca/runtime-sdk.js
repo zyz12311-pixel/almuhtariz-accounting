@@ -5,11 +5,24 @@ import { createHash, createPrivateKey, createPublicKey, X509Certificate } from '
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { fileURLToPath } from 'node:url';
+import { DOMParser } from '@xmldom/xmldom';
 import { parseSdkResult } from './sdk-result.js';
 import { signInvoiceXmlWithKsp } from './signature.js';
 import { requireCertificateRevocationEvidence } from './revocation.js';
 
 const run = promisify(execFile);
+export function archivedSigningCertificate(xml) {
+  const namespace = 'http://www.w3.org/2000/09/xmldsig#';
+  const document = new DOMParser({onError:(_level,message)=>{throw new Error(message)}}).parseFromString(xml,'application/xml');
+  const signatures = document.getElementsByTagNameNS(namespace,'Signature');
+  const certificates = signatures.length===1 ? signatures.item(0).getElementsByTagNameNS(namespace,'X509Certificate') : null;
+  const encoded = certificates?.length===1 ? certificates.item(0).textContent.replace(/\s/g,'') : '';
+  if(!/^[A-Za-z0-9+/]+={0,2}$/.test(encoded)||encoded.length>90_000)throw new Error('شهادة التوقيع غير متاحة في XML المؤرشف');
+  const bytes=Buffer.from(encoded,'base64');
+  const certificate=new X509Certificate(bytes);
+  if(!certificate.raw.equals(bytes))throw new Error('شهادة توقيع XML المؤرشف غير صالحة');
+  return certificate.toString();
+}
 export async function getOfficialSdkRuntime() {
   const sdk = path.resolve(process.env.ZATCA_SDK_HOME || fileURLToPath(new URL('../../runtime/zatca-sdk/', import.meta.url)));
   const cwd = path.join(sdk, 'Apps');

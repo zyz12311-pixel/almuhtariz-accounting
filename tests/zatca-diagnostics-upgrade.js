@@ -1,0 +1,218 @@
+import assert from 'node:assert/strict';
+import { createHash, createPublicKey, randomUUID } from 'node:crypto';
+import { execFile } from 'node:child_process';
+import fs from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
+import { pathToFileURL } from 'node:url';
+import { promisify } from 'node:util';
+import { diagnosticPki } from './fixtures/zatca-diagnostic-pki.js';
+import { captureDiagnostics } from './fixtures/zatca-diagnostics-ui.js';
+import { createWindowsDpapiStore } from '../server/zatca/windows-dpapi.js';
+import { createZatcaCsrWithKsp, verifyZatcaCsr } from '../server/zatca/csr.js';
+import { deleteKey, generateKey, getKeyMetadata, isKeyExportable } from '../server/zatca/windows-ksp.js';
+import { INIT_HASH, setSetting } from '../server/core.js';
+import { nowRiyadh } from '../server/lib.js';
+
+const { ALMUHTARIZ_DIAGNOSTICS_BASELINE_ROOT: baseline, ALMUHTARIZ_DIAGNOSTICS_BUILD_ROOT: candidate,
+  ALMUHTARIZ_DIAGNOSTICS_SCREENSHOTS: screenshots, ALMUHTARIZ_DIAGNOSTICS_PLAYWRIGHT: playwright,
+  ALMUHTARIZ_DIAGNOSTICS_BROWSER: browserPath, ALMUHTARIZ_QA_SETUP_BASELINE: setupBaseline,
+  ALMUHTARIZ_QA_SETUP_CANDIDATE: setupCandidate, ALMUHTARIZ_QA_SETUP_LOGS: setupLogs,
+  ALMUHTARIZ_QA_CONTINUITY: continuity } = process.env;
+assert.ok(process.platform === 'win32' && baseline && candidate, 'Windows build paths are required');
+assert.equal(Boolean(setupBaseline),Boolean(setupCandidate));
+const importFrom = (root, file) => import(pathToFileURL(path.join(root, file)).href);
+const qa = await fs.mkdtemp(path.join(os.tmpdir(), 'almuhtariz-diag-upgrade-'));
+const previousProfile = process.env.LOCALAPPDATA;
+process.env.LOCALAPPDATA = qa;
+const database = path.join(qa, 'upgrade.db');
+const credentialsPath = path.join(qa, 'credentials.dpapi');
+const store = createWindowsDpapiStore(credentialsPath);
+const keyName = `Almuhtariz-Diagnostics-Upgrade-Test-${randomUUID()}`;
+const hasher = value => createHash('sha256').update(value).digest('hex');
+const dataScope = continuity ? '1100' : '1000';
+let app;
+const exec = promisify(execFile);
+const installed = path.join(qa, 'installed-app');
+
+async function installSetup(file, source, label) {
+  const logs = setupLogs || qa;
+  const log = path.join(logs, `setup-${label}.log`);
+  await exec(file, ['/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART','/NOICONS',`/DIR=${installed}`,`/LOG=${log}`], {
+    timeout:180000,windowsHide:true,
+  });
+  const verifier = 'tools/seal-acceptance-evidence.js';
+  const node = path.join(installed, 'runtime', 'node.exe');
+  await fs.access(path.join(installed,'Almuhtariz.exe'));
+  await exec(node, ['--no-warnings',path.join(installed,verifier),'--verify-installer-bundle'], {windowsHide:true});
+  const digest = root => exec(node,['--no-warnings',path.join(root,verifier),'--runtime-digest'], {windowsHide:true});
+  const [installedDigest, expectedDigest] = await Promise.all([digest(installed),digest(source)]);
+  assert.equal(installedDigest.stdout.trim(),expectedDigest.stdout.trim());
+  console.log(`PASS: actual Setup.exe (${label}) installed the expected signed Windows runtime.`);
+}
+
+async function start(root) {
+  const { verifyInstalledEngineeringEvidence } = await importFrom(root, 'server/compliance-acceptance.js');
+  verifyInstalledEngineeringEvidence();
+  const { createApp } = await importFrom(root, 'server/index.js');
+  const instance = createApp({ dbFile: database, licensePath: path.join(qa, 'license.json'), releaseEnvironment: 'production', complianceCredentialsPath: credentialsPath });
+  await new Promise((resolve, reject) => { instance.server.once('error', reject); instance.server.listen(0, '127.0.0.1', resolve); });
+  const base = `http://127.0.0.1:${instance.server.address().port}`;
+  const call = async (method, url, body, cookie, origin = base) => {
+    const response = await fetch(base + url, { method, headers: { ...(cookie ? { cookie } : {}), ...(body ? { 'content-type': 'application/json', origin } : {}) }, body: body ? JSON.stringify(body) : undefined });
+    return { status: response.status, data: await response.json(), cookie: response.headers.get('set-cookie')?.split(';')[0] };
+  };
+  return { ...instance, base, call };
+}
+
+async function stop() {
+  if (!app) return;
+  await new Promise((resolve, reject) => app.server.close(error => error ? reject(error) : resolve()));
+  app.db.close();
+  app = undefined;
+}
+
+function snapshot(db) {
+  return Object.fromEntries(db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name").all()
+    .filter(({ name }) => /^[a-z_][a-z_0-9]*$/i.test(name)).map(({ name }) => [name, db.prepare(`SELECT * FROM ${name} ORDER BY rowid`).all()]));
+}
+
+async function checkInstalledContinuity(owner) {
+  process.env.ZATCA_PRODUCTION_ISSUER_CA = path.join(qa,'absent-issuer.pem');
+  process.env.ZATCA_PRODUCTION_CRL = path.join(qa,'absent-current.crl');
+  delete process.env.ZATCA_PRODUCTION_ONLINE_ISSUER_SHA256;
+  const item = await app.call('POST','/api/items',{name_ar:'خدمة اختبار نقطة البيع',item_kind:'service',unit_price:'100.00',vat_rate:15},owner);
+  assert.equal(item.status,200,JSON.stringify(item.data));
+  const body = {request_id:randomUUID(),pos_id:1,lines:[{item_id:item.data.id,qty:1}]};
+  const first = await app.call('POST','/api/pos/sales',body,owner);
+  assert.equal(first.status,200,JSON.stringify(first.data));
+  assert.equal(first.data.state,'draft',JSON.stringify(first.data));
+  assert.equal(first.data.code,'crl-missing');
+  const replay = await app.call('POST','/api/pos/sales',body,owner);
+  assert.equal(replay.data.id,first.data.id);
+  assert.equal(replay.data.state,'draft');
+  const journal = id => app.db.prepare("SELECT COUNT(*) AS count FROM journal_entries WHERE source_type='invoice' AND source_id=?").get(id).count;
+  assert.equal(journal(first.data.id),0);
+  const html = await fetch(`${app.base}/api/invoices/${first.data.id}/html?profile=pos`,{headers:{cookie:owner}}).then(response=>response.text());
+  assert.match(html,/مسودة غير صادرة/);
+  assert.doesNotMatch(html,/onclick="print\(\)"|id="qr"/);
+  console.log('PASS: installed production POS keeps one immutable draft on replay without a fiscal receipt or accounting entry when both CRL files are absent.');
+
+  const partyId = app.db.prepare(`INSERT INTO parties(name_ar,vat_number,entity_type,street,building_number,district,city,postal_code,country_code)
+    VALUES(?,?,?,?,?,?,?,?,?)`).run('عميل اختبار قياسي','399999999800003','business','شارع الاختبار','1234','حي الاختبار','الرياض','12345','SA').lastInsertRowid;
+  const capture = [];
+  const fetchLocal = globalThis.fetch;
+  globalThis.fetch = async (url, options) => {
+    if (String(url).startsWith(app.base+'/')) return fetchLocal(url,options);
+    assert.equal(url,'https://gw-fatoora.zatca.gov.sa/e-invoicing/core/invoices/clearance/single');
+    assert.equal(options.headers['Clearance-Status'],'1');
+    capture.push(JSON.parse(options.body));
+    return new Response(JSON.stringify({validationResults:{errorMessages:[{code:'QA_NOT_A_REAL_GATEWAY',message:'Isolated clearance fixture'}]}}),{status:422});
+  };
+  try {
+    const result = await app.call('POST','/api/invoices',{request_id:randomUUID(),invoice_kind:'standard',party_id:Number(partyId),
+      supply_date:nowRiyadh().date,lines:[{description:'خدمة قياسية لاختبار التخليص',qty:1,unit_price:'20.00',vat_rate:15}]},owner);
+    assert.equal(result.status,200,JSON.stringify(result.data));
+    assert.equal(result.data.state,'rejected',JSON.stringify(result.data));
+    assert.equal(capture.length,1);
+    assert.equal(journal(result.data.id),0);
+    assert.deepEqual(app.db.prepare('SELECT uuid,hash,status FROM invoices WHERE id=?').get(result.data.id),
+      Object.assign(Object.create(null),{uuid:capture[0].uuid,hash:capture[0].invoiceHash,status:'draft'}));
+    console.log('PASS: installed production standard invoice passed the official SDK and reached only the simulated clearance gateway without either file. Rejected clearance did not post.');
+  } finally { globalThis.fetch = fetchLocal; }
+}
+
+async function ownerCookies(target) {
+  const pass = 'isolated-password123';
+  const owner = await target.call('POST', '/api/login', { username: 'owner', password: pass });
+  const accountant = await target.call('POST', '/api/login', { username: 'accountant', password: pass });
+  assert.equal(owner.status, 200);
+  assert.equal(accountant.status, 200);
+  return { owner: owner.cookie, accountant: accountant.cookie };
+}
+
+try {
+  delete process.env.ZATCA_ACCEPTANCE_EVIDENCE;
+  delete process.env.ZATCA_ACCEPTANCE_PUBLIC_KEY;
+  if(setupBaseline)await installSetup(setupBaseline,baseline,'before');
+  await generateKey(keyName, { production: true });
+  const key = await getKeyMetadata(keyName);
+  const pki = diagnosticPki({ publicKey: createPublicKey(key.publicKeyPem) });
+  const issuer = randomUUID();
+  const csrConfig = { commonName: 'DIAGNOSTICS-UPGRADE-TEST', serialNumber: `1-TST|2-TST|3-${issuer}`, organizationIdentifier: '300000000000003',
+    organizationUnitName: 'Riyadh', organizationName: 'Isolated Upgrade Test', countryName: 'SA', invoiceType: dataScope, location: 'RRRD2929', industry: 'Trade', template: 'ZATCA-Code-Signing' };
+  const { csrPem } = await createZatcaCsrWithKsp({ keyName, config: csrConfig });
+  const csrFingerprint = verifyZatcaCsr(csrPem, csrConfig).publicKeyFingerprint;
+
+  app = await start(baseline);
+  const setup = await app.call('POST', '/api/setup', { username: 'owner', password: 'isolated-password123', company_name: 'منشأة اختبار الترقية', activity: 'trade' });
+  assert.equal(setup.status, 200);
+  const linkedOwner = (await app.call('POST', '/api/login', { username: 'owner', password: 'isolated-password123' })).cookie;
+  assert.equal((await app.call('POST', '/api/users', { username: 'accountant', password: 'isolated-password123', role: 'accountant' }, linkedOwner)).status, 200);
+  setSetting(app.db, 'company', { name_ar: 'منشأة اختبار الترقية', vat_number: '300000000000003', cr_number: '1010101010', street: 'شارع الاختبار',
+    building_number: '1234', district: 'حي الاختبار', city: 'الرياض', postal_code: '12345', country_code: 'SA', activity: 'trade', business_activity: 'Trade' });
+  setSetting(app.db, 'compliance', { mode: 'production' });
+  const credential = { ...pki.stored.production_credential, requestID: 'linked-compliance-fixture' };
+  const operating = { ...pki.stored.production_credential, requestID: 'linked-production-fixture' };
+  const set = app.db.prepare('INSERT INTO compliance_state(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value');
+  set.run('issuer_profile', JSON.stringify({ local_id: issuer, name: 'وحدة اختبار', scope: 'central_server', company_vat_number: '300000000000003', registration_status: 'registered' }));
+  await store.save({ issuer_id: issuer, certificate_pem: pki.leaf.toString(), key_id: keyName, key_provider: key.keyProvider, key_curve: key.keyCurve,
+    key_algorithm: key.keyAlgorithm, public_key_pem: key.publicKeyPem, key_fingerprint: key.fingerprint, key_generated_at: new Date().toISOString(),
+    compliance_credential: credential, production_credential: operating });
+  set.run('csid_compliance', JSON.stringify({ csid: credential.requestID, environment: 'production', status: 'active' }));
+  set.run('csid_production', JSON.stringify({ csid: operating.requestID, environment: 'production', status: 'active' }));
+  set.run('csr_pem', csrPem);
+  set.run('csr_fingerprint', csrFingerprint);
+  set.run('csr_config', JSON.stringify(csrConfig));
+  const codes = ['388:01','381:01','383:01',...(continuity?['388:02','381:02','383:02']:[])];
+  const documents = codes.map(code => ({ key: code, uuid: randomUUID(), invoiceHash: createHash('sha256').update(code).digest('base64'), xml: `<fixture>${code}</fixture>` }));
+  const checks = Object.fromEntries(documents.map((document, index) => [document.key, { environment: 'production', requestID: credential.requestID,
+    uuid: document.uuid, invoiceHash: document.invoiceHash, status: 'PASS', passed: true, checked_at: new Date().toISOString(),
+    sdk: { invoiceHash: document.invoiceHash, xmlSha256: createHash('sha256').update(document.xml).digest('base64'), validatedAt: new Date().toISOString(),
+      expectedPih: documents[index - 1]?.invoiceHash || INIT_HASH, checks: ['XSD','EN','KSA','PIH',...(document.key.endsWith(':02')?['SIGNATURE','QR']:[])].map(check => ({ check, result: 'PASSED' })) } }]));
+  set.run(`compliance_batch_${credential.requestID}_production`, JSON.stringify({ environment: 'production', complianceRequestID: credential.requestID, documents }));
+  set.run('onboarding_checks', JSON.stringify(checks));
+  await stop();
+  app = await start(baseline);
+  const flow = '/api/compliance/flow/status';
+  const before = (await app.call('GET', flow, null, linkedOwner)).data;
+  assert.equal(before.step, 10, JSON.stringify(before.errors));
+  assert.equal(before.stepStatus, 'completed', JSON.stringify(before.errors));
+  const credentialHash = hasher(await fs.readFile(credentialsPath));
+  await stop();
+
+  if(setupCandidate)await installSetup(setupCandidate,candidate,'after');
+  app = await start(setupCandidate?installed:candidate);
+  const { owner, accountant } = await ownerCookies(app);
+  const proposed = (await app.call('GET', flow, null, owner)).data;
+  assert.deepEqual([proposed.step, proposed.stepStatus, proposed.mode, proposed.details.csr, proposed.details.key],
+    [before.step, before.stepStatus, before.mode, before.details.csr, before.details.key]);
+  const dbBefore = snapshot(app.db);
+  const endpoint = '/api/local-diagnostics/zatca';
+  assert.equal((await app.call('POST', endpoint, {}, accountant)).status, 403);
+  assert.equal((await app.call('POST', endpoint, {}, owner, 'https://elsewhere.example')).status, 403);
+  assert.equal((await app.call('POST', endpoint, {}, owner)).data.status, 'unavailable');
+  const good = await app.call('POST', endpoint, { issuerPin: pki.pin, issuer: pki.ca.raw.toString('base64'), crl: pki.makeCrl().toString('base64') }, owner);
+  assert.equal(good.data.status, 'full', JSON.stringify(good.data));
+  await fs.access(path.join(qa, 'Almuhtariz-Diagnostics', 'zatca-production', good.data.id, 'report-ar.txt'));
+  if (screenshots && playwright && browserPath) await captureDiagnostics({ base: app.base, owner, pki, screenshots, playwright, browserPath });
+  assert.deepEqual(snapshot(app.db), dbBefore);
+  assert.deepEqual((await app.call('GET', flow, null, owner)).data, proposed);
+  assert.equal(hasher(await fs.readFile(credentialsPath)), credentialHash);
+  assert.equal((await getKeyMetadata(keyName)).fingerprint, key.fingerprint);
+  assert.equal(await isKeyExportable(keyName), false);
+  console.log('PASS: updated linked production fixture retains step 10, signed acceptance, DPAPI bytes, certificate, CSR, non-exportable KSP and every DB table after success and failure');
+  if(continuity)await checkInstalledContinuity(owner);
+} finally {
+  await stop();
+  await deleteKey(keyName).catch(() => {});
+  assert.ok(path.dirname(qa) === path.resolve(os.tmpdir()) && path.basename(qa).startsWith('almuhtariz-diag-upgrade-'));
+  if(setupBaseline){
+    const uninstaller=path.join(installed,'unins000.exe');
+    if(await fs.access(uninstaller).then(()=>true,()=>false)){
+      await exec(uninstaller,['/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART'],{timeout:120000,windowsHide:true});
+    }
+  }
+  process.env.LOCALAPPDATA = previousProfile;
+  await fs.rm(qa, { recursive: true, force: true });
+}

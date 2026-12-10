@@ -1,11 +1,15 @@
 import { createHash } from 'node:crypto';
 import {
   archiveSignedComplianceDocument,
+  blockCredentialWork,
   claimComplianceWork,
   finalizeComplianceIssue,
   markComplianceSubmissionStarted,
   prepareComplianceIssue,
   recordComplianceCredentialStatus,
+  resumeCrlBlockedWork,
+  legacyCrlBlock,
+  missingCrlBlock,
   recordClearanceAccepted,
   recordComplianceOutcome,
   releaseComplianceWork,
@@ -13,6 +17,18 @@ import {
 import { extractZatcaQr } from './qr.js';
 
 const xmlDigest = xml => createHash('sha256').update(xml, 'utf8').digest('base64');
+const missingStampEvidence = 'تعذر إثبات حالة الشهادة قبل الختم الإلكتروني.';
+class CredentialError extends Error {
+  constructor(state, message, code) {
+    super(message);
+    this.state = state;
+    this.code = code;
+  }
+}
+// Older rows did not distinguish a missing list from an unusable one. Require fresh positive
+// evidence to release those rows, even when the list is now absent.
+const legacyEvidence = authorization => authorization.evidence==='verified'||['valid','expiring'].includes(authorization.state);
+const definitiveCredentialFailure = error => error instanceof CredentialError && ['revoked','expired','mismatch'].includes(error.state);
 const outcomeDetails = result => {
   const warnings=result.warnings??result.result?.validationResults?.warningMessages??[];
   return {...(result.reason?{reason:result.reason}:{}),...(warnings.length?{warnings}:{})};
@@ -61,31 +77,30 @@ export function createComplianceIssuance(dependencies) {
     throw error;
   };
 
-  async function checkCredential(db,invoiceId=null) {
+  async function checkCredential(db, purpose, invoice) {
     let supplied;
     try {
-      supplied=await certificateStatus();
+      supplied=await certificateStatus(purpose,invoice);
     } catch {
-      recordComplianceCredentialStatus(db,{state:'unknown',message:'تعذر التحقق من الشهادة',invoiceId});
-      throw new Error('تعذر التحقق من الشهادة؛ أوقف الإرسال حتى التحقق منها');
+      supplied={state:'unavailable',message:'تعذر قراءة اعتماد التشغيل للتحقق منه'};
     }
-    let state=['valid','expiring','expired','revoked'].includes(supplied?.state)?supplied.state:'unknown';
+    let state=['valid','expiring','expired','revoked','mismatch','unavailable','authorized'].includes(supplied?.state)?supplied.state:'unknown';
     const rawExpiry=supplied?.expiresAt??supplied?.expires_at??supplied?.validTo??null;
     let expiresAt=null;
     if(rawExpiry!==null){
       const timestamp=Date.parse(rawExpiry);
       if(Number.isFinite(timestamp))expiresAt=new Date(timestamp).toISOString();
-      else if(state==='valid'||state==='expiring')state='unknown';
-    }else if(state==='valid'||state==='expiring')state='unknown';
-    if(expiresAt&&Date.parse(expiresAt)<=Date.now())state='expired';
+      else if(['valid','expiring','authorized'].includes(state))state='unknown';
+    }else if(['valid','expiring','authorized'].includes(state))state='unknown';
+    if(state!=='revoked'&&expiresAt&&Date.parse(expiresAt)<=Date.now())state='expired';
     else if(state==='valid'&&expiresAt&&Date.parse(expiresAt)-Date.now()<=30*86400000)state='expiring';
     const message=String(supplied?.message||'').slice(0,1000);
-    recordComplianceCredentialStatus(db,{state,expiresAt,message,invoiceId});
-    if(!['valid','expiring'].includes(state)){
-      const reason=state==='revoked'?'الشهادة ملغاة؛ امنع استخدامها واطلب شهادة بديلة':state==='expired'?'الشهادة منتهية؛ جددها قبل الإرسال':'حالة الشهادة غير مؤكدة؛ أوقف الإرسال حتى التحقق منها';
-      throw new Error(reason);
+    if(!supplied?.documentMismatch&&(purpose==='stamp'||state==='revoked'||state==='expired'||state==='mismatch')){
+      recordComplianceCredentialStatus(db,{state:state==='authorized'?'unknown':state,expiresAt,message,fingerprint:supplied?.fingerprint});
     }
-    return {state,expiresAt,message};
+    if(['valid','expiring'].includes(state)||(purpose!=='stamp'&&state==='authorized'))return {state,expiresAt,message,evidence:supplied?.evidence};
+    const reason=state==='revoked'?'الشهادة ملغاة أو موقوفة محليًا؛ أوقف استخدام الاعتماد':state==='expired'?'الشهادة منتهية؛ جددها قبل الإرسال':message||'حالة الشهادة غير مؤكدة؛ تعذر استخدام الاعتماد';
+    throw new CredentialError(state,reason,supplied?.code);
   }
 
   async function finalizeAcceptedClearance(db, id, xml) {
@@ -121,16 +136,30 @@ export function createComplianceIssuance(dependencies) {
   }
 
   async function issue(db, invoiceId) {
-    const current = db.prepare('SELECT id,status FROM invoices WHERE id=?').get(invoiceId);
+    const current = db.prepare('SELECT id,status,invoice_kind,environment,issuer_profile_id,hash FROM invoices WHERE id=?').get(invoiceId);
     if (!current) throw new Error('الفاتورة غير موجودة');
     if (current.status === 'issued') return { id: Number(invoiceId), state: 'issued', replayed: true };
     const queued=db.prepare('SELECT operation,state,last_error,next_attempt_at FROM regulatory_queue WHERE invoice_id=?').get(invoiceId);
     if(queued?.state==='sending')return{id:Number(invoiceId),state:'sending',replayed:true};
-    if(queued?.state==='blocked'||queued?.state==='rejected')return{id:Number(invoiceId),state:queued.state,reason:queued.last_error||'' ,replayed:true};
-    if(queued?.state==='retry'&&queued.next_attempt_at&&Date.parse(queued.next_attempt_at)>Date.now())return{id:Number(invoiceId),state:'retry',retryAt:queued.next_attempt_at,replayed:true};
     const acceptedClearance=queued?.operation==='clearance'&&queued.state==='accepted';
     const signedDocument=queued?.operation==='reporting'&&Boolean(db.prepare("SELECT 1 FROM invoice_documents WHERE invoice_id=? AND kind='signed_xml'").get(invoiceId));
-    if(!acceptedClearance&&!signedDocument)await checkCredential(db,Number(invoiceId));
+    const purpose=current.invoice_kind==='standard'?'clearance':signedDocument?'reporting':'stamp';
+    const retryableBlock=queued?.state==='blocked'&&[legacyCrlBlock,missingCrlBlock].includes(queued.last_error);
+    if((queued?.state==='blocked'&&!retryableBlock)||queued?.state==='rejected')return{id:Number(invoiceId),state:queued.state,reason:queued.last_error||'',replayed:true};
+    if(queued?.state==='retry'&&queued.next_attempt_at&&Date.parse(queued.next_attempt_at)>Date.now())return{id:Number(invoiceId),state:'retry',retryAt:queued.next_attempt_at,replayed:true};
+    if(!acceptedClearance&&(!signedDocument||retryableBlock)){
+      try {
+        const authorization=await checkCredential(db,purpose,current);
+        if(retryableBlock&&!resumeCrlBlockedWork(db,invoiceId,queued.operation,{allowLegacy:legacyEvidence(authorization)})){
+          return {id:Number(invoiceId),state:'blocked',reason:queued.last_error,replayed:true};
+        }
+      } catch(error) {
+        if(purpose==='stamp'&&error.state==='unknown')return{id:Number(invoiceId),state:'draft',reason:missingStampEvidence,code:error.code||'revocation-unknown'};
+        if(purpose==='stamp'&&error.state==='unavailable')return{id:Number(invoiceId),state:'draft',reason:error.message,code:'credential-unavailable'};
+        if(queued&&definitiveCredentialFailure(error))blockCredentialWork(db,invoiceId,queued.operation,`credential:${error.state}: ${error.message}`);
+        throw error;
+      }
+    }
 
     let prepared;
     try {
@@ -156,7 +185,7 @@ export function createComplianceIssuance(dependencies) {
     if (prepared.operation === 'reporting') {
       let signed;
       try {
-        await checkCredential(db,Number(invoiceId));
+        await checkCredential(db,'stamp',claimed.invoice);
         signed = await signer({ invoiceXml: claimed.candidate.content, invoice: prepared.invoice, invoiceHash: prepared.hash, uuid: prepared.uuid });
         if (!signed || typeof signed.xml !== 'string' || !signed.xml || signed.invoiceHash !== prepared.hash || typeof signed.qr !== 'string' || !signed.qr) {
           throw new Error('نتيجة التوقيع لا تطابق بصمة المرشح أو لا تتضمن QR');
@@ -164,7 +193,13 @@ export function createComplianceIssuance(dependencies) {
         assertValidation(signed.xml, await validateXml(signed.xml, { operation: 'simplified-reporting', expectedPih: claimed.invoice.pih }));
         if (extractZatcaQr(signed.xml) !== signed.qr) throw new Error('رمز QR لا يطابق XML الموقع النهائي');
       } catch (error) {
-        if (db.prepare("SELECT state FROM regulatory_queue WHERE invoice_id=?").get(invoiceId)?.state === 'sending') releaseComplianceWork(db, invoiceId, { state: 'blocked', reason: error.message });
+        const noEvidence=error.state==='unknown'||error.code==='revocation-unknown'||error.code==='crl-missing';
+        if (db.prepare("SELECT state FROM regulatory_queue WHERE invoice_id=?").get(invoiceId)?.state === 'sending') {
+          const blocked=error.code==='crl-missing';
+          const reason=blocked?missingCrlBlock:definitiveCredentialFailure(error)?`credential:${error.state}: ${error.message}`:error.message;
+          releaseComplianceWork(db,invoiceId,{state:noEvidence&&!blocked?'retry':'blocked',reason});
+        }
+        if(noEvidence)return{id:Number(invoiceId),state:'draft',reason:missingStampEvidence,code:error.code||'revocation-unknown'};
         throw error;
       }
       try {
@@ -178,7 +213,7 @@ export function createComplianceIssuance(dependencies) {
 
     let officialValidation;
     try {
-      await checkCredential(db,Number(invoiceId));
+      await checkCredential(db,'clearance',claimed.invoice);
       officialValidation = assertValidation(claimed.candidate.content, await validateXml(claimed.candidate.content, { operation: 'standard-clearance', expectedPih: claimed.invoice.pih }));
     } catch (error) {
       if (db.prepare("SELECT state FROM regulatory_queue WHERE invoice_id=?").get(invoiceId)?.state === 'sending') releaseComplianceWork(db, invoiceId, { state: 'blocked', reason: error.message });
@@ -190,6 +225,7 @@ export function createComplianceIssuance(dependencies) {
       markComplianceSubmissionStarted(db,invoiceId);
       result = await transport.submit({
         operation: 'clearance',
+        environment: claimed.invoice.environment,
         uuid: prepared.uuid,
         invoiceHash: prepared.hash,
         xml: claimed.candidate.content,
@@ -242,23 +278,25 @@ export function createComplianceIssuance(dependencies) {
 
   async function reportReady(db, { limit = 20 } = {}) {
     if (!Number.isSafeInteger(limit) || limit < 1 || limit > 100) throw new Error('حد الدفعة يجب أن يكون من 1 إلى 100');
-    await checkCredential(db);
     const now = new Date().toISOString();
     const nowMs = Date.now();
     // الفواتير المبسطة يجب إبلاغها خلال 24 ساعة من الإصدار
-    const rows = db.prepare(`SELECT q.invoice_id, i.issue_date, i.issue_time FROM regulatory_queue q
+    const rows = db.prepare(`SELECT q.invoice_id, i.issue_date, i.issue_time, i.environment, i.issuer_profile_id, i.hash FROM regulatory_queue q
       JOIN invoices i ON i.id=q.invoice_id
-      WHERE q.operation='reporting' AND q.state IN ('ready','retry') AND i.status='issued'
-      AND (q.next_attempt_at IS NULL OR q.next_attempt_at<=?) ORDER BY i.id LIMIT ?`).all(now, limit);
+      WHERE q.operation='reporting' AND (q.state IN ('ready','retry') OR (q.state='blocked' AND q.last_error IN (?,?))) AND i.status='issued'
+      AND (q.next_attempt_at IS NULL OR q.next_attempt_at<=?) ORDER BY (q.state='blocked'),i.id LIMIT ?`).all(missingCrlBlock,legacyCrlBlock,now,limit);
     const results = [];
-    for (const { invoice_id: invoiceId, issue_date, issue_time } of rows) {
+    for (const invoice of rows) {
+      const { invoice_id: invoiceId, issue_date, issue_time } = invoice;
       const issuedAt = Date.parse(issue_date && issue_time ? issue_date+'T'+issue_time+'+03:00' : '');
       const lateWarning = nowMs - issuedAt >= 86400000
         ? '\u062a\u062c\u0627\u0648\u0632\u062a \u0627\u0644\u0641\u0627\u062a\u0648\u0631\u0629 \u0645\u0647\u0644\u0629 \u0627\u0644\u0625\u0628\u0644\u0627\u063a (24 \u0633\u0627\u0639\u0629)\u061b \u0631\u0627\u062c\u0639 \u0625\u062e\u0637\u0627\u0631 \u0627\u0644\u062a\u0639\u0637\u0644 \u0644\u062f\u0649 \u0627\u0644\u0647\u064a\u0626\u0629.'
         : null;
       try {
+        const authorization=await checkCredential(db,'reporting',invoice);
+        const queued=db.prepare('SELECT state,last_error FROM regulatory_queue WHERE invoice_id=?').get(invoiceId);
+        if(queued?.state==='blocked'&&!resumeCrlBlockedWork(db,invoiceId,'reporting',{allowLegacy:legacyEvidence(authorization)}))continue;
         const claimed = claimComplianceWork(db, invoiceId, 'reporting');
-        await checkCredential(db,invoiceId);
         const signed = db.prepare("SELECT content,sha256 FROM invoice_documents WHERE invoice_id=? AND kind='signed_xml'").get(invoiceId);
         if (!signed || xmlDigest(signed.content) !== signed.sha256) {
           releaseComplianceWork(db, invoiceId, { state: 'blocked', reason: 'ملف XML الموقع مفقود أو تغيرت بصمته' });
@@ -276,6 +314,7 @@ export function createComplianceIssuance(dependencies) {
           markComplianceSubmissionStarted(db,invoiceId);
           result = await transport.submit({
             operation: 'reporting',
+            environment: claimed.invoice.environment,
             uuid: claimed.invoice.uuid,
             invoiceHash: claimed.invoice.hash,
             xml: signed.content,
@@ -301,6 +340,7 @@ export function createComplianceIssuance(dependencies) {
         });
         results.push({ id: Number(invoiceId), state: result.state, ...outcomeDetails(result) });
       } catch (error) {
+        if(definitiveCredentialFailure(error))blockCredentialWork(db,invoiceId,'reporting',`credential:${error.state}: ${error.message}`);
         results.push({id:Number(invoiceId),state:'error',reason:error.message});
       }
     }
@@ -309,11 +349,10 @@ export function createComplianceIssuance(dependencies) {
 
   async function retryClearances(db,{limit=20}={}) {
     if(!Number.isSafeInteger(limit)||limit<1||limit>100)throw Error('حد الدفعة يجب أن يكون من 1 إلى 100');
-    await checkCredential(db);
     const now=new Date().toISOString();
     const rows=db.prepare(`SELECT q.invoice_id FROM regulatory_queue q JOIN invoices i ON i.id=q.invoice_id
-      WHERE q.operation='clearance' AND q.state IN ('retry','accepted') AND i.status='draft'
-      AND (q.next_attempt_at IS NULL OR q.next_attempt_at<=?) ORDER BY i.id LIMIT ?`).all(now,limit);
+      WHERE q.operation='clearance' AND (q.state IN ('ready','retry','accepted') OR (q.state='blocked' AND q.last_error IN (?,?))) AND i.status='draft'
+      AND (q.next_attempt_at IS NULL OR q.next_attempt_at<=?) ORDER BY (q.state='blocked'),i.id LIMIT ?`).all(missingCrlBlock,legacyCrlBlock,now,limit);
     const results=[];
     for(const {invoice_id:invoiceId} of rows){
       try{results.push(await issue(db,invoiceId));}
@@ -323,8 +362,10 @@ export function createComplianceIssuance(dependencies) {
   }
 
   async function processQueue(db,{limit=20}={}) {
-    const clearance=await retryClearances(db,{limit}),reporting=await reportReady(db,{limit});
-    return {clearance,reporting};
+    if(!Number.isSafeInteger(limit)||limit<1||limit>100)throw Error('حد الدفعة يجب أن يكون من 1 إلى 100');
+    const [clearance,reporting]=await Promise.allSettled([retryClearances(db,{limit}),reportReady(db,{limit})]);
+    const result=entry=>entry.status==='fulfilled'?entry.value:[{state:'error',reason:entry.reason.message}];
+    return {clearance:result(clearance),reporting:result(reporting)};
   }
 
   async function reconcileClearance(db,id,{clearedXml,reference,userId}) {

@@ -286,20 +286,32 @@ export function recordComplianceOutcome(db,id,{state,startedAt,reason='',respons
   return {id:Number(id),state};
 });}
 
-export function recordComplianceCredentialStatus(db,{state,expiresAt=null,message='',checkedAt=new Date().toISOString(),invoiceId=null}={}) { return tx(db,()=>{
-  if(!['valid','expiring','expired','revoked','unknown'].includes(state))throw Error('حالة شهادة الامتثال غير صالحة');
+export const missingCrlBlock = 'credential:unknown:crl-missing';
+export const legacyCrlBlock = 'credential:unknown: تعذر إثبات حالة الشهادة بقائمة إلغاء موقعة وسارية';
+
+export function recordComplianceCredentialStatus(db,{state,expiresAt=null,message='',fingerprint=null,checkedAt=new Date().toISOString()}={}) { return tx(db,()=>{
+  if(!['valid','expiring','expired','revoked','unknown','mismatch','unavailable'].includes(state))throw Error('حالة شهادة الامتثال غير صالحة');
   const expiry=expiresAt==null?'':new Date(expiresAt).toISOString(),details=String(message).slice(0,1000);
   const save=(key,value)=>db.prepare('INSERT INTO compliance_state(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value').run(key,String(value));
   save('credential_status',state);save('credential_expires_at',expiry);save('credential_checked_at',new Date(checkedAt).toISOString());save('credential_message',details);
-  if(state==='expired'||state==='revoked'||state==='unknown'){
-    const reason='credential:'+state+(details?': '+details:'');
-    if(invoiceId!==null)db.prepare("UPDATE regulatory_queue SET state='blocked',next_attempt_at=NULL,last_error=?,updated_at=? WHERE invoice_id=? AND state IN ('ready','retry','sending')").run(reason,checkedAt,invoiceId);
-    else db.prepare("UPDATE regulatory_queue SET state='blocked',next_attempt_at=NULL,last_error=?,updated_at=? WHERE state IN ('ready','retry')").run(reason,checkedAt);
-  }else{
-    db.prepare("UPDATE regulatory_queue SET state='retry',next_attempt_at=NULL,last_error='',updated_at=? WHERE state='blocked' AND last_error LIKE 'credential:%'").run(checkedAt);
-  }
+  if(state==='revoked'&&fingerprint)save('proven_revocation_fingerprint',fingerprint);
   return {state,expiresAt:expiry||null,checkedAt,message:details};
 });}
+
+export function resumeCrlBlockedWork(db,id,operation,{allowLegacy=false}={}) { return tx(db,()=>{
+  const result=db.prepare(`UPDATE regulatory_queue SET state='retry',next_attempt_at=NULL,last_error='',updated_at=?
+    WHERE invoice_id=? AND operation=? AND state='blocked' AND (last_error=? OR (?=1 AND last_error=?))
+    AND NOT EXISTS (SELECT 1 FROM regulatory_attempts WHERE invoice_id=? AND (response_code IS NULL OR response_code<>429 OR outcome<>'retry'))
+    AND NOT EXISTS (SELECT 1 FROM clearance_response_archive WHERE invoice_id=?)
+    AND NOT EXISTS (SELECT 1 FROM invoice_documents WHERE invoice_id=? AND kind='cleared_xml')`)
+    .run(new Date().toISOString(),id,operation,missingCrlBlock,allowLegacy?1:0,legacyCrlBlock,id,id,id);
+  return Boolean(result.changes);
+});}
+
+export function blockCredentialWork(db,id,operation,reason) {
+  db.prepare("UPDATE regulatory_queue SET state='blocked',next_attempt_at=NULL,last_error=?,updated_at=? WHERE invoice_id=? AND operation=? AND state IN ('ready','retry')")
+    .run(reason,new Date().toISOString(),id,operation);
+}
 
 export function recoverInterruptedComplianceWork(db,{now=new Date().toISOString()}={}) { return tx(db,()=>{
   const sending=db.prepare("SELECT invoice_id,operation,updated_at,attempts,last_error FROM regulatory_queue WHERE state='sending' ORDER BY invoice_id").all();
