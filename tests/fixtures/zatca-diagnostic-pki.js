@@ -17,7 +17,7 @@ const extension = (id, value, critical = false) => seq(oid(id), ...(critical ? [
 const algorithm = seq(oid('2a864886f70d01010b'), der(5, Buffer.alloc(0)));
 const signature = (bytes, key) => seq(bytes, algorithm, der(3, data(Buffer.from([0]), sign('sha256', bytes, key))));
 
-export function diagnosticPki({ now = new Date(), expired = false, publicKey } = {}) {
+export function diagnosticPki({ now = new Date(), expired = false, publicKey, validityDays = 20 } = {}) {
   const caKeys = generateKeyPairSync('rsa', { modulusLength: 2048 });
   const otherKeys = generateKeyPairSync('rsa', { modulusLength: 2048 });
   const leafKey = publicKey || generateKeyPairSync('ec', { namedCurve: 'secp256k1' }).publicKey;
@@ -42,7 +42,7 @@ export function diagnosticPki({ now = new Date(), expired = false, publicKey } =
     extension('551d23', seq(der(128, ski))),
     extension('2b06010505070101', seq(...urls.issuer.map(link => seq(oid('2b06010505073002'), uri(link))), seq(oid('2b06010505073001'), uri(urls.ocsp)))),
     extension('551d1f', seq(...urls.crl.map(link => seq(der(160, der(160, uri(link))))))),
-  ], expired ? day(-1) : day(20));
+  ], expired ? day(-1) : day(validityDays));
   const ca = cert(2, issuer, rootName, caKeys.publicKey, otherKeys.privateKey, makeCaExtensions(caKeys.publicKey));
   const otherCa = cert(4, issuer, issuer, otherKeys.publicKey, otherKeys.privateKey, makeCaExtensions(otherKeys.publicKey));
   const root = cert(1, rootName, rootName, otherKeys.publicKey, otherKeys.privateKey, makeCaExtensions(otherKeys.publicKey));

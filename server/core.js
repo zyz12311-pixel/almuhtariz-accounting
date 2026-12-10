@@ -10,6 +10,7 @@ import { buildInvoiceXml, candidateHash, regulatoryCandidateHash } from './zatca
 import { extractZatcaQr } from './zatca/qr.js';
 import { DOMParser, XMLSerializer } from '@xmldom/xmldom';
 import { hashZatcaInvoiceC14n11 } from './zatca/c14n.js';
+import { preserveLegacyRevocation, revocationScopeKey } from './zatca/revocation-history.js';
 import { DEFAULTS, CHART } from './defaults.js';
 import {prepareItemLines,postInvoiceStock,baseQuantity} from './inventory.js';
 
@@ -289,12 +290,13 @@ export function recordComplianceOutcome(db,id,{state,startedAt,reason='',respons
 export const missingCrlBlock = 'credential:unknown:crl-missing';
 export const legacyCrlBlock = 'credential:unknown: تعذر إثبات حالة الشهادة بقائمة إلغاء موقعة وسارية';
 
-export function recordComplianceCredentialStatus(db,{state,expiresAt=null,message='',fingerprint=null,checkedAt=new Date().toISOString()}={}) { return tx(db,()=>{
+export function recordComplianceCredentialStatus(db,{state,expiresAt=null,message='',scope=null,checkedAt=new Date().toISOString()}={}) { return tx(db,()=>{
   if(!['valid','expiring','expired','revoked','unknown','mismatch','unavailable'].includes(state))throw Error('حالة شهادة الامتثال غير صالحة');
   const expiry=expiresAt==null?'':new Date(expiresAt).toISOString(),details=String(message).slice(0,1000);
   const save=(key,value)=>db.prepare('INSERT INTO compliance_state(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value').run(key,String(value));
+  preserveLegacyRevocation(db);
   save('credential_status',state);save('credential_expires_at',expiry);save('credential_checked_at',new Date(checkedAt).toISOString());save('credential_message',details);
-  if(state==='revoked'&&fingerprint)save('proven_revocation_fingerprint',fingerprint);
+  save('credential_status_scope',revocationScopeKey(scope)||'');
   return {state,expiresAt:expiry||null,checkedAt,message:details};
 });}
 

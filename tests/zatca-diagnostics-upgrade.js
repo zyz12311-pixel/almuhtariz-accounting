@@ -18,7 +18,7 @@ const { ALMUHTARIZ_DIAGNOSTICS_BASELINE_ROOT: baseline, ALMUHTARIZ_DIAGNOSTICS_B
   ALMUHTARIZ_DIAGNOSTICS_SCREENSHOTS: screenshots, ALMUHTARIZ_DIAGNOSTICS_PLAYWRIGHT: playwright,
   ALMUHTARIZ_DIAGNOSTICS_BROWSER: browserPath, ALMUHTARIZ_QA_SETUP_BASELINE: setupBaseline,
   ALMUHTARIZ_QA_SETUP_CANDIDATE: setupCandidate, ALMUHTARIZ_QA_SETUP_LOGS: setupLogs,
-  ALMUHTARIZ_QA_CONTINUITY: continuity } = process.env;
+  ALMUHTARIZ_QA_CONTINUITY: continuity, ALMUHTARIZ_QA_REVOCATION_HISTORY: revocationUpgrade } = process.env;
 assert.ok(process.platform === 'win32' && baseline && candidate, 'Windows build paths are required');
 assert.equal(Boolean(setupBaseline),Boolean(setupCandidate));
 const importFrom = (root, file) => import(pathToFileURL(path.join(root, file)).href);
@@ -32,8 +32,14 @@ const keyName = `Almuhtariz-Diagnostics-Upgrade-Test-${randomUUID()}`;
 const hasher = value => createHash('sha256').update(value).digest('hex');
 const dataScope = continuity ? '1100' : '1000';
 let app;
+let renewalTestKey;
 const exec = promisify(execFile);
 const installed = path.join(qa, 'installed-app');
+const originalFetch = globalThis.fetch;
+if(revocationUpgrade)globalThis.fetch=(url,options)=>{
+  assert.equal(new URL(url).hostname,'127.0.0.1','External test traffic must use an explicit mock');
+  return originalFetch(url,options);
+};
 
 async function installSetup(file, source, label) {
   const logs = setupLogs || qa;
@@ -91,15 +97,28 @@ async function checkInstalledContinuity(owner) {
   const replay = await app.call('POST','/api/pos/sales',body,owner);
   assert.equal(replay.data.id,first.data.id);
   assert.equal(replay.data.state,'draft');
-  const journal = id => app.db.prepare("SELECT COUNT(*) AS count FROM journal_entries WHERE source_type='invoice' AND source_id=?").get(id).count;
-  assert.equal(journal(first.data.id),0);
+  assert.equal(invoiceJournalCount(first.data.id),0);
   const html = await fetch(`${app.base}/api/invoices/${first.data.id}/html?profile=pos`,{headers:{cookie:owner}}).then(response=>response.text());
   assert.match(html,/مسودة غير صادرة/);
   assert.doesNotMatch(html,/onclick="print\(\)"|id="qr"/);
   console.log('PASS: installed production POS keeps one immutable draft on replay without a fiscal receipt or accounting entry when both CRL files are absent.');
 
+  await checkStandardClearance(owner);
+}
+
+function standardClearanceRequest() {
   const partyId = app.db.prepare(`INSERT INTO parties(name_ar,vat_number,entity_type,street,building_number,district,city,postal_code,country_code)
     VALUES(?,?,?,?,?,?,?,?,?)`).run('عميل اختبار قياسي','399999999800003','business','شارع الاختبار','1234','حي الاختبار','الرياض','12345','SA').lastInsertRowid;
+  return {request_id:randomUUID(),invoice_kind:'standard',party_id:Number(partyId),supply_date:nowRiyadh().date,
+    lines:[{description:'خدمة قياسية لاختبار التخليص',qty:1,unit_price:'20.00',vat_rate:15}]};
+}
+
+function invoiceJournalCount(id) {
+  return app.db.prepare("SELECT COUNT(*) AS count FROM journal_entries WHERE source_type='invoice' AND source_id=?").get(id).count;
+}
+
+async function checkStandardClearance(owner, withoutFiles=true) {
+  const body=standardClearanceRequest();
   const capture = [];
   const fetchLocal = globalThis.fetch;
   globalThis.fetch = async (url, options) => {
@@ -110,16 +129,89 @@ async function checkInstalledContinuity(owner) {
     return new Response(JSON.stringify({validationResults:{errorMessages:[{code:'QA_NOT_A_REAL_GATEWAY',message:'Isolated clearance fixture'}]}}),{status:422});
   };
   try {
-    const result = await app.call('POST','/api/invoices',{request_id:randomUUID(),invoice_kind:'standard',party_id:Number(partyId),
-      supply_date:nowRiyadh().date,lines:[{description:'خدمة قياسية لاختبار التخليص',qty:1,unit_price:'20.00',vat_rate:15}]},owner);
+    const result = await app.call('POST','/api/invoices',body,owner);
     assert.equal(result.status,200,JSON.stringify(result.data));
     assert.equal(result.data.state,'rejected',JSON.stringify(result.data));
     assert.equal(capture.length,1);
-    assert.equal(journal(result.data.id),0);
+    assert.equal(invoiceJournalCount(result.data.id),0);
     assert.deepEqual(app.db.prepare('SELECT uuid,hash,status FROM invoices WHERE id=?').get(result.data.id),
       Object.assign(Object.create(null),{uuid:capture[0].uuid,hash:capture[0].invoiceHash,status:'draft'}));
-    console.log('PASS: installed production standard invoice passed the official SDK and reached only the simulated clearance gateway without either file. Rejected clearance did not post.');
+    console.log(`PASS: installed production standard invoice passed the official SDK and reached only the simulated clearance gateway${withoutFiles?' without either file':' with verified replacement evidence'}. Rejected clearance did not post.`);
   } finally { globalThis.fetch = fetchLocal; }
+}
+
+const issueForRevocation = owner => app.call('POST','/api/invoices',{request_id:randomUUID(),invoice_kind:'simplified',
+  lines:[{description:'خدمة اختبار سجل الإلغاء',qty:1,unit_price:'100.00',vat_rate:15}]},owner);
+
+async function testCrl(pki, revoked) {
+  process.env.ZATCA_PRODUCTION_ISSUER_CA=path.join(qa,'test-issuer.pem');
+  process.env.ZATCA_PRODUCTION_CRL=path.join(qa,'test-current.crl');
+  delete process.env.ZATCA_PRODUCTION_ONLINE_ISSUER_SHA256;
+  if(pki){
+    await fs.writeFile(process.env.ZATCA_PRODUCTION_ISSUER_CA,pki.ca.toString());
+    await fs.writeFile(process.env.ZATCA_PRODUCTION_CRL,pki.makeCrl({revoked}));
+  }else{
+    for(const name of ['test-issuer.pem','test-current.crl'])await fs.unlink(path.join(qa,name)).catch(error=>{if(error.code!=='ENOENT')throw error;});
+  }
+}
+
+async function checkRevocationUpgrade(owner, originalPki) {
+  const read = key => app.db.prepare('SELECT value FROM compliance_state WHERE key=?').get(key)?.value;
+  const observed = () => app.db.prepare("SELECT key FROM compliance_state WHERE key GLOB 'revoked_certificate:*' ORDER BY key").all();
+  const blocked = async () => {
+    const result=await issueForRevocation(owner);
+    assert.equal(result.status,400,JSON.stringify(result.data));
+    assert.match(result.data.error,/ملغاة/);
+  };
+  const original=await store.load(), enrolled=read('csid_production');
+  const historical = await issueForRevocation(owner);
+  assert.equal(historical.data.state,'draft',JSON.stringify(historical.data));
+  assert.equal(historical.data.code,'credential-unavailable');
+  assert.match(historical.data.reason,/إلغاء مثبت سابقًا/);
+  const clearance=await app.call('POST','/api/invoices',standardClearanceRequest(),owner);
+  assert.equal(clearance.status,400,JSON.stringify(clearance.data));
+  assert.match(clearance.data.error,/إلغاء مثبت سابقًا/);
+  assert.equal(observed().length,0);
+  assert.ok(read('revocation_legacy_evidence'));
+  await testCrl(originalPki,true);
+  await blocked();
+  assert.equal(observed().length,1);
+  await testCrl(null);
+  await stop();
+  app=await start(setupCandidate?installed:candidate);
+  await blocked();
+  const clearedHistory=await app.call('POST','/api/invoices',standardClearanceRequest(),owner);
+  assert.equal(clearedHistory.status,400,JSON.stringify(clearedHistory.data));
+  assert.match(clearedHistory.data.error,/ملغاة/);
+  console.log('PASS: revocation confirmed on the original build survives upgrade without files and is scoped only after matching CRL proof; it survives a restart.');
+
+  renewalTestKey=`Almuhtariz-Revocation-Renewal-Test-${randomUUID()}`;
+  await generateKey(renewalTestKey,{production:true});
+  const renewalKey=await getKeyMetadata(renewalTestKey);
+  const renewed=diagnosticPki({publicKey:createPublicKey(renewalKey.publicKeyPem),validityDays:25});
+  const issuedAt=new Date().toISOString();
+  await store.save({...original,certificate_pem:renewed.leaf.toString(),key_id:renewalTestKey,public_key_pem:renewalKey.publicKeyPem,
+    key_provider:renewalKey.keyProvider,key_curve:renewalKey.keyCurve,key_algorithm:renewalKey.keyAlgorithm,key_fingerprint:renewalKey.fingerprint,
+    key_generated_at:issuedAt,renewal:{status:'completed',completed_at:issuedAt},
+    production_credential:{...renewed.stored.production_credential,requestID:'renewed-operating-fixture'}});
+  app.db.prepare("UPDATE compliance_state SET value=? WHERE key='csid_production'").run(JSON.stringify({csid:'renewed-operating-fixture',environment:'production',status:'active',requested_at:issuedAt}));
+  await testCrl(renewed,false);
+  await checkStandardClearance(owner,false);
+  await testCrl(null);
+  await checkInstalledContinuity(owner);
+  assert.equal(observed().length,1);
+  await testCrl(renewed,true);
+  await blocked();
+  assert.equal(observed().length,2);
+  await testCrl(null);
+  await stop();
+  app=await start(setupCandidate?installed:candidate);
+  await blocked();
+  await store.save(original);
+  app.db.prepare("UPDATE compliance_state SET value=? WHERE key='csid_production'").run(enrolled);
+  await blocked();
+  assert.equal(observed().length,2);
+  console.log('PASS: independent renewed certificate continues without the two files after positive proof; two distinct revocations persist and both remain blocked after restart.');
 }
 
 async function ownerCookies(target) {
@@ -179,6 +271,16 @@ try {
   assert.equal(before.step, 10, JSON.stringify(before.errors));
   assert.equal(before.stepStatus, 'completed', JSON.stringify(before.errors));
   const credentialHash = hasher(await fs.readFile(credentialsPath));
+  if(revocationUpgrade){
+    await testCrl(pki,true);
+    const rejection=await issueForRevocation(linkedOwner);
+    assert.equal(rejection.status,400,JSON.stringify(rejection.data));
+    assert.match(rejection.data.error,/ملغاة/);
+    const read=key=>app.db.prepare('SELECT value FROM compliance_state WHERE key=?').get(key)?.value;
+    assert.equal(read('credential_status'),'revoked');
+    assert.equal(read('proven_revocation_fingerprint'),undefined);
+    await testCrl(null);
+  }
   await stop();
 
   if(setupCandidate)await installSetup(setupCandidate,candidate,'after');
@@ -202,10 +304,13 @@ try {
   assert.equal((await getKeyMetadata(keyName)).fingerprint, key.fingerprint);
   assert.equal(await isKeyExportable(keyName), false);
   console.log('PASS: updated linked production fixture retains step 10, signed acceptance, DPAPI bytes, certificate, CSR, non-exportable KSP and every DB table after success and failure');
-  if(continuity)await checkInstalledContinuity(owner);
+  if(revocationUpgrade)await checkRevocationUpgrade(owner,pki);
+  else if(continuity)await checkInstalledContinuity(owner);
 } finally {
   await stop();
+  globalThis.fetch=originalFetch;
   await deleteKey(keyName).catch(() => {});
+  if(renewalTestKey)await deleteKey(renewalTestKey).catch(() => {});
   assert.ok(path.dirname(qa) === path.resolve(os.tmpdir()) && path.basename(qa).startsWith('almuhtariz-diag-upgrade-'));
   if(setupBaseline){
     const uninstaller=path.join(installed,'unins000.exe');

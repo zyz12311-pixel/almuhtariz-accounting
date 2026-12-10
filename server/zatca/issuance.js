@@ -96,7 +96,7 @@ export function createComplianceIssuance(dependencies) {
     else if(state==='valid'&&expiresAt&&Date.parse(expiresAt)-Date.now()<=30*86400000)state='expiring';
     const message=String(supplied?.message||'').slice(0,1000);
     if(!supplied?.documentMismatch&&(purpose==='stamp'||state==='revoked'||state==='expired'||state==='mismatch')){
-      recordComplianceCredentialStatus(db,{state:state==='authorized'?'unknown':state,expiresAt,message,fingerprint:supplied?.fingerprint});
+      recordComplianceCredentialStatus(db,{state:state==='authorized'?'unknown':state,expiresAt,message,scope:supplied?.scope});
     }
     if(['valid','expiring'].includes(state)||(purpose!=='stamp'&&state==='authorized'))return {state,expiresAt,message,evidence:supplied?.evidence};
     const reason=state==='revoked'?'الشهادة ملغاة أو موقوفة محليًا؛ أوقف استخدام الاعتماد':state==='expired'?'الشهادة منتهية؛ جددها قبل الإرسال':message||'حالة الشهادة غير مؤكدة؛ تعذر استخدام الاعتماد';

@@ -65,7 +65,8 @@ import {
   syncSqliteFromDpapi,
 } from './zatca/onboarding.js';
 import { getOfficialSdkRuntime, checkOfficialSdkConfiguration, signWithKsp } from './zatca/runtime-sdk.js';
-import { certificateRevocationEvidence, requireCertificateRevocationEvidence } from './zatca/revocation.js';
+import { certificateRevocationEvidence } from './zatca/revocation.js';
+import { preserveLegacyRevocation, recordProvenRevocation, revocationHistory, revocationScopeKey, verifyLegacyIndependence } from './zatca/revocation-history.js';
 import { archivedSigningCertificate } from './zatca/runtime-sdk.js';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
@@ -116,11 +117,12 @@ export function createApp({ dbFile, licensePath, tls, complianceIssuance = null,
     if(!complianceSecretStore)return{available:false,issuer_matches:false,has_private_key:false,has_certificate:false,certificate_expires_at:null,revoked:false,revocation_type:null,revoked_at:null};
     if(!complianceSecretStore.has())return{available:true,issuer_matches:false,has_private_key:false,has_certificate:false,certificate_expires_at:null};
     const stored=await complianceSecretStore.load();
-    let certificate_expires_at = null;
+    let certificate_expires_at = null, certificate_fingerprint = null;
     if(stored.certificate_pem){
       try{
         const cert = loadEcdsaCertificate(stored.certificate_pem);
         certificate_expires_at = cert.validTo;
+        certificate_fingerprint = cert.fingerprint256;
       }catch{}
     }
     return{
@@ -130,6 +132,7 @@ export function createApp({ dbFile, licensePath, tls, complianceIssuance = null,
       has_certificate:Boolean(stored.certificate_pem),
       has_onboarding_credential:Boolean(stored.compliance_credential || stored.production_credential),
       certificate_expires_at,
+      certificate_fingerprint,
       revoked:stored.certificate_revoked===true,
       revocation_type:stored.revocation_type||null,
       revoked_at:stored.revoked_at||null,
@@ -167,8 +170,15 @@ export function createApp({ dbFile, licensePath, tls, complianceIssuance = null,
     }
     return {...profile,company_vat_matches:profile.company_vat_number===getSetting(db,'company').vat_number};
   };
-  const credentialStatus=()=>{
+  const unresolvedRevocationMessage='يوجد إلغاء مثبت سابقًا تعذر ربطه بشهادة محددة؛ يلزم إثبات استقلال الاعتماد الحالي وصحته';
+  const credentialStatus=(scope, currentExpiry)=>{
     let state=complianceValue('credential_status')||'unconfigured',expiresAt=complianceValue('credential_expires_at')||null;
+    const history=scope&&revocationHistory(db,scope);
+    if(history?.state==='revoked')return {state:'revoked',expires_at:currentExpiry,checked_at:null,message:'الشهادة ملغاة وفق دليل تحقق محفوظ'};
+    if(history?.state==='legacy-unattributed')return {state:'unknown',expires_at:currentExpiry,checked_at:null,message:unresolvedRevocationMessage};
+    if(scope&&(state==='revoked'||(complianceValue('credential_status_scope')&&complianceValue('credential_status_scope')!==revocationScopeKey(scope)))){
+      return {state:'unknown',expires_at:currentExpiry,checked_at:null,message:''};
+    }
     if(expiresAt){const remaining=Date.parse(expiresAt)-Date.now();if(remaining<=0)state='expired';else if(state==='valid'&&remaining<=30*86400000)state='expiring';}
     return {state,expires_at:expiresAt,checked_at:complianceValue('credential_checked_at')||null,message:complianceValue('credential_message')||''};
   };
@@ -219,6 +229,26 @@ export function createApp({ dbFile, licensePath, tls, complianceIssuance = null,
   }
 
   // ---------- Compliance issuance wiring ----------
+  async function evaluateRevocation(certificate, scope, stored, enrolledAt, online) {
+    preserveLegacyRevocation(db);
+    const history=revocationHistory(db,scope);
+    if(history.state==='revoked'){
+      if(history.legacy)recordProvenRevocation(db,scope,'legacy-fingerprint');
+      return {state:'revoked'};
+    }
+    if(history.state==='unavailable')return {state:'unavailable',message:'تعذر تحديد هوية اعتماد التشغيل'};
+    const proof=await certificateRevocationEvidence(certificate,scope.environment,{online:online||history.state==='legacy-unattributed'});
+    if(proof.state==='revoked')recordProvenRevocation(db,scope,proof.source);
+    if(revocationHistory(db,scope).state==='revoked')return {state:'revoked'};
+    if(history.state==='legacy-unattributed'){
+      const independent=verifyLegacyIndependence(db,scope,{proof,validFrom:certificate.validFromDate.toISOString(),
+        expiresAt:certificate.validToDate.toISOString(),enrolledAt,renewedKeyAt:stored.renewal?.status==='completed'&&stored.public_key_pem&&
+          Date.parse(stored.renewal.completed_at)>=Date.parse(stored.key_generated_at)?stored.key_generated_at:null});
+      if(!independent)return {state:'unavailable',message:unresolvedRevocationMessage};
+    }
+    return proof;
+  }
+
   let complianceIssuanceInstance = null;
   if (complianceIssuance) {
     // Use provided compliance issuance (e.g., for testing with mock transport)
@@ -235,6 +265,10 @@ export function createApp({ dbFile, licensePath, tls, complianceIssuance = null,
       const credentials = await complianceSecretStore.load();
       const certificatePem = credentials.certificate_pem;
       const environment = getSetting(db,'compliance').mode;
+      const scope={environment,issuerId:profile.local_id,fingerprint:new crypto.X509Certificate(certificatePem).fingerprint256};
+      const history=revocationHistory(db,scope);
+      if(history.state==='revoked')throw new HttpError(409,'الشهادة ملغاة وفق دليل تحقق محفوظ');
+      if(history.state!=='clear')throw new HttpError(409,unresolvedRevocationMessage);
       
       let signed;
       if (credentials.key_id) {
@@ -290,11 +324,11 @@ export function createApp({ dbFile, licensePath, tls, complianceIssuance = null,
       if(!profile||!credentials?.binarySecurityToken||!credentials.secret||!stored.certificate_pem){
         return {state:'unavailable',message:'شهادة التشغيل أو بيانات المصادقة غير مهيأة'};
       }
-      let certificate, saved;
+      let certificate, saved, enrolled;
       try {
         certificate = decodeZatcaCertificate(credentials.binarySecurityToken).certificate;
         saved = new crypto.X509Certificate(stored.certificate_pem);
-        const enrolled = JSON.parse(complianceValue('csid_production') || 'null');
+        enrolled = JSON.parse(complianceValue('csid_production') || 'null');
         if(!profile.company_vat_matches||stored.issuer_id!==profile.local_id||!['simulation','production','sandbox'].includes(environment)||credentials.environment!==environment||
             !certificate.raw.equals(saved.raw)||!credentials.requestID||enrolled?.status!=='active'||enrolled.environment!==environment||String(enrolled.csid)!==String(credentials.requestID)||
             (stored.public_key_pem && !certificate.publicKey.equals(crypto.createPublicKey(stored.public_key_pem)))) throw new Error();
@@ -303,14 +337,21 @@ export function createApp({ dbFile, licensePath, tls, complianceIssuance = null,
       }
       const { validFromDate, validToDate, fingerprint256: fingerprint } = certificate;
       const expiresAt=validToDate.toISOString();
-      if(complianceValue('proven_revocation_fingerprint')===fingerprint)return {state:'revoked',fingerprint,expiresAt};
-      if(validToDate<=new Date())return {state:'expired',fingerprint,expiresAt};
-      if(validFromDate>new Date())return {state:'unavailable',fingerprint,expiresAt,message:'لم تبدأ صلاحية شهادة التشغيل'};
-      return {state:'authorized',environment,stored,credentials,certificate,fingerprint,expiresAt};
+      const scope={environment,issuerId:profile.local_id,fingerprint};
+      preserveLegacyRevocation(db);
+      const history=revocationHistory(db,scope);
+      if(history.state==='revoked'){
+        if(history.legacy)recordProvenRevocation(db,scope,'legacy-fingerprint');
+        return {state:'revoked',scope,expiresAt};
+      }
+      if(validToDate<=new Date())return {state:'expired',scope,expiresAt};
+      if(validFromDate>new Date())return {state:'unavailable',scope,expiresAt,message:'لم تبدأ صلاحية شهادة التشغيل'};
+      return {state:'authorized',environment,stored,credentials,certificate,scope,expiresAt,enrolledAt:enrolled.requested_at};
     }
     const transport = {async submit(request){
       const operating=await operatingCredential();
       if(operating.state!=='authorized')return {state:'blocked',reason:`credential:${operating.state}: ${operating.message||'اعتماد التشغيل غير صالح'}`};
+      if(revocationHistory(db,operating.scope).state!=='clear')return {state:'blocked',reason:unresolvedRevocationMessage};
       if(request.environment&&request.environment!==operating.environment)return {state:'blocked',reason:'credential:mismatch: بيئة المستند تخالف اعتماد التشغيل'};
       const {environment,credentials}=operating;
       return createTransport({environment,binarySecurityToken:credentials.binarySecurityToken,secret:credentials.secret}).submit(request);
@@ -318,24 +359,24 @@ export function createApp({ dbFile, licensePath, tls, complianceIssuance = null,
     const certificateStatus = async (purpose,invoice) => {
       const operating=await operatingCredential();
       if(operating.state!=='authorized')return operating;
-      const {environment,stored,certificate,fingerprint,expiresAt}=operating;
+      const {environment,stored,certificate,scope,expiresAt,enrolledAt}=operating;
       if(invoice?.hash&&(invoice.environment!==environment||(invoice.issuer_profile_id&&invoice.issuer_profile_id!==stored.issuer_id))){
-        return {state:'mismatch',documentMismatch:true,message:'لا تطابق بيئة المستند أو وحدة إصداره اعتماد التشغيل المسجل',fingerprint,expiresAt};
+        return {state:'mismatch',documentMismatch:true,message:'لا تطابق بيئة المستند أو وحدة إصداره اعتماد التشغيل المسجل',scope,expiresAt};
       }
       if(purpose==='stamp'){
         try {
           if(environment==='production')await assertProductionKey(stored);
           const key=stored.key_id ? crypto.createPublicKey({key:await (await import('./zatca/windows-ksp.js')).getPublicKeySpki(stored.key_id),format:'der',type:'spki'}) :
             stored.private_key_pem ? crypto.createPublicKey(stored.private_key_pem) : null;
-          if(!key||!certificate.publicKey.equals(key))return {state:'mismatch',message:'مفتاح التوقيع الفعلي لا يطابق شهادة التشغيل',fingerprint,expiresAt};
+          if(!key||!certificate.publicKey.equals(key))return {state:'mismatch',message:'مفتاح التوقيع الفعلي لا يطابق شهادة التشغيل',scope,expiresAt};
         } catch {
-          return {state:'unavailable',message:'تعذر الوصول إلى مفتاح التوقيع أو التحقق من سياسة حمايته',fingerprint,expiresAt};
+          return {state:'unavailable',message:'تعذر الوصول إلى مفتاح التوقيع أو التحقق من سياسة حمايته',scope,expiresAt};
         }
       }
-      const proof=await certificateRevocationEvidence(certificate,environment,{online:purpose==='stamp'});
+      const proof=await evaluateRevocation(certificate,scope,stored,enrolledAt,purpose==='stamp');
       const evidence=proof.state==='valid'?'verified':proof.code;
-      if(purpose!=='stamp'&&!['revoked','expired'].includes(proof.state))return {state:'authorized',fingerprint,expiresAt,evidence};
-      return {...proof,fingerprint,expiresAt,evidence,message:proof.state==='unknown'?'تعذر إثبات حالة الشهادة بقائمة إلغاء موقعة وسارية':undefined};
+      if(purpose!=='stamp'&&['valid','unknown'].includes(proof.state))return {state:'authorized',scope,expiresAt,evidence};
+      return {...proof,scope,expiresAt,evidence,message:proof.state==='unknown'?'تعذر إثبات حالة الشهادة بقائمة إلغاء موقعة وسارية':proof.message};
     };
     complianceIssuanceInstance = createComplianceIssuance({ signer, validateXml, transport, certificateStatus });
   }
@@ -551,11 +592,12 @@ export function createApp({ dbFile, licensePath, tls, complianceIssuance = null,
     const credentials = await complianceSecretStore.load();
     if(credentials.certificate_revoked||unresolvedRenewal.has(credentials.renewal?.status))throw new HttpError(409,'الاعتماد موقوف محلياً أو قيد التجديد');
     const certificatePem = credentials.certificate_pem;
-    const fingerprint=new crypto.X509Certificate(certificatePem).fingerprint256;
-    if(complianceValue('proven_revocation_fingerprint')===fingerprint)throw new HttpError(409,'الشهادة ملغاة وفق دليل تحقق مثبت');
     const certificateEnvironment = credentials.production_credential?.environment ||
       credentials.compliance_credential?.environment || getSetting(db,'compliance').mode;
-    await requireCertificateRevocationEvidence(certificatePem, certificateEnvironment);
+    const certificate=new crypto.X509Certificate(certificatePem);
+    const scope={environment:certificateEnvironment,issuerId:profile.local_id,fingerprint:certificate.fingerprint256};
+    const proof=await evaluateRevocation(certificate,scope,credentials,null,true);
+    if(proof.state!=='valid')throw new HttpError(409,proof.message||({revoked:'الشهادة ملغاة وفق دليل تحقق محفوظ',expired:'الشهادة منتهية الصلاحية'}[proof.state]||'تعذر إثبات حالة الشهادة بقائمة إلغاء موقعة وسارية'));
 
     // بناء XML المرشح من بيانات الفاتورة
     const company = getSetting(db, 'company');
@@ -1004,7 +1046,8 @@ export function createApp({ dbFile, licensePath, tls, complianceIssuance = null,
       key_configured:stored.issuer_matches&&stored.has_private_key,
       issuer_key:issuerKey,
       certificate_migration_required:legacyComplianceCredentialsExist(),
-      credential:stored.revoked?{...credentialStatus(),state:'revoked',message:'الشهادة موقوفة محلياً'}:credentialStatus(),
+      credential:stored.revoked?{...credentialStatus(),state:'revoked',message:'الشهادة موقوفة محلياً'}:credentialStatus(
+        stored.issuer_matches&&stored.certificate_fingerprint?{environment:getSetting(db,'compliance').mode,issuerId:issuer.local_id,fingerprint:stored.certificate_fingerprint}:null,stored.certificate_expires_at),
       issuance_flow_configured:Boolean(complianceIssuanceInstance),
       counts:{cleared:counts.cleared||0,reported:counts.reported||0,pending:counts.pending||0,rejected:counts.rejected||0,blocked:counts.blocked||0},
       reporting_ready:db.prepare("SELECT COUNT(*) n FROM regulatory_queue WHERE operation='reporting' AND state='ready'").get().n,
