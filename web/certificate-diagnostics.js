@@ -55,12 +55,9 @@ function renderResult(section, report) {
   }
 }
 
-export function renderCertificateDiagnostics(container, api) {
-  container.innerHTML = `<section class="card certificate-diagnostics" aria-labelledby="certificate-diagnostics-heading">
-    <h2 id="certificate-diagnostics-heading">تشخيص شهادة الإنتاج</h2>
-    <p>استخرج بيانات الشهادة وافحص ملفات التحقق المحفوظة على هذا الجهاز. تبقى النتائج في مجلد مستقل.</p>
+export function renderCertificateDiagnostics(container, api, runButton) {
+  container.innerHTML = `
     <div class="certificate-diagnostics-actions">
-      <button type="button" class="p" data-run>استخراج معلومات الشهادة وملفات التحقق</button>
       <button type="button" data-retry hidden>إعادة محاولة الجلب</button>
       <button type="button" data-folder hidden>فتح مجلد النتائج</button>
     </div>
@@ -72,10 +69,9 @@ export function renderCertificateDiagnostics(container, api) {
       <button type="button" data-manual>تحقق من الملفات المختارة</button>
     </details>
     <p data-progress aria-live="polite" class="hint"></p>
-    <section data-result aria-label="نتائج التشخيص"></section>
-  </section>`;
+    <section data-result aria-label="نتائج التشخيص"></section>`;
   const get = name => container.querySelector(`[data-${name}]`);
-  const progress = get('progress'), controls = [...container.querySelectorAll('button, input')];
+  const progress = get('progress'), controls = [runButton, ...container.querySelectorAll('button, input')];
   let report;
   async function run(network, manual) {
     controls.forEach(node => { node.disabled = true; });
@@ -104,13 +100,14 @@ export function renderCertificateDiagnostics(container, api) {
       get('result').removeAttribute('aria-busy');
     }
   }
-  get('run').onclick = () => run(false, false);
-  get('manual').onclick = () => run(false, true);
-  get('retry').onclick = () => {
-    if (window.confirm('هل تسمح بمحاولة الاتصال بروابط التوزيع المدرجة في شهادة الإنتاج؟ لا تُرسل بيانات اعتماد أو مفاتيح.')) run(true, false);
+  get('manual').onclick = event => { if (event.isTrusted) run(false, true); };
+  get('retry').onclick = event => {
+    if (event.isTrusted && report && window.confirm('هل تسمح بمحاولة الاتصال بروابط التوزيع المدرجة في شهادة الإنتاج؟ لا تُرسل بيانات اعتماد أو مفاتيح.')) run(true, false);
   };
-  get('folder').onclick = async () => {
+  get('folder').onclick = async event => {
+    if (!event.isTrusted || !report) return;
     try { await api('local-diagnostics/zatca/folder', { method: 'POST', body: { id: report.id } }); }
     catch (error) { progress.textContent = error.message; }
   };
+  return () => run(false, false);
 }

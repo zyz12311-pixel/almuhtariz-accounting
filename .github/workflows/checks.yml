@@ -48,7 +48,15 @@ jobs:
           $env:ZATCA_OPENSSL = (Resolve-Path 'C:/Program Files/Git/usr/bin/openssl.exe').Path
           $env:ZATCA_JAVA = (Resolve-Path "$env:JAVA_HOME/bin/java.exe").Path
           $env:ZATCA_XMLSEC_HELPER_DIR = (New-Item -Type Directory (Join-Path $env:RUNNER_TEMP 'zatca-crl-java')).FullName
-          & "$env:JAVA_HOME/bin/javac.exe" --release 11 -d $env:ZATCA_XMLSEC_HELPER_DIR server/zatca/java/CheckCrl.java
+          & "$env:JAVA_HOME/bin/javac.exe" --release 11 -d $env:ZATCA_XMLSEC_HELPER_DIR server/zatca/java/CheckCrl.java server/zatca/java/CheckDiagnosticCrl.java
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           node --no-warnings tests/zatca-revocation.js
-          exit $LASTEXITCODE
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          "ZATCA_JAVA=$env:ZATCA_JAVA" >> $env:GITHUB_ENV
+          "ZATCA_XMLSEC_HELPER_DIR=$env:ZATCA_XMLSEC_HELPER_DIR" >> $env:GITHUB_ENV
+      - name: Certificate diagnostics
+        run: node --no-warnings tests/zatca-diagnostics.js
+      - name: Issuance and reporting continuity
+        run: node --no-warnings tests/zatca-continuity.js
+      - name: Durable revocation history
+        run: node --no-warnings tests/zatca-revocation-history.js

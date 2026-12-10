@@ -42,6 +42,9 @@ export async function renderCompliance({api,shell,esc,loadSignal}){
     csid.production.environment === csid.environment && acceptance.passed === acceptance.total;
   const activationLabel = csid.environment === 'simulation' ? 'تفعيل المحاكاة' :
     csid.environment === 'production' ? 'تفعيل الإنتاج' : 'تفعيل بيئة الإصدار';
+  const diagnosticsAvailable = flowState.mode === 'production' && flowState.details?.productionReady === true &&
+    flowState.details.productionCsid?.environment === 'production' &&
+    ['127.0.0.1', 'localhost', '[::1]'].includes(location.hostname);
   const credentialState=state.certificate_configured?(credentialLabels[state.credential.state]||'غير معروفة'):'غير مهيأة';
   const issuer=state.issuer_profile;
   const requestContext=JSON.stringify([issuer?.local_id,flowState.onboarding_environment,state.csr_fingerprint]);
@@ -118,6 +121,13 @@ export async function renderCompliance({api,shell,esc,loadSignal}){
   <section class="flow-progress" aria-label="تقدم مسار الربط">
     <p id="flow-onboarding-result" role="status" class="${lastFailure?'hint error':''}" ${lastFailure?'':'hidden'}>${lastFailure?esc('طلب شهادة الامتثال — '+lastFailure):''}</p><div class="flow-steps-container">${buildFlowHtml()}</div>
   </section>
+
+    ${diagnosticsAvailable ? `<section class="card certificate-diagnostics" aria-labelledby="certificate-diagnostics-heading">
+      <h2 id="certificate-diagnostics-heading">تشخيص شهادة الإنتاج</h2>
+      <p>استخرج بيانات الشهادة وافحص ملفات التحقق المحفوظة على هذا الجهاز. تبقى النتائج في مجلد مستقل.</p>
+      <button type="button" class="p" id="certificate-diagnostics-run">استخراج معلومات الشهادة وملفات التحقق</button>
+      <div id="certificate-diagnostics-results"></div>
+    </section>` : ''}
 
   <section class="grid compliance-metrics" aria-label="ملخص حالات الامتثال">
     ${metric('الفواتير المعتمدة',Number(state.counts.cleared)+Number(state.counts.reported),'تخليص وإبلاغ مقبولان')}
@@ -213,6 +223,28 @@ export async function renderCompliance({api,shell,esc,loadSignal}){
   <section class="card"><h3>سلامة السجل</h3><p>حالة سجل التدقيق: ${state.audit_valid===null?'لم يُفحص بعد':state.audit_valid?'اجتاز الفحص المحلي':'يتطلب مراجعة'}</p><button type="button" id="verify-audit">فحص سجل التدقيق</button><p id="audit-result" role="status"></p></section>`);
 
   // ===== Event Handlers =====
+
+  const diagnosticsButton = document.querySelector('#certificate-diagnostics-run');
+  if (diagnosticsButton) {
+    const results = document.querySelector('#certificate-diagnostics-results');
+    let runLocal;
+    diagnosticsButton.onclick = async event => {
+      if (!event.isTrusted || diagnosticsButton.disabled) return;
+      diagnosticsButton.disabled = true;
+      try {
+        if (!runLocal) {
+          const { renderCertificateDiagnostics } = await import('./certificate-diagnostics.js');
+          if (!results.isConnected) return;
+          runLocal = renderCertificateDiagnostics(results, api, diagnosticsButton);
+        }
+        await runLocal();
+      } catch (error) {
+        results.textContent = error.message;
+      } finally {
+        diagnosticsButton.disabled = false;
+      }
+    };
+  }
 
   // Company settings link
   document.querySelector('#compliance-company-settings').onclick=()=>{sessionStorage.tab='company';};

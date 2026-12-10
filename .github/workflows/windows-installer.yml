@@ -169,6 +169,17 @@ jobs:
           } finally {
             if (!$desktop.HasExited) { $desktop.CloseMainWindow() | Out-Null; if (!$desktop.WaitForExit(15000)) { Stop-Process -Id $desktop.Id -Force; throw 'Desktop shutdown timed out' } }
           }
+      - name: Installed certificate diagnostics availability
+        shell: pwsh
+        run: |
+          $target = Join-Path $env:RUNNER_TEMP 'Almuhtariz-install-test'
+          $env:ALMUHTARIZ_DIAGNOSTICS_BASELINE_ROOT = $target
+          $env:ALMUHTARIZ_DIAGNOSTICS_BUILD_ROOT = $target
+          $env:ALMUHTARIZ_DIAGNOSTICS_PLAYWRIGHT = (Resolve-Path 'node_modules/playwright/index.mjs').Path
+          $env:ALMUHTARIZ_DIAGNOSTICS_BROWSER = (Resolve-Path "${env:ProgramFiles(x86)}/Microsoft/Edge/Application/msedge.exe").Path
+          $env:ALMUHTARIZ_QA_DIAGNOSTIC_GATING = '1'
+          & "$target/runtime/node.exe" --no-warnings tests/zatca-diagnostics-upgrade.js
+          exit $LASTEXITCODE
       - uses: actions/upload-artifact@v4
         with:
           name: Al-Muhtariz-Accounting-desktop-test-installer-${{ env.APP_VERSION }}

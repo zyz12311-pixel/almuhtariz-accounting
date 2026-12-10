@@ -141,7 +141,16 @@ export function createApp({ dbFile, licensePath, tls, complianceIssuance = null,
   const route = (m, p, fn, o = {}) => routes.push({ m, re: new RegExp('^' + p.replace(/:(\w+)/g, '(?<$1>[^/]+)') + '$'), fn, ...o });
   let runCertificateDiagnostics;
   const localDiagnostic = { owner: true, localDiagnostic: true };
-  route('POST', '/api/local-diagnostics/zatca', async ({ body }) => {
+  async function requireProductionDiagnostics(user) {
+    if (getSetting(db, 'compliance').mode === 'production') {
+      const flow = await getComplianceFlowStatus({ user });
+      if (flow.details.productionReady && flow.mode === 'production' &&
+          flow.details.productionCsid?.environment === 'production') return;
+    }
+    throw new HttpError(403, 'أداة التشخيص متاحة بعد اكتمال الربط الإنتاجي والخطوة العاشرة');
+  }
+  route('POST', '/api/local-diagnostics/zatca', async ({ body, user }) => {
+    await requireProductionDiagnostics(user);
     const { createZatcaDiagnostics } = await import('./zatca/diagnostics.js');
     runCertificateDiagnostics ??= createZatcaDiagnostics({ store: complianceSecretStore });
     try { return await runCertificateDiagnostics(body); }
@@ -151,7 +160,8 @@ export function createApp({ dbFile, licensePath, tls, complianceIssuance = null,
       throw new HttpError(400, 'تعذر حفظ التشخيص. تحقق من مساحة القرص وإذن الكتابة في مجلد النتائج.');
     }
   }, { ...localDiagnostic, maxBodyBytes: 23 * 1024 * 1024 });
-  route('POST', '/api/local-diagnostics/zatca/folder', async ({ body }) => {
+  route('POST', '/api/local-diagnostics/zatca/folder', async ({ body, user }) => {
+    await requireProductionDiagnostics(user);
     const { openDiagnosticFolder } = await import('./zatca/diagnostics.js');
     try { await openDiagnosticFolder(body?.id); }
     catch { throw new HttpError(400, 'تعذر فتح مجلد نتائج التشخيص'); }
@@ -1964,7 +1974,8 @@ export function createApp({ dbFile, licensePath, tls, complianceIssuance = null,
 // ---------- Compliance Flow API (Guided Setup) ----------
 
   // Get current flow step and overall status
-  route('GET','/api/compliance/flow/status',async({user})=>{
+  route('GET','/api/compliance/flow/status',getComplianceFlowStatus,{owner:true});
+  async function getComplianceFlowStatus({user}) {
     const company=getSetting(db,'company');
     const issuer=issuerProfile();
     const stored=await storedCredentialState(issuer?.local_id);
@@ -2122,7 +2133,7 @@ export function createApp({ dbFile, licensePath, tls, complianceIssuance = null,
     }
 
     return await buildFlowResponse(step, stepStatus, errors, warnings, { company, issuer, stored, csrPem, csrFingerprint, complianceCsid, productionCsid, otpData, complianceChecks, acceptance, mode, onboardingEnv });
-  },{owner:true});
+  }
 
   async function buildFlowResponse(step, stepStatus, errors, warnings, data) {
     const { company, issuer, stored, csrPem, csrFingerprint, complianceCsid, productionCsid, otpData, complianceChecks, acceptance, mode, onboardingEnv } = data;

@@ -2,12 +2,14 @@ import assert from 'node:assert/strict';
 import { createHash, createPublicKey, randomUUID } from 'node:crypto';
 import { execFile } from 'node:child_process';
 import fs from 'node:fs/promises';
+import dns from 'node:dns/promises';
+import { syncBuiltinESMExports } from 'node:module';
 import os from 'node:os';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { promisify } from 'node:util';
 import { diagnosticPki } from './fixtures/zatca-diagnostic-pki.js';
-import { captureDiagnostics } from './fixtures/zatca-diagnostics-ui.js';
+import { captureDiagnostics, probeDiagnosticLaunch } from './fixtures/zatca-diagnostics-ui.js';
 import { createWindowsDpapiStore } from '../server/zatca/windows-dpapi.js';
 import { createZatcaCsrWithKsp, verifyZatcaCsr } from '../server/zatca/csr.js';
 import { deleteKey, generateKey, getKeyMetadata, isKeyExportable } from '../server/zatca/windows-ksp.js';
@@ -18,9 +20,10 @@ const { ALMUHTARIZ_DIAGNOSTICS_BASELINE_ROOT: baseline, ALMUHTARIZ_DIAGNOSTICS_B
   ALMUHTARIZ_DIAGNOSTICS_SCREENSHOTS: screenshots, ALMUHTARIZ_DIAGNOSTICS_PLAYWRIGHT: playwright,
   ALMUHTARIZ_DIAGNOSTICS_BROWSER: browserPath, ALMUHTARIZ_QA_SETUP_BASELINE: setupBaseline,
   ALMUHTARIZ_QA_SETUP_CANDIDATE: setupCandidate, ALMUHTARIZ_QA_SETUP_LOGS: setupLogs,
-  ALMUHTARIZ_QA_CONTINUITY: continuity, ALMUHTARIZ_QA_REVOCATION_HISTORY: revocationUpgrade } = process.env;
+  ALMUHTARIZ_QA_CONTINUITY: continuity, ALMUHTARIZ_QA_REVOCATION_HISTORY: revocationUpgrade,
+  ALMUHTARIZ_QA_DIAGNOSTIC_GATING: diagnosticGating, ALMUHTARIZ_QA_ORIGINAL_RUNTIME: originalRuntime } = process.env;
 assert.ok(process.platform === 'win32' && baseline && candidate, 'Windows build paths are required');
-assert.equal(Boolean(setupBaseline),Boolean(setupCandidate));
+assert.ok(Boolean(setupBaseline) === Boolean(setupCandidate) || (!setupBaseline && originalRuntime));
 const importFrom = (root, file) => import(pathToFileURL(path.join(root, file)).href);
 const qa = await fs.mkdtemp(path.join(os.tmpdir(), 'almuhtariz-diag-upgrade-'));
 const previousProfile = process.env.LOCALAPPDATA;
@@ -30,16 +33,27 @@ const credentialsPath = path.join(qa, 'credentials.dpapi');
 const store = createWindowsDpapiStore(credentialsPath);
 const keyName = `Almuhtariz-Diagnostics-Upgrade-Test-${randomUUID()}`;
 const hasher = value => createHash('sha256').update(value).digest('hex');
-const dataScope = continuity ? '1100' : '1000';
+const includeSimplified = continuity || diagnosticGating;
+const dataScope = includeSimplified ? '1100' : '1000';
 let app;
 let renewalTestKey;
 const exec = promisify(execFile);
 const installed = path.join(qa, 'installed-app');
 const originalFetch = globalThis.fetch;
-if(revocationUpgrade)globalThis.fetch=(url,options)=>{
+const originalLookup = dns.lookup;
+const distributionLookups = [];
+if(revocationUpgrade || diagnosticGating)globalThis.fetch=(url,options)=>{
   assert.equal(new URL(url).hostname,'127.0.0.1','External test traffic must use an explicit mock');
   return originalFetch(url,options);
 };
+if (diagnosticGating) {
+  dns.lookup = (host, ...args) => {
+    if (['localhost', '127.0.0.1', '::1'].includes(host)) return originalLookup(host, ...args);
+    distributionLookups.push(host);
+    return Promise.reject(new Error('Diagnostic distribution lookups are disabled during isolated QA'));
+  };
+  syncBuiltinESMExports();
+}
 
 async function installSetup(file, source, label) {
   const logs = setupLogs || qa;
@@ -57,11 +71,11 @@ async function installSetup(file, source, label) {
   console.log(`PASS: actual Setup.exe (${label}) installed the expected signed Windows runtime.`);
 }
 
-async function start(root) {
+async function start(root, { dbFile = database, credentials = credentialsPath, environment = 'production' } = {}) {
   const { verifyInstalledEngineeringEvidence } = await importFrom(root, 'server/compliance-acceptance.js');
   verifyInstalledEngineeringEvidence();
   const { createApp } = await importFrom(root, 'server/index.js');
-  const instance = createApp({ dbFile: database, licensePath: path.join(qa, 'license.json'), releaseEnvironment: 'production', complianceCredentialsPath: credentialsPath });
+  const instance = createApp({ dbFile, licensePath: path.join(qa, 'license.json'), releaseEnvironment: environment, complianceCredentialsPath: credentials });
   await new Promise((resolve, reject) => { instance.server.once('error', reject); instance.server.listen(0, '127.0.0.1', resolve); });
   const base = `http://127.0.0.1:${instance.server.address().port}`;
   const call = async (method, url, body, cookie, origin = base) => {
@@ -223,10 +237,43 @@ async function ownerCookies(target) {
   return { owner: owner.cookie, accountant: accountant.cookie };
 }
 
+const endpoint = '/api/local-diagnostics/zatca';
+async function checkReportCount(expected) {
+  const reports = await fs.readdir(path.join(qa, 'Almuhtariz-Diagnostics', 'zatca-production')).catch(error => {
+    if (error.code !== 'ENOENT') throw error;
+    return [];
+  });
+  assert.equal(reports.length, expected);
+  assert.deepEqual(distributionLookups, []);
+}
+
+async function checkDiagnosticDenial(owner) {
+  for (const [url, body] of [[endpoint, { network: true }], [endpoint + '/folder', { id: randomUUID() }]]) {
+    const result = await app.call('POST', url, body, owner);
+    assert.equal(result.status, 403, JSON.stringify(result.data));
+    assert.match(result.data.error, /الخطوة العاشرة/);
+  }
+  await probeDiagnosticLaunch({ base: app.base, playwright, browserPath, available: false, checkReportCount });
+}
+
+async function checkUnlinkedDiagnostics(root) {
+  for (const environment of ['sandbox', 'production']) {
+    app = await start(root, { environment, dbFile: path.join(qa, environment + '-unlinked.db'),
+      credentials: path.join(qa, environment + '-absent.dpapi') });
+    const credentials = { username: 'owner', password: 'isolated-password123' };
+    assert.equal((await app.call('POST', '/api/setup', { ...credentials, company_name: 'منشأة غير مرتبطة' })).status, 200);
+    const owner = (await app.call('POST', '/api/login', credentials)).cookie;
+    await checkDiagnosticDenial(owner);
+    await stop();
+    console.log(`PASS: ${environment} unlinked UI hides diagnostics and both endpoints reject the owner without reports or external requests.`);
+  }
+}
+
 try {
   delete process.env.ZATCA_ACCEPTANCE_EVIDENCE;
   delete process.env.ZATCA_ACCEPTANCE_PUBLIC_KEY;
   if(setupBaseline)await installSetup(setupBaseline,baseline,'before');
+  const baselineRuntime = diagnosticGating ? originalRuntime || (setupBaseline ? installed : baseline) : baseline;
   await generateKey(keyName, { production: true });
   const key = await getKeyMetadata(keyName);
   const pki = diagnosticPki({ publicKey: createPublicKey(key.publicKeyPem) });
@@ -236,9 +283,12 @@ try {
   const { csrPem } = await createZatcaCsrWithKsp({ keyName, config: csrConfig });
   const csrFingerprint = verifyZatcaCsr(csrPem, csrConfig).publicKeyFingerprint;
 
-  app = await start(baseline);
+  app = await start(baselineRuntime);
   const setup = await app.call('POST', '/api/setup', { username: 'owner', password: 'isolated-password123', company_name: 'منشأة اختبار الترقية', activity: 'trade' });
   assert.equal(setup.status, 200);
+  if (diagnosticGating && baselineRuntime !== candidate) {
+    await probeDiagnosticLaunch({ base: app.base, playwright, browserPath, legacy: true, checkReportCount });
+  }
   const linkedOwner = (await app.call('POST', '/api/login', { username: 'owner', password: 'isolated-password123' })).cookie;
   assert.equal((await app.call('POST', '/api/users', { username: 'accountant', password: 'isolated-password123', role: 'accountant' }, linkedOwner)).status, 200);
   setSetting(app.db, 'company', { name_ar: 'منشأة اختبار الترقية', vat_number: '300000000000003', cr_number: '1010101010', street: 'شارع الاختبار',
@@ -256,7 +306,7 @@ try {
   set.run('csr_pem', csrPem);
   set.run('csr_fingerprint', csrFingerprint);
   set.run('csr_config', JSON.stringify(csrConfig));
-  const codes = ['388:01','381:01','383:01',...(continuity?['388:02','381:02','383:02']:[])];
+  const codes = ['388:01','381:01','383:01',...(includeSimplified?['388:02','381:02','383:02']:[])];
   const documents = codes.map(code => ({ key: code, uuid: randomUUID(), invoiceHash: createHash('sha256').update(code).digest('base64'), xml: `<fixture>${code}</fixture>` }));
   const checks = Object.fromEntries(documents.map((document, index) => [document.key, { environment: 'production', requestID: credential.requestID,
     uuid: document.uuid, invoiceHash: document.invoiceHash, status: 'PASS', passed: true, checked_at: new Date().toISOString(),
@@ -265,7 +315,7 @@ try {
   set.run(`compliance_batch_${credential.requestID}_production`, JSON.stringify({ environment: 'production', complianceRequestID: credential.requestID, documents }));
   set.run('onboarding_checks', JSON.stringify(checks));
   await stop();
-  app = await start(baseline);
+  app = await start(baselineRuntime);
   const flow = '/api/compliance/flow/status';
   const before = (await app.call('GET', flow, null, linkedOwner)).data;
   assert.equal(before.step, 10, JSON.stringify(before.errors));
@@ -284,14 +334,31 @@ try {
   await stop();
 
   if(setupCandidate)await installSetup(setupCandidate,candidate,'after');
-  app = await start(setupCandidate?installed:candidate);
+  const runtime = setupCandidate ? installed : candidate;
+  if (diagnosticGating) await checkUnlinkedDiagnostics(runtime);
+  app = await start(runtime);
   const { owner, accountant } = await ownerCookies(app);
   const proposed = (await app.call('GET', flow, null, owner)).data;
   assert.deepEqual([proposed.step, proposed.stepStatus, proposed.mode, proposed.details.csr, proposed.details.key],
     [before.step, before.stepStatus, before.mode, before.details.csr, before.details.key]);
+  if (diagnosticGating) {
+    const updateProduction = app.db.prepare("UPDATE compliance_state SET value=? WHERE key='csid_production'");
+    const originalProduction = app.db.prepare("SELECT value FROM compliance_state WHERE key='csid_production'").get().value;
+    updateProduction.run(JSON.stringify({ ...JSON.parse(originalProduction), status: 'pending' }));
+    try {
+      const pending = (await app.call('GET', flow, null, owner)).data;
+      assert.deepEqual([pending.step, pending.stepStatus], [10, 'current']);
+      await checkDiagnosticDenial(owner);
+      console.log('PASS: Step 10 incomplete hides diagnostics and rejects both direct API requests.');
+    } finally {
+      updateProduction.run(originalProduction);
+    }
+    await probeDiagnosticLaunch({ base: app.base, playwright, browserPath, available: true, checkReportCount });
+    console.log('PASS: linked production makes exactly one local diagnostic request after a trusted owner click; reload does not rerun it.');
+  }
   const dbBefore = snapshot(app.db);
-  const endpoint = '/api/local-diagnostics/zatca';
   assert.equal((await app.call('POST', endpoint, {}, accountant)).status, 403);
+  assert.equal((await app.call('POST', endpoint + '/folder', {}, accountant)).status, 403);
   assert.equal((await app.call('POST', endpoint, {}, owner, 'https://elsewhere.example')).status, 403);
   assert.equal((await app.call('POST', endpoint, {}, owner)).data.status, 'unavailable');
   const good = await app.call('POST', endpoint, { issuerPin: pki.pin, issuer: pki.ca.raw.toString('base64'), crl: pki.makeCrl().toString('base64') }, owner);
@@ -309,10 +376,14 @@ try {
 } finally {
   await stop();
   globalThis.fetch=originalFetch;
+  if (diagnosticGating) {
+    dns.lookup = originalLookup;
+    syncBuiltinESMExports();
+  }
   await deleteKey(keyName).catch(() => {});
   if(renewalTestKey)await deleteKey(renewalTestKey).catch(() => {});
   assert.ok(path.dirname(qa) === path.resolve(os.tmpdir()) && path.basename(qa).startsWith('almuhtariz-diag-upgrade-'));
-  if(setupBaseline){
+  if(setupBaseline || setupCandidate){
     const uninstaller=path.join(installed,'unins000.exe');
     if(await fs.access(uninstaller).then(()=>true,()=>false)){
       await exec(uninstaller,['/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART'],{timeout:120000,windowsHide:true});

@@ -431,17 +431,11 @@ const pages = {
   async print() { sessionStorage.tab='invoice'; await pages.settings(); },
   async settings() {
     const owner = S.state.user.role === 'owner';
-    const diagnosticsAvailable = owner && ['127.0.0.1', 'localhost', '[::1]'].includes(location.hostname);
     const T = [['ui', 'الواجهة'], ['invoice', 'طباعة الفواتير'], ['company', 'الشركة'], ['pos', 'نقاط البيع'], ['users', 'المستخدمون'], ['sys', 'النسخ والترخيص']];
-    if (diagnosticsAvailable) T.push(['certificate-diagnostics', 'تشخيص شهادة الإنتاج']);
     const tab = T.some(([key]) => key === sessionStorage.tab) ? sessionStorage.tab : 'ui';
     shell(`<h1>الإعدادات</h1>${owner ? '' : '<div class="msg">للمالك فقط</div>'}<div class="tabs">${T.map(([k, t]) => `<button class="${k === tab ? 'on' : ''}" data-t="${k}">${t}</button>`).join('')}</div><div id="tab"></div>`);
     $$('[data-t]').forEach(b => b.onclick = () => { sessionStorage.tab = b.dataset.t; pages.settings(); });
-    if (tab === 'certificate-diagnostics' && diagnosticsAvailable) {
-      const container = $('#tab');
-      const { renderCertificateDiagnostics } = await import('./certificate-diagnostics.js');
-      if (container.isConnected) renderCertificateDiagnostics(container, api);
-    } else if (owner) await tabs[tab]();
+    if (owner) await tabs[tab]();
   }
 };
 
