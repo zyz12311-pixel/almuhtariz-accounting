@@ -107,3 +107,42 @@ async function mkApp(prefix) {
 }
 
 console.log('PASS: portal login split, server role verification, destination routing, and permission boundaries without issuing invoices');
+
+{
+  const { call, close } = await mkApp('almuhtariz-portal-login-limit-');
+  const realNow = Date.now;
+  let now = realNow();
+  Date.now = () => now;
+  const login = (username, password) => call('POST', '/api/login', { username, password });
+  try {
+    assert.equal((await call('POST', '/api/setup', { username: 'owner', password: 'password123', company_name: 'بوابة', activity: 'trade' })).st, 200);
+    const owner = (await login('owner', 'password123')).cookie;
+    assert.equal((await call('POST', '/api/users', { username: 'acc', password: 'password123', role: 'accountant' }, owner)).st, 200);
+
+    for (let attempt = 0; attempt < 20; attempt++) {
+      assert.equal((await login('owner', 'wrong-password')).st, 401);
+    }
+    const blocked = await login('owner', 'password123');
+    assert.equal(blocked.st, 429);
+    assert.match(blocked.j.error, /3 دقائق/);
+    for (let attempt = 0; attempt < 5; attempt++) {
+      assert.equal((await login(`missing-${attempt}`, 'wrong-password')).st, 401);
+    }
+    assert.equal((await login('missing', 'wrong-password')).st, 429);
+    assert.equal((await login('acc', 'password123')).st, 200);
+
+    now += 3 * 60 * 1000 - 1;
+    assert.equal((await login('owner', 'password123')).st, 429);
+    now += 1;
+    for (let attempt = 0; attempt < 19; attempt++) {
+      assert.equal((await login('owner', 'wrong-password')).st, 401);
+    }
+    assert.equal((await login('owner', 'password123')).st, 200);
+    assert.equal((await login('owner', 'wrong-password')).st, 401);
+    assert.equal((await login('owner', 'password123')).st, 200);
+    console.log('PASS: 20 failures per local account, three-minute cooldown, and reset after successful login');
+  } finally {
+    Date.now = realNow;
+    close();
+  }
+}

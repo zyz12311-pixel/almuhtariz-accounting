@@ -98,7 +98,7 @@ export function createApp({ dbFile, licensePath, tls, complianceIssuance = null,
     throw new Error('Database issuance mode does not match ALMUHTARIZ_RELEASE_ENV');
   }
 
-  const recoveredComplianceWork=recoverInterruptedComplianceWork(db),fails = new Map(), routes = [], jobs=maintenance(dbFile);
+  const recoveredComplianceWork=recoverInterruptedComplianceWork(db),loginFailures = new Map(), routes = [], jobs=maintenance(dbFile);
   // In-memory OTP store (not persisted to DB) - keyed by user ID, cleared after use
   const otpMemoryStore = new Map();
   if(recoveredComplianceWork)console.warn(`Recovered ${recoveredComplianceWork} interrupted compliance queue item(s).`);
@@ -704,15 +704,21 @@ export function createApp({ dbFile, licensePath, tls, complianceIssuance = null,
     return { ok: true };
   }, { open: true });
   route('POST', '/api/login', ({ body, ip, secure, token: previousToken }) => {
-    const f = fails.get(ip) || { n: 0, t: Date.now() };
-    if (f.n >= 5 && Date.now() - f.t < 600000) throw new HttpError(429, 'محاولات كثيرة، حاول بعد 10 دقائق');
+    const u = db.prepare('SELECT * FROM users WHERE username=? AND active=1').get(String(body.username || ''));
+    const failureKey = u?.id ?? ip;
+    const now = Date.now();
+    const previous = loginFailures.get(failureKey);
+    const failures = previous && now - previous.at < 3 * 60 * 1000 ? previous.count : 0;
+    if (failures >= (u ? 20 : 5)) throw new HttpError(429, 'محاولات كثيرة، حاول بعد 3 دقائق');
     const portal = body.portal == null ? '' : String(body.portal);
     const portals = { owner: 'dashboard', accountant: 'dashboard', staff: 'pos' };
     if (portal && !portals[portal]) throw new HttpError(400, 'اختر بوابة الدخول الصحيحة');
-    const u = db.prepare('SELECT * FROM users WHERE username=? AND active=1').get(String(body.username || ''));
-    if (!u || !checkPass(String(body.password || ''), u.pass)) { fails.set(ip, { n: f.n + 1, t: Date.now() }); throw new HttpError(401, 'بيانات الدخول غير صحيحة'); }
+    if (!u || !checkPass(String(body.password || ''), u.pass)) {
+      loginFailures.set(failureKey, { count: failures + 1, at: Date.now() });
+      throw new HttpError(401, 'بيانات الدخول غير صحيحة');
+    }
     if (portal && u.role !== portal) throw new HttpError(403, 'هذا الحساب لا يطابق بوابة الدخول المختارة');
-    fails.delete(ip);
+    loginFailures.delete(failureKey);
     if(previousToken)db.prepare('DELETE FROM sessions WHERE token=?').run(sessionDigest(previousToken));
     const token = crypto.randomBytes(32).toString('hex');
     db.prepare('INSERT INTO sessions(token,user_id,created_at) VALUES(?,?,?)').run(sessionDigest(token), u.id, new Date().toISOString());
