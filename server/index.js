@@ -141,16 +141,15 @@ export function createApp({ dbFile, licensePath, tls, complianceIssuance = null,
   const route = (m, p, fn, o = {}) => routes.push({ m, re: new RegExp('^' + p.replace(/:(\w+)/g, '(?<$1>[^/]+)') + '$'), fn, ...o });
   let runCertificateDiagnostics;
   const localDiagnostic = { owner: true, localDiagnostic: true };
-  async function requireProductionDiagnostics(user) {
-    if (getSetting(db, 'compliance').mode === 'production') {
-      const flow = await getComplianceFlowStatus({ user });
-      if (flow.details.productionReady && flow.mode === 'production' &&
-          flow.details.productionCsid?.environment === 'production') return;
+  const productionDiagnosticsAvailable = () => getSetting(db, 'compliance').mode === 'production' &&
+    Boolean(db.prepare("SELECT 1 FROM audit_events WHERE event='compliance.production_activated' AND entity_type='compliance_flow' AND entity_id='production' LIMIT 1").get());
+  function requireProductionDiagnostics() {
+    if (!productionDiagnosticsAvailable()) {
+      throw new HttpError(403, 'أداة التشخيص متاحة بعد التفعيل الناجح للإنتاج');
     }
-    throw new HttpError(403, 'أداة التشخيص متاحة بعد اكتمال الربط الإنتاجي والخطوة العاشرة');
   }
-  route('POST', '/api/local-diagnostics/zatca', async ({ body, user }) => {
-    await requireProductionDiagnostics(user);
+  route('POST', '/api/local-diagnostics/zatca', async ({ body }) => {
+    requireProductionDiagnostics();
     const { createZatcaDiagnostics } = await import('./zatca/diagnostics.js');
     runCertificateDiagnostics ??= createZatcaDiagnostics({ store: complianceSecretStore });
     try { return await runCertificateDiagnostics(body); }
@@ -160,8 +159,8 @@ export function createApp({ dbFile, licensePath, tls, complianceIssuance = null,
       throw new HttpError(400, 'تعذر حفظ التشخيص. تحقق من مساحة القرص وإذن الكتابة في مجلد النتائج.');
     }
   }, { ...localDiagnostic, maxBodyBytes: 23 * 1024 * 1024 });
-  route('POST', '/api/local-diagnostics/zatca/folder', async ({ body, user }) => {
-    await requireProductionDiagnostics(user);
+  route('POST', '/api/local-diagnostics/zatca/folder', async ({ body }) => {
+    requireProductionDiagnostics();
     const { openDiagnosticFolder } = await import('./zatca/diagnostics.js');
     try { await openDiagnosticFolder(body?.id); }
     catch { throw new HttpError(400, 'تعذر فتح مجلد نتائج التشخيص'); }
@@ -689,7 +688,7 @@ export function createApp({ dbFile, licensePath, tls, complianceIssuance = null,
   route('GET','/api/health',()=>({ok:true,db:true,version:appVersion,sync:syncStatus(),license:lic(),activity:getSetting(db,'company').activity||'trade',installation:db.prepare('SELECT id FROM installation LIMIT 1').get()?.id||null}),{open:true});
 
   // ---------- المصادقة ----------
-  route('GET', '/api/state', ({ user }) => ({ setup_needed: !isSetup(), user, version:appVersion, compliance_mode:user?getSetting(db,'compliance').mode:null, license: lic(), today: nowRiyadh().date, sync: user && user.role!=='staff' ? syncStatus() : null, activity: user ? (user.role==='staff'?'trade':getSetting(db, 'company').activity) : '', installation_id: user ? db.prepare('SELECT id FROM installation LIMIT 1').get().id : null }), { open: true, cashier: true });
+  route('GET', '/api/state', ({ user }) => ({ setup_needed: !isSetup(), user, version:appVersion, compliance_mode:user?getSetting(db,'compliance').mode:null, production_diagnostics_available:user?.role==='owner'&&productionDiagnosticsAvailable(), license: lic(), today: nowRiyadh().date, sync: user && user.role!=='staff' ? syncStatus() : null, activity: user ? (user.role==='staff'?'trade':getSetting(db, 'company').activity) : '', installation_id: user ? db.prepare('SELECT id FROM installation LIMIT 1').get().id : null }), { open: true, cashier: true });
   route('POST', '/api/setup', ({ body }) => {
     if (isSetup()) throw new HttpError(403, 'تم الإعداد مسبقًا');
     need(body.username && String(body.password || '').length >= 8, 'اسم المستخدم مطلوب وكلمة المرور 8 أحرف على الأقل');
@@ -1052,6 +1051,7 @@ export function createApp({ dbFile, licensePath, tls, complianceIssuance = null,
       seller_errors:validateIdentity(company),
       company:{name_ar:company.name_ar,vat_number:company.vat_number,business_activity:savedBusinessActivity(company)},
       ...jobs.auditStatus(db),
+      production_diagnostics_available:productionDiagnosticsAvailable(),
       production_ready:false,
       official_sdk_validated:false,
       issuer_configured:Boolean(issuer?.company_vat_matches&&issuer.registration_status==='registered'&&stored.issuer_matches&&stored.has_certificate&&stored.has_private_key),

@@ -2,7 +2,8 @@ import assert from 'node:assert/strict';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 
-export async function probeDiagnosticLaunch({ base, playwright, browserPath, available, legacy = false, checkReportCount }) {
+export async function probeDiagnosticLaunch({ base, playwright, browserPath, available, legacy = false, checkReportCount,
+  reportCount = 0, readinessUnavailable = false }) {
   const { chromium } = await import(pathToFileURL(playwright).href);
   const browser = await chromium.launch({ executablePath: browserPath, headless: true, args: ['--disable-background-networking'] });
   try {
@@ -35,26 +36,27 @@ export async function probeDiagnosticLaunch({ base, playwright, browserPath, ava
     }
     assert.equal(await button.count(), 0);
     await page.locator('nav a[href="#compliance"]').click();
-    await page.locator('.flow-progress [data-step="10"]').waitFor();
+    const readiness = page.locator(readinessUnavailable ? '.flow-progress [role="alert"]' : '.flow-progress [data-step="10"]');
+    await readiness.waitFor();
     await page.reload();
-    await page.locator('.flow-progress [data-step="10"]').waitFor();
+    await readiness.waitFor();
     assert.equal(await button.count(), Number(available));
     if (available) {
       assert.ok(await page.locator('.flow-progress + .certificate-diagnostics #certificate-diagnostics-run').isVisible());
       await button.evaluate(node => node.click());
     }
     assert.deepEqual(requests, []);
-    await checkReportCount(0);
+    await checkReportCount(reportCount);
     if (available) {
       await button.click();
-      await page.getByText('تعذر الحصول على ملفات تحقق مطابقة', { exact: true }).waitFor();
+      await page.getByText(readinessUnavailable ? 'تعذر استخراج شهادة الإنتاج' : 'تعذر الحصول على ملفات تحقق مطابقة', { exact: true }).waitFor();
       assert.deepEqual(requests, ['/certificate-diagnostics.js', '/api/local-diagnostics/zatca']);
-      await checkReportCount(1);
+      await checkReportCount(reportCount + 1);
       requests.length = 0;
       await page.reload();
       await button.waitFor();
       assert.deepEqual(requests, []);
-      await checkReportCount(1);
+      await checkReportCount(reportCount + 1);
     }
   } finally { await browser.close(); }
 }

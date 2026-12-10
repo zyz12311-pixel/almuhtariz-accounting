@@ -14,6 +14,7 @@ import { createWindowsDpapiStore } from '../server/zatca/windows-dpapi.js';
 import { createZatcaCsrWithKsp, verifyZatcaCsr } from '../server/zatca/csr.js';
 import { deleteKey, generateKey, getKeyMetadata, isKeyExportable } from '../server/zatca/windows-ksp.js';
 import { INIT_HASH, setSetting } from '../server/core.js';
+import { appendAudit } from '../server/audit.js';
 import { nowRiyadh } from '../server/lib.js';
 
 const { ALMUHTARIZ_DIAGNOSTICS_BASELINE_ROOT: baseline, ALMUHTARIZ_DIAGNOSTICS_BUILD_ROOT: candidate,
@@ -251,7 +252,7 @@ async function checkDiagnosticDenial(owner) {
   for (const [url, body] of [[endpoint, { network: true }], [endpoint + '/folder', { id: randomUUID() }]]) {
     const result = await app.call('POST', url, body, owner);
     assert.equal(result.status, 403, JSON.stringify(result.data));
-    assert.match(result.data.error, /الخطوة العاشرة/);
+    assert.match(result.data.error, /التفعيل الناجح للإنتاج/);
   }
   await probeDiagnosticLaunch({ base: app.base, playwright, browserPath, available: false, checkReportCount });
 }
@@ -342,19 +343,50 @@ try {
   assert.deepEqual([proposed.step, proposed.stepStatus, proposed.mode, proposed.details.csr, proposed.details.key],
     [before.step, before.stepStatus, before.mode, before.details.csr, before.details.key]);
   if (diagnosticGating) {
+    assert.equal(proposed.details.productionReady, true);
+    await checkDiagnosticDenial(owner);
+    console.log('PASS: an active production certificate and completed readiness display without an activation record cannot unlock diagnostics.');
+  }
+  if (diagnosticGating && process.env.ZATCA_SDK_HOME) {
+    setSetting(app.db, 'compliance', { mode: 'development' });
+    const readiness = await app.call('POST', '/api/compliance/readiness/check', {}, owner);
+    assert.equal(readiness.data.productionReady, true, JSON.stringify(readiness.data));
+    assert.equal((await app.call('POST', endpoint, {}, owner)).status, 403);
+    const activation = await app.call('PUT', '/api/settings/compliance', { mode: 'production', confirm: true }, owner);
+    assert.equal(activation.status, 200, JSON.stringify(activation.data));
+    console.log('PASS: the existing readiness and production activation endpoints pass using the local official SDK and isolated credentials.');
+  } else {
+    const actor = app.db.prepare("SELECT id FROM users WHERE role='owner'").get().id;
+    appendAudit(app.db, { actor, event: 'compliance.production_activated', entity_type: 'compliance_flow', entity_id: 'production',
+      details: { confirmed_by: actor } });
+  }
+  if (diagnosticGating) {
+    await stop();
+    app = await start(runtime);
     const updateProduction = app.db.prepare("UPDATE compliance_state SET value=? WHERE key='csid_production'");
     const originalProduction = app.db.prepare("SELECT value FROM compliance_state WHERE key='csid_production'").get().value;
     updateProduction.run(JSON.stringify({ ...JSON.parse(originalProduction), status: 'pending' }));
     try {
       const pending = (await app.call('GET', flow, null, owner)).data;
       assert.deepEqual([pending.step, pending.stepStatus], [10, 'current']);
-      await checkDiagnosticDenial(owner);
-      console.log('PASS: Step 10 incomplete hides diagnostics and rejects both direct API requests.');
+      await probeDiagnosticLaunch({ base: app.base, playwright, browserPath, available: true, checkReportCount });
+      const missingFolder = await app.call('POST', endpoint + '/folder', { id: 'invalid' }, owner);
+      assert.equal(missingFolder.status, 400, JSON.stringify(missingFolder.data));
+      assert.deepEqual((await app.call('GET', flow, null, owner)).data, pending);
+      console.log('PASS: previously activated production retains manual diagnostics after restart and later readiness degradation, even without verification files.');
     } finally {
       updateProduction.run(originalProduction);
     }
-    await probeDiagnosticLaunch({ base: app.base, playwright, browserPath, available: true, checkReportCount });
-    console.log('PASS: linked production makes exactly one local diagnostic request after a trusted owner click; reload does not rerun it.');
+    const protectedCredentials = await fs.readFile(credentialsPath);
+    await fs.writeFile(credentialsPath, 'unreadable isolated DPAPI fixture');
+    try {
+      assert.equal((await app.call('GET', flow, null, owner)).status, 400);
+      await probeDiagnosticLaunch({ base: app.base, playwright, browserPath, available: true, checkReportCount,
+        reportCount: 1, readinessUnavailable: true });
+      console.log('PASS: after activation the owner can manually diagnose an unreadable credential store even when the readiness response fails.');
+    } finally {
+      await fs.writeFile(credentialsPath, protectedCredentials);
+    }
   }
   const dbBefore = snapshot(app.db);
   assert.equal((await app.call('POST', endpoint, {}, accountant)).status, 403);

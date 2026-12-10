@@ -18,15 +18,56 @@ const modeLabels={development:'تطوير',simulation:'محاكاة',production:
 const dateLabel=value=>value?new Date(value).toLocaleString('ar-SA-u-nu-latn'):'—';
 let lastComplianceRequestFailure;
 
+const localDiagnosticsHost = () => ['127.0.0.1', 'localhost', '[::1]'].includes(location.hostname);
+const diagnosticsCard = `<section class="card certificate-diagnostics" aria-labelledby="certificate-diagnostics-heading">
+  <h2 id="certificate-diagnostics-heading">تشخيص شهادة الإنتاج</h2>
+  <p>استخرج بيانات الشهادة وافحص ملفات التحقق المحفوظة على هذا الجهاز. تبقى النتائج في مجلد مستقل.</p>
+  <button type="button" class="p" id="certificate-diagnostics-run">استخراج معلومات الشهادة وملفات التحقق</button>
+  <div id="certificate-diagnostics-results"></div>
+</section>`;
+function bindCertificateDiagnostics(api) {
+  const button = document.querySelector('#certificate-diagnostics-run');
+  if (!button) return;
+  const results = document.querySelector('#certificate-diagnostics-results');
+  let runLocal;
+  button.onclick = async event => {
+    if (!event.isTrusted || button.disabled) return;
+    button.disabled = true;
+    try {
+      if (!runLocal) {
+        const { renderCertificateDiagnostics } = await import('./certificate-diagnostics.js');
+        if (!results.isConnected) return;
+        runLocal = renderCertificateDiagnostics(results, api, button);
+      }
+      await runLocal();
+    } catch (error) {
+      results.textContent = error.message;
+    } finally {
+      button.disabled = false;
+    }
+  };
+}
+
 export async function renderCompliance({api,shell,esc,loadSignal}){
-  const [flowState,state,queuePage,attemptPage,acceptance,csid]=await Promise.all([
+  const results=await Promise.all([
     api('compliance/flow/status',{signal:loadSignal}),
     api('compliance/status',{signal:loadSignal}),
     api('compliance/lists/queue',{signal:loadSignal}),
     api('compliance/attempts',{signal:loadSignal}),
     api('compliance/acceptance',{signal:loadSignal}),
     api('compliance/csid',{signal:loadSignal}),
-  ]);
+  ]).catch(async error => {
+    if (loadSignal?.aborted || !localDiagnosticsHost()) throw error;
+    const state = await api('state', { signal: loadSignal }).catch(() => null);
+    if (loadSignal?.aborted || state?.production_diagnostics_available !== true) throw error;
+    shell(`<h1>الفوترة والهيئة</h1><section class="card flow-progress" aria-label="التحقق من الجاهزية">
+      <p class="msg" role="alert">تعذّر تحميل بيانات الجاهزية. ${esc(error.message)}</p>
+    </section>${diagnosticsCard}`);
+    bindCertificateDiagnostics(api);
+    return null;
+  });
+  if (!results) return;
+  const [flowState,state,queuePage,attemptPage,acceptance,csid]=results;
 
   const {pagedView}=await import('./paged-view.js');
   const documentLabels = {
@@ -42,9 +83,7 @@ export async function renderCompliance({api,shell,esc,loadSignal}){
     csid.production.environment === csid.environment && acceptance.passed === acceptance.total;
   const activationLabel = csid.environment === 'simulation' ? 'تفعيل المحاكاة' :
     csid.environment === 'production' ? 'تفعيل الإنتاج' : 'تفعيل بيئة الإصدار';
-  const diagnosticsAvailable = flowState.mode === 'production' && flowState.details?.productionReady === true &&
-    flowState.details.productionCsid?.environment === 'production' &&
-    ['127.0.0.1', 'localhost', '[::1]'].includes(location.hostname);
+  const diagnosticsAvailable = state.production_diagnostics_available === true && localDiagnosticsHost();
   const credentialState=state.certificate_configured?(credentialLabels[state.credential.state]||'غير معروفة'):'غير مهيأة';
   const issuer=state.issuer_profile;
   const requestContext=JSON.stringify([issuer?.local_id,flowState.onboarding_environment,state.csr_fingerprint]);
@@ -122,12 +161,7 @@ export async function renderCompliance({api,shell,esc,loadSignal}){
     <p id="flow-onboarding-result" role="status" class="${lastFailure?'hint error':''}" ${lastFailure?'':'hidden'}>${lastFailure?esc('طلب شهادة الامتثال — '+lastFailure):''}</p><div class="flow-steps-container">${buildFlowHtml()}</div>
   </section>
 
-    ${diagnosticsAvailable ? `<section class="card certificate-diagnostics" aria-labelledby="certificate-diagnostics-heading">
-      <h2 id="certificate-diagnostics-heading">تشخيص شهادة الإنتاج</h2>
-      <p>استخرج بيانات الشهادة وافحص ملفات التحقق المحفوظة على هذا الجهاز. تبقى النتائج في مجلد مستقل.</p>
-      <button type="button" class="p" id="certificate-diagnostics-run">استخراج معلومات الشهادة وملفات التحقق</button>
-      <div id="certificate-diagnostics-results"></div>
-    </section>` : ''}
+    ${diagnosticsAvailable ? diagnosticsCard : ''}
 
   <section class="grid compliance-metrics" aria-label="ملخص حالات الامتثال">
     ${metric('الفواتير المعتمدة',Number(state.counts.cleared)+Number(state.counts.reported),'تخليص وإبلاغ مقبولان')}
@@ -224,27 +258,7 @@ export async function renderCompliance({api,shell,esc,loadSignal}){
 
   // ===== Event Handlers =====
 
-  const diagnosticsButton = document.querySelector('#certificate-diagnostics-run');
-  if (diagnosticsButton) {
-    const results = document.querySelector('#certificate-diagnostics-results');
-    let runLocal;
-    diagnosticsButton.onclick = async event => {
-      if (!event.isTrusted || diagnosticsButton.disabled) return;
-      diagnosticsButton.disabled = true;
-      try {
-        if (!runLocal) {
-          const { renderCertificateDiagnostics } = await import('./certificate-diagnostics.js');
-          if (!results.isConnected) return;
-          runLocal = renderCertificateDiagnostics(results, api, diagnosticsButton);
-        }
-        await runLocal();
-      } catch (error) {
-        results.textContent = error.message;
-      } finally {
-        diagnosticsButton.disabled = false;
-      }
-    };
-  }
+  bindCertificateDiagnostics(api);
 
   // Company settings link
   document.querySelector('#compliance-company-settings').onclick=()=>{sessionStorage.tab='company';};
