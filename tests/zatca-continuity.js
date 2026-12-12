@@ -206,6 +206,12 @@ try {
   await assert.rejects(expiringStamp.stamp({invoiceXml:'<Invoice/>'}), { state: 'unknown' });
   assert.equal(expiryChecks, 2);
 
+  let nativeChecks = 0;
+  const windowsStamp = await prepareOperatingStamp({ keyName: 'never-used-test-key', certificatePem: pki.leaf.toString(), environment: 'production' },
+    async () => ++nativeChecks === 1 ? { state: 'valid', source: 'windows-chain' } : { state: 'revoked', source: 'windows-chain' });
+  await assert.rejects(windowsStamp.stamp({invoiceXml:'<Invoice/>'}), { state: 'revoked' });
+  assert.equal(nativeChecks, 2);
+
   process.env.ZATCA_PRODUCTION_CRL = path.join(root,'absent.crl');
   process.env.ZATCA_PRODUCTION_ISSUER_CA = path.join(root,'absent.pem');
   assert.deepEqual(await certificateRevocationEvidence(pki.leaf,'production',{online:false}),{state:'unknown',code:'crl-missing'});

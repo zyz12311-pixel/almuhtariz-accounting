@@ -8,6 +8,7 @@ import { DiagnosticFailure, networkFailure, requestDiagnosticLink } from './diag
 import { assertCrlEncoding, certificateDetails, checkDiagnosticCrl, checkIssuerChain, issuerCandidates, issuerTrust, maxCertificate, maxCrl,
   normalizedFingerprint, productionCertificate, windowsAnchors } from './diagnostics-certificate.js';
 import { assertLocalPath, localSources, readBounded } from './diagnostics-local.js';
+import { verifyWindowsCertificate } from './windows-certificate.js';
 
 const scanId = /^scan-[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/;
 const exec = promisify(execFile);
@@ -120,7 +121,8 @@ function summary(report) {
 }
 
 export function createZatcaDiagnostics({ store, env = process.env, requestLink = requestDiagnosticLink,
-  anchors = windowsAnchors, verifyCrl = checkDiagnosticCrl, verifyChain = checkIssuerChain, now = () => new Date() } = {}) {
+  anchors = windowsAnchors, verifyCrl = checkDiagnosticCrl, verifyChain = checkIssuerChain,
+  verifyWindows = verifyWindowsCertificate, now = () => new Date() } = {}) {
   let active = false;
   return async function run(body = {}) {
     if (active) throw new DiagnosticFailure('BUSY', 'يوجد فحص تشخيص قيد التنفيذ. أعد المحاولة بعد انتهائه');
@@ -159,6 +161,18 @@ export function createZatcaDiagnostics({ store, env = process.env, requestLink =
         if (leafState) report.certificateState = leafState;
         await save('production_csid.pem', leaf.toString());
         await collect({ directory, root, env, body, manual, leaf, details, current, leafState, pin, anchors, verifyCrl, verifyChain, requestLink, report, note, save });
+        if (body.network && !pin && !leafState && report.status !== 'full') {
+          const source = 'محرك شهادات Windows';
+          const result = await verifyWindows(leaf);
+          if (result.state === 'valid' || result.state === 'revoked') {
+            const revoked = result.state === 'revoked';
+            report.certificateState = revoked ? 'ملغاة وفق تحقق Windows' : 'سارية وفق تحقق Windows وقت الفحص';
+            note('certificate', source, revoked ? 'WINDOWS_CHAIN_REVOKED' : 'WINDOWS_CHAIN_VALID', report.certificateState);
+          } else {
+            const detail = result.flags ? ` (${result.flags})` : '';
+            note('certificate', source, result.code, `تعذر إثبات حالة الشهادة بمحرك Windows${detail}`);
+          }
+        }
       } catch (error) {
         if (!(error instanceof DiagnosticFailure)) throw error;
         note('certificate', 'مخزن اعتماد الإنتاج', error.code, error.message);

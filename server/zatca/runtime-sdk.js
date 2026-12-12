@@ -183,7 +183,8 @@ export async function prepareOperatingStamp({ keyName, privateKeyPem, certificat
   const proof = await verifyStatus();
   if (proof.state !== 'valid') return proof;
   const guarded = sign => async invoice => {
-    if (proof.validUntil <= Date.now()) {
+    // Windows checks freshness at verification time without exposing an evidence expiry.
+    if (proof.source === 'windows-chain' || proof.validUntil <= Date.now()) {
       const fresh = await verifyStatus();
       if (fresh.state !== 'valid' || fresh.validUntil <= Date.now()) {
         const message = fresh.state === 'revoked' ? 'الشهادة ملغاة وفق دليل تحقق محفوظ' :

@@ -6,6 +6,7 @@ import { diagnosticPki } from './fixtures/zatca-diagnostic-pki.js';
 import { createZatcaDiagnostics } from '../server/zatca/diagnostics.js';
 import { publicDiagnosticAddress, requestDiagnosticLink } from '../server/zatca/diagnostics-network.js';
 import { assertLocalPath } from '../server/zatca/diagnostics-local.js';
+import { verifyWindowsCertificate } from '../server/zatca/windows-certificate.js';
 
 const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'almuhtariz-zatca-diagnostics-'));
 const env = { LOCALAPPDATA: dir };
@@ -74,6 +75,30 @@ try {
   const expired = await createZatcaDiagnostics({ store: { load: async () => outdated.stored }, env })({ issuerPin: outdated.pin, issuer: b64(outdated.ca.raw), crl: b64(outdated.makeCrl()) });
   assert.equal(expired.status, 'full');
   assert.match(expired.certificateState, /منتهية/);
+
+  const ldap = diagnosticPki({ hostless: true });
+  let nativeCalls = 0;
+  const hostless = createZatcaDiagnostics({ store: { load: async () => ldap.stored }, env, anchors: () => [],
+    verifyWindows: async leaf => {
+      assert.ok(leaf.raw.equals(ldap.leaf.raw));
+      nativeCalls++;
+      return { state: 'valid', source: 'windows-chain' };
+    } });
+  await hostless();
+  await hostless({ network: true, issuerPin: ldap.pin });
+  assert.equal(nativeCalls, 0);
+  const native = await hostless({ network: true });
+  assert.equal(nativeCalls, 1);
+  assert.equal(native.attempts.filter(row => row.code === 'LDAP_NO_HOST').length, 2);
+  assert.ok(native.attempts.some(row => row.code === 'WINDOWS_CHAIN_VALID'));
+  assert.match(native.certificateState, /سارية وفق تحقق Windows/);
+  assert.deepEqual(native.files, ['production_csid.pem']);
+  if (process.platform === 'win32') {
+    const untrustedRoot = await verifyWindowsCertificate(ldap.root);
+    assert.equal(untrustedRoot.state, 'unknown');
+    assert.equal(untrustedRoot.code, 'WINDOWS_CHAIN_UNVERIFIED');
+    assert.match(untrustedRoot.flags, /UntrustedRoot/);
+  }
 
   for (const address of ['127.0.0.1', '10.1.2.3', '100.64.0.1', '169.254.169.254', '::1', '::ffff:7f00:1', 'fc00::42', '2001:db8::2']) assert.equal(publicDiagnosticAddress(address), false);
   assert.equal(publicDiagnosticAddress('8.8.8.8'), true);

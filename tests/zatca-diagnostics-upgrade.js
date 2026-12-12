@@ -343,7 +343,7 @@ try {
   const before = (await app.call('GET', flow, null, linkedOwner)).data;
   assert.equal(before.step, 10, JSON.stringify(before.errors));
   assert.equal(before.stepStatus, 'completed', JSON.stringify(before.errors));
-  if (baselineVersion) assert.deepEqual(before.details.acceptance, { total: 16, passed: 16, pending: 0, failed: 0 });
+  if (baselineVersion || includeSimplified) assert.deepEqual(before.details.acceptance, { total: 16, passed: 16, pending: 0, failed: 0 });
   const credentialHash = hasher(await fs.readFile(credentialsPath));
   if(revocationUpgrade){
     await testCrl(pki,true);
@@ -391,7 +391,7 @@ try {
   app = await start(runtime);
   const { owner, accountant } = await ownerCookies(app);
   const proposed = (await app.call('GET', flow, null, owner)).data;
-  if (baselineVersion) assert.deepEqual(proposed.details.acceptance, before.details.acceptance);
+  if (baselineVersion || includeSimplified) assert.deepEqual(proposed.details.acceptance, before.details.acceptance);
   assert.deepEqual([proposed.step, proposed.stepStatus, proposed.mode, proposed.details.csr, proposed.details.key],
     [before.step, before.stepStatus, before.mode, before.details.csr, before.details.key]);
   if (diagnosticGating) {
