@@ -289,7 +289,7 @@ export function createApp({ dbFile, licensePath, tls, complianceIssuance = null,
     complianceIssuanceInstance = complianceIssuance;
   } else if (complianceSecretStore && getSetting(db, 'compliance').mode !== 'development') {
     const signer = async ({ invoiceXml, invoice, invoiceHash, stamp }) => {
-      const signed = await stamp({ invoiceXml, invoice });
+      const signed = await stamp({ invoiceXml, invoice, expectedPih: invoice.pih });
       if (signed.invoiceHash !== invoiceHash) {
         throw new Error('بصمة الفاتورة الموقعة لا تطابق البصمة المحجوزة');
       }
