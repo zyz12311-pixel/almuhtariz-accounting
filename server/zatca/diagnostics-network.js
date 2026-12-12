@@ -133,8 +133,11 @@ export async function requestDiagnosticLink(uri, { kind, limit, resolve = lookup
   try {
     const url = new URL(uri);
     if (!Object.hasOwn(ports, url.protocol) || url.username || url.password || url.hash ||
-        (url.port && url.port !== ports[url.protocol]) || (kind === 'ocsp' && url.protocol === 'ldap:')) {
-      throw new DiagnosticFailure('BLOCKED_URL', 'حُجب الرابط بسبب البروتوكول أو المنفذ أو بيانات الدخول');
+        (kind === 'ocsp' && url.protocol === 'ldap:')) {
+      throw new DiagnosticFailure('BLOCKED_URL', 'حُجب الرابط بسبب البروتوكول أو بيانات الدخول أو الجزء المرجعي');
+    }
+    if (url.port && url.port !== ports[url.protocol]) {
+      throw new DiagnosticFailure('BLOCKED_PORT', 'منفذ مصدر التحقق غير متاح عبر فاحص الروابط المباشر');
     }
     if (url.protocol === 'ldap:' && !url.hostname) {
       throw new DiagnosticFailure('LDAP_NO_HOST', 'الرابط لا يحدد خادم LDAP. يمكن لمحرك شهادات Windows محاولة التحقق باستخدام إعدادات الجهاز');

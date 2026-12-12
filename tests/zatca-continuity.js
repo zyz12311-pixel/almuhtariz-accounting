@@ -265,6 +265,10 @@ try {
   assert.equal(attempts,previousAttempts);
   await measured(pki.leaf,'production',undefined,{details:true,scopeKey:'another-issuer'});
   assert.ok(attempts>previousAttempts);
+  const restrictedRoute = diagnosticPki({ directIssuer:true, hostless:true, revocationUrl:'http://127.0.0.1:18080/list' });
+  const restrictedFetcher = createOnlineCrlFetcher({ loadAnchors:() => [restrictedRoute.ca] });
+  assert.equal((await restrictedFetcher(restrictedRoute.leaf,'production',undefined,{details:true})).state,
+    'verification-unavailable');
   assert.equal((await forged(pki.leaf,'production',undefined,{details:true})).state,'invalid-evidence');
   console.log('PASS: absent CRL preserves unsigned drafts, authenticated reporting and standard clearance stay independent, confirmed outcomes remain immutable, and trusted online CRL evidence is verified');
 } finally {

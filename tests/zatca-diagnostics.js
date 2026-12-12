@@ -105,6 +105,7 @@ try {
   assert.equal(publicDiagnosticAddress('2606:4700:4700::1111'), true);
   await assert.rejects(() => requestDiagnosticLink('https://pki.example.org/list', { kind: 'crl', resolve: async () => [{ address: '8.8.8.8', family: 4 }, { address: '127.0.0.1', family: 4 }] }), { code: 'BLOCKED_ADDRESS' });
   await assert.rejects(() => requestDiagnosticLink('https://user:password@pki.example.org/', { kind: 'issuer' }), { code: 'BLOCKED_URL' });
+  await assert.rejects(() => requestDiagnosticLink('http://127.0.0.1:18080/list', { kind: 'crl' }), { code: 'BLOCKED_PORT' });
   if (process.platform === 'win32') await assert.rejects(() => assertLocalPath('\\\\remote.invalid\\shared\\issuer.pem', env), { code: 'LOCAL_NETWORK_PATH' });
   console.log('PASS: diagnostics full, partial, retry, no consent, network loss, missing or mismatched credential, Windows root chain, signed CRL validity, revocation and public-only destinations');
 } finally {

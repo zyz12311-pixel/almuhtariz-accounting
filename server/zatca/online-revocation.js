@@ -67,7 +67,7 @@ export function createOnlineCrlFetcher({
 const unavailableCodes = new Set([
   'TIMEOUT','DNS_TIMEOUT','DNS_EMPTY','ENOTFOUND','EAI_AGAIN','ETIMEDOUT','ECONNREFUSED','ENETUNREACH',
   'EHOSTUNREACH','ECONNRESET','ENETDOWN','LDAP_NO_HOST','LDAP_WINDOWS','LDAP_81','LDAP_85','LDAP_EMPTY',
-  'HTTP_UNAVAILABLE',
+  'HTTP_UNAVAILABLE','BLOCKED_PORT',
 ]);
 
 async function collect(leaf, pin, { request, verify, verifyChain, loadAnchors, clock }) {
