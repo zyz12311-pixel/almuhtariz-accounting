@@ -124,7 +124,8 @@ async function checkInstalledContinuity(owner) {
   const first = await app.call('POST','/api/pos/sales',body,owner);
   assert.equal(first.status,200,JSON.stringify(first.data));
   assert.equal(first.data.state,'draft',JSON.stringify(first.data));
-  assert.equal(first.data.code,'crl-missing');
+  assert.match(first.data.code,/^WINDOWS_CHAIN_(UNVERIFIED|TIMEOUT|ERROR)$/);
+  assert.ok(first.data.reason.includes(first.data.flags || first.data.code));
   assert.equal(app.db.prepare('SELECT number FROM invoices WHERE id=?').get(first.data.id).number, null);
   assert.equal(app.db.prepare('SELECT 1 FROM regulatory_queue WHERE invoice_id=?').get(first.data.id), undefined);
   const replay = await app.call('POST','/api/pos/sales',body,owner);

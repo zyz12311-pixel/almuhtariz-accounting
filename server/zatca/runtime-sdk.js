@@ -190,7 +190,7 @@ export async function prepareOperatingStamp({ keyName, privateKeyPem, certificat
         const message = fresh.state === 'revoked' ? 'الشهادة ملغاة وفق دليل تحقق محفوظ' :
           fresh.state === 'expired' ? 'الشهادة منتهية الصلاحية' : 'تعذر إثبات حالة الشهادة قبل الختم الإلكتروني.';
         const state = ['revoked', 'expired'].includes(fresh.state) ? fresh.state : 'unknown';
-        throw Object.assign(new Error(message), { state, code: fresh.code });
+        throw Object.assign(new Error(message), { state, code: fresh.code, flags: fresh.flags });
       }
     }
     return sign(invoice);

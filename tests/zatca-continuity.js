@@ -113,6 +113,17 @@ try {
   assert.equal(journals(unsigned),0);
   assert.equal(signCount,1);
   assert.equal(getInvoice(db,unsigned).status,'draft');
+  const flags = 'PartialChain, RevocationStatusUnknown, OfflineRevocation';
+  const windowsUnknown = { state: 'unknown', code: 'WINDOWS_CHAIN_UNVERIFIED', flags };
+  stamp = windowsUnknown;
+  const retry = await flow.issue(db,unsigned);
+  assert.equal(retry.state,'draft');
+  assert.equal(retry.code,windowsUnknown.code);
+  assert.equal(retry.flags,flags);
+  assert.match(pendingInvoiceMessage(retry),/PartialChain.*OfflineRevocation/);
+  assert.equal(queue(unsigned),undefined);
+  assert.equal(journals(unsigned),0);
+  assert.equal(signCount,1);
   const draftHtml = renderInvoice({inv:getInvoice(db,unsigned),company,s:{showSignature:true}});
   assert.match(draftHtml,/مسودة غير صادرة/);
   assert.doesNotMatch(draftHtml,/onclick="print\(\)"|id="qr"|ختم المنشأة/);
@@ -211,6 +222,12 @@ try {
     async () => ++nativeChecks === 1 ? { state: 'valid', source: 'windows-chain' } : { state: 'revoked', source: 'windows-chain' });
   await assert.rejects(windowsStamp.stamp({invoiceXml:'<Invoice/>'}), { state: 'revoked' });
   assert.equal(nativeChecks, 2);
+
+  let unavailableChecks = 0;
+  const unavailableStamp = await prepareOperatingStamp({ keyName: 'never-used-test-key', certificatePem: pki.leaf.toString(), environment: 'production' },
+    async () => ++unavailableChecks === 1 ? { state: 'valid', source: 'windows-chain' } : windowsUnknown);
+  await assert.rejects(unavailableStamp.stamp({invoiceXml:'<Invoice/>'}), windowsUnknown);
+  assert.equal(unavailableChecks, 2);
 
   process.env.ZATCA_PRODUCTION_CRL = path.join(root,'absent.crl');
   process.env.ZATCA_PRODUCTION_ISSUER_CA = path.join(root,'absent.pem');

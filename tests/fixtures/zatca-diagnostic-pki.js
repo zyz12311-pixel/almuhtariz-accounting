@@ -19,11 +19,11 @@ const algorithm = key => key.asymmetricKeyType === 'ec' ? seq(oid('2a8648ce3d040
 const signature = (bytes, key) => seq(bytes, algorithm(key), der(3, data(Buffer.from([0]), sign('sha256', bytes, key))));
 
 export function diagnosticPki({ now = new Date(), expired = false, publicKey, validityDays = 20,
-  hostless = false, revocationUrl, directIssuer = false } = {}) {
+  hostless = false, revocationUrl, directIssuer = false, issuerName = 'ZATCA Diagnostics Test CA' } = {}) {
   const caKeys = directIssuer ? generateKeyPairSync('ec', { namedCurve: 'prime256v1' }) : generateKeyPairSync('rsa', { modulusLength: 2048 });
   const otherKeys = generateKeyPairSync('rsa', { modulusLength: 2048 });
   const leafKey = publicKey || generateKeyPairSync('ec', { namedCurve: 'secp256k1' }).publicKey;
-  const issuer = name('ZATCA Diagnostics Test CA');
+  const issuer = name(issuerName);
   const rootName = name('ZATCA Diagnostics Test Root');
   const urls = hostless ? {
     issuer: ['ldap:///CN=CA?cACertificate;binary?base?(objectClass=certificationAuthority)'],

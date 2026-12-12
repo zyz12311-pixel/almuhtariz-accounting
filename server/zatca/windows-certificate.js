@@ -3,6 +3,14 @@ import path from 'node:path';
 import { promisify } from 'node:util';
 
 const exec = promisify(execFile);
+
+export function windowsRevocationReason(message, proof) {
+  const { code, flags } = proof ?? {};
+  if (typeof code !== 'string' || !code.startsWith('WINDOWS_CHAIN_')) return message;
+  const detail = ` (Windows: ${flags || code})`;
+  return message.endsWith(detail) ? message : message + detail;
+}
+
 const checkChain = `
   $ErrorActionPreference = 'Stop'
   $leaf = [Security.Cryptography.X509Certificates.X509Certificate2]::new(
