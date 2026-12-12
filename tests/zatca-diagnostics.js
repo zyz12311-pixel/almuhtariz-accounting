@@ -49,6 +49,17 @@ try {
   const saved = await fs.readFile(path.join(resultPath(fetched), 'report.json'), 'utf8');
   assert.doesNotMatch(saved, /ISOLATED-SECRET-MUST-NOT-LEAK|test-request|binarySecurityToken/);
 
+  const timedOut = createZatcaDiagnostics({ store: { load: async () => pki.stored }, env, anchors: () => [],
+    requestLink: async () => { throw Object.assign(new Error('simulated endpoint timeout'), { code: 'ETIMEDOUT' }); },
+    verifyWindows: async () => ({ state: 'unknown', code: 'WINDOWS_CHAIN_TIMEOUT' }) });
+  const timeoutReport = await timedOut({ network: true });
+  assert.equal(timeoutReport.status, 'unavailable');
+  assert.deepEqual(timeoutReport.files, ['production_csid.pem']);
+  for (const kind of ['crl', 'ocsp']) {
+    assert.ok(timeoutReport.attempts.some(row => row.kind === kind && row.code === 'ETIMEDOUT'));
+  }
+  assert.ok(timeoutReport.attempts.some(row => row.code === 'WINDOWS_CHAIN_TIMEOUT'));
+
   for (const [crl, code] of [[pki.makeCrl({ expired: true }), 'CRL_EXPIRED'], [pki.makeCrl({ wrongSignature: true }), 'CRL_SIGNATURE'], [Buffer.from('unrelated'), 'CRL_FORMAT']]) {
     const invalid = await run({ issuer: b64(pki.ca.raw), issuerPin: pki.pin, crl: b64(crl) });
     assert.equal(invalid.status, 'partial');

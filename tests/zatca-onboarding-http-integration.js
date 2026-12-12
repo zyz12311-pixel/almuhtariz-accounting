@@ -26,6 +26,7 @@ if (process.platform !== 'win32') {
 
 const testEnvironment = process.env.AL_MUHTARIZ_TEST_SANDBOX === '1' ? 'sandbox'
   : process.env.AL_MUHTARIZ_TEST_PRODUCTION === '1' ? 'production' : 'simulation';
+const sandboxMismatch = testEnvironment === 'sandbox' && process.env.AL_MUHTARIZ_TEST_SANDBOX_MISMATCH === '1';
 
 async function setup() {
   testDir = await fs.mkdtemp(path.join(os.tmpdir(), 'almuhtariz-onboarding-http-test-'));
@@ -274,10 +275,10 @@ function setupMockFetch(responses) {
     if (!isZatcaCall) {
       return originalFetch(url, options);
     }
+    lastMockRequest = { url, options };
     if (mockFetchIndex >= mockFetchResponses.length) {
       throw new Error('No more mock responses configured');
     }
-    lastMockRequest = { url, options };
     const response = mockFetchResponses[mockFetchIndex++];
     return response;
   };
@@ -747,7 +748,7 @@ async function runIntegrationTest() {
 
     // Step 8: Request production certificate - mock ZATCA response
     console.log('\n7. Requesting production certificate (mocking ZATCA)...');
-    if (testEnvironment === 'sandbox') {
+    if (sandboxMismatch) {
       const unrelatedKey = crypto.generateKeyPairSync('ec', { namedCurve: 'secp256k1' }).privateKey;
       const unrelatedPem = unrelatedKey.export({ type: 'sec1', format: 'pem' });
       const company = JSON.parse(db.prepare("SELECT value FROM settings WHERE key='company'").get().value);
@@ -763,7 +764,17 @@ async function runIntegrationTest() {
       assert.equal(after.data.details.productionCsid, null);
       assert.equal((await complianceSecretStore.load()).production_credential, undefined);
       assert.ok(db.prepare("SELECT value FROM compliance_state WHERE key='csr_pem'").get()?.value);
-      console.log('✓ Sandbox mismatch is rejected, persisted in Step 9, and leaves the CSR intact');
+      setupMockFetch([]);
+      try {
+        const retried = await postJson(`${baseUrl}/api/compliance/production/request`, {});
+        assert.equal(retried.status, 409);
+        assert.equal(retried.data.error, rejected.data.error);
+        assert.equal(lastMockRequest, undefined);
+      } finally {
+        restoreFetch();
+      }
+      console.log('✓ Sandbox mismatch is rejected, persisted in Step 9, and cannot trigger a duplicate request');
+      return;
     }
     setupMockFetch([createProductionCertificateResponse(testCertPem, 67890)]);
 
