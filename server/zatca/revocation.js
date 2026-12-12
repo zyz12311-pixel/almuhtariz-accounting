@@ -59,7 +59,7 @@ export async function certificateRevocationEvidence(certificatePem, environment,
       } catch { /* Keep the state unknown when the local evidence is unreadable. */ }
     }
     const pin = process.env[`${prefix}_ONLINE_ISSUER_SHA256`];
-    if (online && pin) {
+    if (online && (environment === 'production' || pin)) {
       const { onlineCrlEvidence } = await import('./online-revocation.js');
       const result = await onlineCrlEvidence(leaf, environment, pin);
       if (result) return result;

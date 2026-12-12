@@ -106,8 +106,15 @@ export function renderCertificateDiagnostics(container, api, runButton) {
   };
   get('folder').onclick = async event => {
     if (!event.isTrusted || !report) return;
-    try { await api('local-diagnostics/zatca/folder', { method: 'POST', body: { id: report.id } }); }
+    const button = get('folder');
+    button.disabled = true;
+    progress.textContent = 'جارٍ فتح مجلد النتائج…';
+    try {
+      await api('local-diagnostics/zatca/folder', { method: 'POST', body: { id: report.id } });
+      progress.textContent = 'تم فتح مجلد النتائج.';
+    }
     catch (error) { progress.textContent = error.message; }
+    finally { button.disabled = false; }
   };
   return () => run(false, false);
 }

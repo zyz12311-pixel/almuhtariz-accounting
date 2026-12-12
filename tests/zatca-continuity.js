@@ -150,6 +150,34 @@ try {
   const online = createOnlineCrlFetcher({request});
   assert.deepEqual(await online(pki.leaf,'production',pki.pin),{state:'valid',source:'online-crl'});
   assert.equal(await online(pki.leaf,'production','0'.repeat(64)),null);
+  const automatic = createOnlineCrlFetcher({ request, loadAnchors: () => [pki.root] });
+  assert.deepEqual(await automatic(pki.leaf, 'production'), { state: 'valid', source: 'online-crl' });
+  assert.equal(await automatic(pki.leaf, 'simulation'), null);
+  const untrustedRequests = [];
+  const untrusted = createOnlineCrlFetcher({
+    loadAnchors: () => [pki.otherCa],
+    request: async (_uri, { kind }) => {
+      untrustedRequests.push(kind);
+      return { items: [pki.ca.raw, pki.root.raw] };
+    },
+  });
+  assert.equal(await untrusted(pki.leaf, 'production'), null);
+  assert.ok(untrustedRequests.length > 0 && untrustedRequests.every(kind => kind === 'issuer'));
+  const forged = createOnlineCrlFetcher({ loadAnchors: () => [pki.root],
+    request: async (_uri, { kind }) => ({ items: [kind === 'issuer' ? pki.ca.raw : pki.makeCrl({ wrongSignature: true })] }),
+  });
+  assert.equal(await forged(pki.leaf, 'production'), null);
+  let now = Date.now();
+  let onlineAvailable = true;
+  const intermittent = createOnlineCrlFetcher({ loadAnchors: () => [pki.root], clock: () => now,
+    request: async (...args) => onlineAvailable ? request(...args) : null,
+  });
+  assert.equal((await intermittent(pki.leaf, 'production')).state, 'valid');
+  onlineAvailable = false;
+  now += 6 * 60 * 1000;
+  assert.equal((await intermittent(pki.leaf, 'production')).state, 'valid');
+  now += 7 * 86400000;
+  assert.equal(await intermittent(pki.leaf, 'production'), null);
   const stale = createOnlineCrlFetcher({request:async (_uri,{kind}) => ({items:[kind==='issuer'?pki.ca.raw:pki.makeCrl({expired:true})]})});
   assert.equal(await stale(pki.leaf,'production',pki.pin),null);
   const revoked = createOnlineCrlFetcher({request:async (_uri,{kind}) => ({items:[kind==='issuer'?pki.ca.raw:pki.makeCrl({revoked:true})]})});

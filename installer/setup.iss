@@ -58,7 +58,12 @@ var
   ExitCode: Integer;
   Parameters: String;
 begin
-  if (Step <> ssPostInstall) or (SdkArchive = '') then exit;
+  if Step <> ssPostInstall then exit;
+  if not Exec(ExpandConstant('{app}\runtime\node.exe'),
+    '"' + ExpandConstant('{app}\tools\retire-runtime-files.js') + '"',
+    ExpandConstant('{app}'), SW_HIDE, ewWaitUntilTerminated, ExitCode) or (ExitCode <> 0) then
+    RaiseException('Could not retire obsolete runtime files. The existing accounting data and credentials were preserved.');
+  if SdkArchive = '' then exit;
   Parameters := '-NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "' +
     ExpandConstant('{app}\installer\provision-official-sdk.ps1') + '" -Archive "' + SdkArchive +
     '" -InstallRoot "' + ExpandConstant('{app}') + '"';
