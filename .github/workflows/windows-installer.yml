@@ -73,6 +73,13 @@ jobs:
           if (Get-ChildItem $stage -Recurse -File -Include '*.pfx','*.p12','*.db','*.key','credentials*.json','csid*.json','zatca-einvoicing-sdk-*.jar') { throw 'Unexpected sensitive or SDK file in package' }
           node tools/retire-runtime-files.js --write-inventory $stage.FullName
           if ($LASTEXITCODE -ne 0) { throw 'Runtime inventory creation failed' }
+      - name: Test native Windows ZATCA certificate verification
+        shell: pwsh
+        run: |
+          $env:ZATCA_JAVA = "$env:JAVA_HOME/bin/java.exe"
+          $env:ZATCA_XMLSEC_HELPER_DIR = (Resolve-Path 'server/zatca/java/build').Path
+          $env:ZATCA_XMLSEC_CLASSPATH = (Get-ChildItem tools/zatca-lib -Filter '*.jar' -File).FullName -join ';'
+          node --no-warnings tests/zatca-windows-chain.js
       - name: Generate acceptance evidence for the installer
         shell: pwsh
         run: |
