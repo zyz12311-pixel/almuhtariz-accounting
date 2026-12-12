@@ -53,8 +53,12 @@ export async function certificateRevocationEvidence(certificatePem, environment,
         if (await fileIsMissing(crl)) code = 'crl-missing';
         else if (await fileIsMissing(issuer)) code = 'issuer-missing';
         else {
-          const state = await runCrlVerifier(issuer, crl, { leaf });
-          if (['valid','revoked','expired'].includes(state)) return { state, source: 'local-crl' };
+          const [state, expires] = (await runCrlVerifier(issuer, crl, { leaf, inspection: '--evidence' })).split(/\r?\n/);
+          if (state === 'valid') {
+            const validUntil = expires ? Date.parse(expires) : undefined;
+            return { state, source: 'local-crl', validUntil };
+          }
+          if (['revoked','expired'].includes(state)) return { state, source: 'local-crl' };
         }
       } catch { /* Keep the state unknown when the local evidence is unreadable. */ }
     }

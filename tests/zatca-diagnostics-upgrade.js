@@ -48,7 +48,7 @@ if(revocationUpgrade || diagnosticGating)globalThis.fetch=(url,options)=>{
   assert.equal(new URL(url).hostname,'127.0.0.1','External test traffic must use an explicit mock');
   return originalFetch(url,options);
 };
-if (diagnosticGating) {
+if (diagnosticGating || continuity) {
   dns.lookup = (host, ...args) => {
     if (['localhost', '127.0.0.1', '::1'].includes(host)) return originalLookup(host, ...args);
     distributionLookups.push(host);
@@ -125,6 +125,8 @@ async function checkInstalledContinuity(owner) {
   assert.equal(first.status,200,JSON.stringify(first.data));
   assert.equal(first.data.state,'draft',JSON.stringify(first.data));
   assert.equal(first.data.code,'crl-missing');
+  assert.equal(app.db.prepare('SELECT number FROM invoices WHERE id=?').get(first.data.id).number, null);
+  assert.equal(app.db.prepare('SELECT 1 FROM regulatory_queue WHERE invoice_id=?').get(first.data.id), undefined);
   const replay = await app.call('POST','/api/pos/sales',body,owner);
   assert.equal(replay.data.id,first.data.id);
   assert.equal(replay.data.state,'draft');
@@ -133,8 +135,6 @@ async function checkInstalledContinuity(owner) {
   assert.match(html,/مسودة غير صادرة/);
   assert.doesNotMatch(html,/onclick="print\(\)"|id="qr"/);
   console.log('PASS: installed production POS keeps one immutable draft on replay without a fiscal receipt or accounting entry when both CRL files are absent.');
-
-  await checkStandardClearance(owner);
 }
 
 function standardClearanceRequest() {
@@ -456,11 +456,14 @@ try {
   assert.equal(await isKeyExportable(keyName), false);
   console.log('PASS: updated linked production fixture retains step 10, signed acceptance, DPAPI bytes, certificate, CSR, non-exportable KSP and every DB table after success and failure');
   if(revocationUpgrade)await checkRevocationUpgrade(owner,pki);
-  else if(continuity)await checkInstalledContinuity(owner);
+  else if(continuity || diagnosticGating){
+    await checkInstalledContinuity(owner);
+    if(continuity)await checkStandardClearance(owner);
+  }
 } finally {
   await stop();
   globalThis.fetch=originalFetch;
-  if (diagnosticGating) {
+  if (diagnosticGating || continuity) {
     dns.lookup = originalLookup;
     syncBuiltinESMExports();
   }

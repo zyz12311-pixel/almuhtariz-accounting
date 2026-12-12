@@ -36,7 +36,7 @@ export function createOnlineCrlFetcher({
     const key = `${environment}:${leaf.fingerprint256}:${pin}`;
     const previous = cache.get(key);
     const current = proof => proof?.issued <= clock() && proof.until > clock();
-    const evidence = proof => current(proof) ? { state: proof.state, source: 'online-crl' } : null;
+    const evidence = proof => current(proof) ? { state: proof.state, source: 'online-crl', validUntil: proof.until } : null;
     if (previous?.pending) {
       return evidence(await previous.pending);
     }

@@ -10,7 +10,7 @@ import { claimComplianceWork, createInvoice, getInvoice, legacyCrlBlock, missing
 import { createComplianceIssuance } from '../server/zatca/issuance.js';
 import { createOnlineCrlFetcher } from '../server/zatca/online-revocation.js';
 import { certificateRevocationEvidence } from '../server/zatca/revocation.js';
-import { archivedSigningCertificate } from '../server/zatca/runtime-sdk.js';
+import { archivedSigningCertificate, prepareOperatingStamp } from '../server/zatca/runtime-sdk.js';
 import { renderInvoice } from '../server/render.js';
 import { invoiceIssued, pendingInvoiceMessage } from '../web/invoice-outcome.js';
 import { diagnosticPki } from './fixtures/zatca-diagnostic-pki.js';
@@ -20,6 +20,8 @@ const db = openDb(path.join(root, 'continuity.db'));
 const company = { name_ar:'منشأة اختبار الاستمرارية',vat_number:'300000000000003',cr_number:'1234567890',street:'شارع الاختبار',
   building_number:'1234',district:'حي الاختبار',city:'الرياض',postal_code:'12345',country_code:'SA' };
 const pki = diagnosticPki();
+const request = async (_uri,{kind}) => ({items:[kind==='issuer'?pki.ca.raw:pki.makeCrl()]});
+const automatic = createOnlineCrlFetcher({ request, loadAnchors: () => [pki.root] });
 const expiry = pki.leaf.validToDate.toISOString();
 const valid = {state:'valid',expiresAt:expiry};
 const missing = {state:'unknown',code:'crl-missing',expiresAt:expiry};
@@ -33,11 +35,20 @@ const queue = id => db.prepare('SELECT state,last_error FROM regulatory_queue WH
 const archived = (id,kind) => db.prepare('SELECT content,sha256 FROM invoice_documents WHERE invoice_id=? AND kind=?').get(id,kind);
 const journals = id => db.prepare("SELECT count(*) AS total FROM journal_entries WHERE source_type='invoice' AND source_id=?").get(id).total;
 const emissions = [];
-let signCount = 0, stamp = valid, reporting = authorized, clearance = authorized;
+let signCount = 0, stampChecks = 0, stamp = valid, reporting = authorized, clearance = authorized;
 let sdkFailure;
 const flow = createComplianceIssuance({
-  signer: async ({invoiceXml,invoiceHash}) => { signCount++; return {xml:withQr(invoiceXml),invoiceHash,qr}; },
-  certificateStatus: async purpose => purpose==='stamp'?stamp:purpose==='reporting'?reporting:clearance,
+  signer: async ({invoiceXml,invoiceHash,stamp: preparedStamp}) => {
+    assert.equal(typeof preparedStamp, 'function');
+    signCount++;
+    return {xml:withQr(invoiceXml),invoiceHash,qr};
+  },
+  certificateStatus: async purpose => {
+    if (purpose !== 'stamp') return purpose === 'reporting' ? reporting : clearance;
+    const prepared = await prepareOperatingStamp({ keyName: 'isolated-test-key', certificatePem: pki.leaf.toString(), environment: 'production' },
+      async () => { stampChecks++; return stamp; });
+    return { ...prepared, expiresAt: expiry };
+  },
   validateXml: async (xml,{operation}) => {
     if(operation===sdkFailure)throw new Error('توقف مدقق مسار واحد في الاختبار');
     return {passed:true,xmlSha256:hash(xml)};
@@ -55,8 +66,13 @@ try {
   const customer = partner();
   const invoice = standard => createInvoice(db,1,{draft:true,...(standard?{invoice_kind:'standard',party_id:customer,supply_date:nowRiyadh().date}:{}),
     lines:[{description:'خدمة اختبار',qty:1,unit_price:'100.00',vat_rate:15}]});
+  stamp = await automatic(pki.leaf, 'production');
+  assert.equal(stamp?.state, 'valid');
+  assert.equal(stamp.source, 'online-crl');
+  assert.ok(stamp.validUntil > Date.now());
   const first = invoice(false);
   assert.equal((await flow.issue(db,first)).state,'issued');
+  assert.equal(stampChecks, 1);
   const firstDocument = archived(first,'signed_xml');
   const firstIdentity = getInvoice(db,first).uuid;
   db.prepare("UPDATE regulatory_queue SET state='blocked',last_error=? WHERE invoice_id=?").run(missingCrlBlock,first);
@@ -80,8 +96,8 @@ try {
   // Auth/identity failures and acceptance from an earlier attempt are never released as CRL holds.
   recordComplianceCredentialStatus(db,valid);
   assert.equal(queue(blockedStandard).state,'blocked');
-  assert.equal(resumeCrlBlockedWork(db,blockedStandard,'clearance',{allowLegacy:true}),false);
-  assert.equal(resumeCrlBlockedWork(db,first,'reporting',{allowLegacy:true}),false);
+  assert.equal(resumeCrlBlockedWork(db,blockedStandard,'clearance'),false);
+  assert.equal(resumeCrlBlockedWork(db,first,'reporting'),false);
   assert.equal(getInvoice(db,blockedStandard).uuid,prepared.uuid);
   assert.equal(getInvoice(db,blockedStandard).hash,prepared.hash);
   db.prepare("UPDATE regulatory_queue SET state='rejected' WHERE invoice_id=?").run(blockedStandard);
@@ -93,6 +109,7 @@ try {
   assert.ok(!invoiceIssued(waiting));
   assert.match(pendingInvoiceMessage(waiting),/لم يصدر/);
   assert.equal(queue(unsigned),undefined);
+  assert.equal(stampChecks, 2);
   assert.equal(journals(unsigned),0);
   assert.equal(signCount,1);
   assert.equal(getInvoice(db,unsigned).status,'draft');
@@ -133,25 +150,25 @@ try {
   prepareComplianceIssue(db,legacy);
   db.prepare("UPDATE regulatory_queue SET state='blocked',last_error=? WHERE invoice_id=?").run(legacyCrlBlock,legacy);
   clearance = authorized;
-  assert.equal((await flow.issue(db,legacy)).state,'blocked');
-  assert.equal(queue(legacy).last_error,legacyCrlBlock);
-  clearance = {...authorized,evidence:'verified'};
+  assert.equal((await flow.issue(db,legacy)).state,'issued');
+  assert.equal(journals(legacy),1);
+  assert.equal(emissions.length,3);
+  const legacyValidationFailure = invoice(true);
+  prepareComplianceIssue(db,legacyValidationFailure);
+  db.prepare("UPDATE regulatory_queue SET state='blocked',last_error=? WHERE invoice_id=?").run(legacyCrlBlock,legacyValidationFailure);
   sdkFailure = 'standard-clearance';
-  await assert.rejects(()=>flow.issue(db,legacy),/توقف مدقق/);
-  assert.equal(journals(legacy),0);
-  assert.equal(emissions.length,2);
-  assert.equal((await flow.issue(db,legacy)).state,'blocked');
+  await assert.rejects(()=>flow.issue(db,legacyValidationFailure),/توقف مدقق/);
+  assert.equal(journals(legacyValidationFailure),0);
+  assert.equal(emissions.length,3);
+  assert.equal((await flow.issue(db,legacyValidationFailure)).state,'blocked');
 
   const certNode = `<Signed xmlns:ds="http://www.w3.org/2000/09/xmldsig#"><ds:Signature><ds:KeyInfo><ds:X509Data><ds:X509Certificate>${pki.leaf.raw.toString('base64')}</ds:X509Certificate></ds:X509Data></ds:KeyInfo></ds:Signature></Signed>`;
   assert.equal(archivedSigningCertificate(certNode),pki.leaf.toString());
   assert.throws(()=>archivedSigningCertificate('<Unsigned/>'),/شهادة التوقيع/);
 
-  const request = async (_uri,{kind}) => ({items:[kind==='issuer'?pki.ca.raw:pki.makeCrl()]});
   const online = createOnlineCrlFetcher({request});
-  assert.deepEqual(await online(pki.leaf,'production',pki.pin),{state:'valid',source:'online-crl'});
+  assert.equal((await online(pki.leaf,'production',pki.pin)).state,'valid');
   assert.equal(await online(pki.leaf,'production','0'.repeat(64)),null);
-  const automatic = createOnlineCrlFetcher({ request, loadAnchors: () => [pki.root] });
-  assert.deepEqual(await automatic(pki.leaf, 'production'), { state: 'valid', source: 'online-crl' });
   assert.equal(await automatic(pki.leaf, 'simulation'), null);
   const untrustedRequests = [];
   const untrusted = createOnlineCrlFetcher({
@@ -181,7 +198,13 @@ try {
   const stale = createOnlineCrlFetcher({request:async (_uri,{kind}) => ({items:[kind==='issuer'?pki.ca.raw:pki.makeCrl({expired:true})]})});
   assert.equal(await stale(pki.leaf,'production',pki.pin),null);
   const revoked = createOnlineCrlFetcher({request:async (_uri,{kind}) => ({items:[kind==='issuer'?pki.ca.raw:pki.makeCrl({revoked:true})]})});
-  assert.deepEqual(await revoked(pki.leaf,'production',pki.pin),{state:'revoked',source:'online-crl'});
+  assert.equal((await revoked(pki.leaf,'production',pki.pin)).state,'revoked');
+
+  let expiryChecks = 0;
+  const expiringStamp = await prepareOperatingStamp({ keyName: 'never-used-test-key', certificatePem: pki.leaf.toString(), environment: 'production' },
+    async () => ++expiryChecks === 1 ? { state: 'valid', validUntil: Date.now() - 1 } : { state: 'unknown' });
+  await assert.rejects(expiringStamp.stamp({invoiceXml:'<Invoice/>'}), { state: 'unknown' });
+  assert.equal(expiryChecks, 2);
 
   process.env.ZATCA_PRODUCTION_CRL = path.join(root,'absent.crl');
   process.env.ZATCA_PRODUCTION_ISSUER_CA = path.join(root,'absent.pem');
