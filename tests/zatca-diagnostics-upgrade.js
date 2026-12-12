@@ -21,9 +21,10 @@ const { ALMUHTARIZ_DIAGNOSTICS_BASELINE_ROOT: baseline, ALMUHTARIZ_DIAGNOSTICS_B
   ALMUHTARIZ_DIAGNOSTICS_SCREENSHOTS: screenshots, ALMUHTARIZ_DIAGNOSTICS_PLAYWRIGHT: playwright,
   ALMUHTARIZ_DIAGNOSTICS_BROWSER: browserPath, ALMUHTARIZ_QA_SETUP_BASELINE: setupBaseline,
   ALMUHTARIZ_QA_SETUP_CANDIDATE: setupCandidate, ALMUHTARIZ_QA_SETUP_LOGS: setupLogs,
+  ALMUHTARIZ_QA_BASELINE_VERSION: baselineVersion,
   ALMUHTARIZ_QA_CONTINUITY: continuity, ALMUHTARIZ_QA_REVOCATION_HISTORY: revocationUpgrade,
   ALMUHTARIZ_QA_DIAGNOSTIC_GATING: diagnosticGating, ALMUHTARIZ_QA_ORIGINAL_RUNTIME: originalRuntime } = process.env;
-assert.ok(process.platform === 'win32' && baseline && candidate, 'Windows build paths are required');
+assert.ok(process.platform === 'win32' && (baseline || (setupBaseline && baselineVersion)) && candidate, 'Windows build paths are required');
 assert.ok(Boolean(setupBaseline) === Boolean(setupCandidate) || (!setupBaseline && originalRuntime));
 const importFrom = (root, file) => import(pathToFileURL(path.join(root, file)).href);
 const qa = await fs.mkdtemp(path.join(os.tmpdir(), 'almuhtariz-diag-upgrade-'));
@@ -47,7 +48,7 @@ if(revocationUpgrade || diagnosticGating)globalThis.fetch=(url,options)=>{
   assert.equal(new URL(url).hostname,'127.0.0.1','External test traffic must use an explicit mock');
   return originalFetch(url,options);
 };
-if (diagnosticGating) {
+if (diagnosticGating || continuity) {
   dns.lookup = (host, ...args) => {
     if (['localhost', '127.0.0.1', '::1'].includes(host)) return originalLookup(host, ...args);
     distributionLookups.push(host);
@@ -67,9 +68,24 @@ async function installSetup(file, source, label) {
   await fs.access(path.join(installed,'Almuhtariz.exe'));
   await exec(node, ['--no-warnings',path.join(installed,verifier),'--verify-installer-bundle'], {windowsHide:true});
   const digest = root => exec(node,['--no-warnings',path.join(root,verifier),'--runtime-digest'], {windowsHide:true});
-  const [installedDigest, expectedDigest] = await Promise.all([digest(installed),digest(source)]);
-  assert.equal(installedDigest.stdout.trim(),expectedDigest.stdout.trim());
+  if (source) {
+    const [installedDigest, expectedDigest] = await Promise.all([digest(installed),digest(source)]);
+    assert.equal(installedDigest.stdout.trim(),expectedDigest.stdout.trim());
+  }
   console.log(`PASS: actual Setup.exe (${label}) installed the expected signed Windows runtime.`);
+}
+
+async function snapshotBaselineRuntime() {
+  // Node caches the imported modules by URL. Keep the old code at a separate path so
+  // the in-place install can be tested in the same process with a fresh module graph.
+  const root = path.join(qa, 'baseline-runtime');
+  for (const name of ['server', 'web', 'acceptance-evidence', 'package.json']) {
+    await fs.cp(path.join(installed, name), path.join(root, name), { recursive: true });
+  }
+  for (const name of ['node_modules', 'runtime', 'tools']) {
+    await fs.symlink(path.join(installed, name), path.join(root, name), 'junction');
+  }
+  return root;
 }
 
 async function start(root, { dbFile = database, credentials = credentialsPath, environment = 'production' } = {}) {
@@ -109,6 +125,8 @@ async function checkInstalledContinuity(owner) {
   assert.equal(first.status,200,JSON.stringify(first.data));
   assert.equal(first.data.state,'draft',JSON.stringify(first.data));
   assert.equal(first.data.code,'crl-missing');
+  assert.equal(app.db.prepare('SELECT number FROM invoices WHERE id=?').get(first.data.id).number, null);
+  assert.equal(app.db.prepare('SELECT 1 FROM regulatory_queue WHERE invoice_id=?').get(first.data.id), undefined);
   const replay = await app.call('POST','/api/pos/sales',body,owner);
   assert.equal(replay.data.id,first.data.id);
   assert.equal(replay.data.state,'draft');
@@ -117,8 +135,6 @@ async function checkInstalledContinuity(owner) {
   assert.match(html,/مسودة غير صادرة/);
   assert.doesNotMatch(html,/onclick="print\(\)"|id="qr"/);
   console.log('PASS: installed production POS keeps one immutable draft on replay without a fiscal receipt or accounting entry when both CRL files are absent.');
-
-  await checkStandardClearance(owner);
 }
 
 function standardClearanceRequest() {
@@ -273,8 +289,14 @@ async function checkUnlinkedDiagnostics(root) {
 try {
   delete process.env.ZATCA_ACCEPTANCE_EVIDENCE;
   delete process.env.ZATCA_ACCEPTANCE_PUBLIC_KEY;
-  if(setupBaseline)await installSetup(setupBaseline,baseline,'before');
-  const baselineRuntime = diagnosticGating ? originalRuntime || (setupBaseline ? installed : baseline) : baseline;
+  if (setupBaseline) await installSetup(setupBaseline, baseline, 'before');
+  if (baselineVersion) {
+    const readVersion = async root => JSON.parse(await fs.readFile(path.join(root, 'package.json'), 'utf8')).version;
+    assert.equal(await readVersion(installed), baselineVersion);
+    assert.notEqual(await readVersion(candidate), baselineVersion);
+  }
+  const baselineRuntime = originalRuntime && diagnosticGating ? originalRuntime :
+    setupBaseline ? await snapshotBaselineRuntime() : baseline;
   await generateKey(keyName, { production: true });
   const key = await getKeyMetadata(keyName);
   const pki = diagnosticPki({ publicKey: createPublicKey(key.publicKeyPem) });
@@ -287,7 +309,7 @@ try {
   app = await start(baselineRuntime);
   const setup = await app.call('POST', '/api/setup', { username: 'owner', password: 'isolated-password123', company_name: 'منشأة اختبار الترقية', activity: 'trade' });
   assert.equal(setup.status, 200);
-  if (diagnosticGating && baselineRuntime !== candidate) {
+  if (diagnosticGating && baselineRuntime !== candidate && !baselineVersion) {
     await probeDiagnosticLaunch({ base: app.base, playwright, browserPath, legacy: true, checkReportCount });
   }
   const linkedOwner = (await app.call('POST', '/api/login', { username: 'owner', password: 'isolated-password123' })).cookie;
@@ -321,6 +343,7 @@ try {
   const before = (await app.call('GET', flow, null, linkedOwner)).data;
   assert.equal(before.step, 10, JSON.stringify(before.errors));
   assert.equal(before.stepStatus, 'completed', JSON.stringify(before.errors));
+  if (baselineVersion || includeSimplified) assert.deepEqual(before.details.acceptance, { total: 16, passed: 16, pending: 0, failed: 0 });
   const credentialHash = hasher(await fs.readFile(credentialsPath));
   if(revocationUpgrade){
     await testCrl(pki,true);
@@ -334,12 +357,41 @@ try {
   }
   await stop();
 
+  const staleFiles = ['server/zatca/production-readiness.js', 'web/legacy-runtime/obsolete.js'];
+  const sdkSentinel = path.join(installed, 'runtime', 'zatca-sdk', 'sdk-upgrade-fixture.txt');
+  let preInstallDatabaseHash;
+  if (baselineVersion) {
+    preInstallDatabaseHash = hasher(await fs.readFile(database));
+    await fs.mkdir(path.dirname(sdkSentinel), { recursive: true });
+    await fs.writeFile(sdkSentinel, 'Existing SDK fixture\n', { flag: 'wx' });
+    for (const relative of staleFiles) {
+      const file = path.join(installed, relative);
+      await fs.mkdir(path.dirname(file), { recursive: true });
+      await fs.writeFile(file, '// Obsolete runtime fixture\n', { flag: 'wx' });
+    }
+    const verifier = path.join(installed, 'tools', 'seal-acceptance-evidence.js');
+    await assert.rejects(exec(path.join(installed, 'runtime', 'node.exe'), [verifier, '--verify-installer-bundle'], { windowsHide: true }),
+      /Installed acceptance evidence is incomplete or invalid/);
+  }
   if(setupCandidate)await installSetup(setupCandidate,candidate,'after');
+  if (baselineVersion) {
+    const backup = (await fs.readdir(installed)).filter(name => name.startsWith('legacy-runtime-backup-'));
+    assert.equal(backup.length, 1);
+    for (const relative of staleFiles) {
+      await assert.rejects(fs.access(path.join(installed, relative)), { code: 'ENOENT' });
+      assert.equal(await fs.readFile(path.join(installed, backup[0], relative), 'utf8'), '// Obsolete runtime fixture\n');
+    }
+    assert.equal(hasher(await fs.readFile(database)), preInstallDatabaseHash);
+    assert.equal(hasher(await fs.readFile(credentialsPath)), credentialHash);
+    assert.equal(await fs.readFile(sdkSentinel, 'utf8'), 'Existing SDK fixture\n');
+    console.log('PASS: the previous installer upgraded in place, retired obsolete files and preserved the database and DPAPI bytes.');
+  }
   const runtime = setupCandidate ? installed : candidate;
   if (diagnosticGating) await checkUnlinkedDiagnostics(runtime);
   app = await start(runtime);
   const { owner, accountant } = await ownerCookies(app);
   const proposed = (await app.call('GET', flow, null, owner)).data;
+  if (baselineVersion || includeSimplified) assert.deepEqual(proposed.details.acceptance, before.details.acceptance);
   assert.deepEqual([proposed.step, proposed.stepStatus, proposed.mode, proposed.details.csr, proposed.details.key],
     [before.step, before.stepStatus, before.mode, before.details.csr, before.details.key]);
   if (diagnosticGating) {
@@ -404,11 +456,14 @@ try {
   assert.equal(await isKeyExportable(keyName), false);
   console.log('PASS: updated linked production fixture retains step 10, signed acceptance, DPAPI bytes, certificate, CSR, non-exportable KSP and every DB table after success and failure');
   if(revocationUpgrade)await checkRevocationUpgrade(owner,pki);
-  else if(continuity)await checkInstalledContinuity(owner);
+  else if(continuity || diagnosticGating){
+    await checkInstalledContinuity(owner);
+    if(continuity)await checkStandardClearance(owner);
+  }
 } finally {
   await stop();
   globalThis.fetch=originalFetch;
-  if (diagnosticGating) {
+  if (diagnosticGating || continuity) {
     dns.lookup = originalLookup;
     syncBuiltinESMExports();
   }

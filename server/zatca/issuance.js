@@ -25,9 +25,6 @@ class CredentialError extends Error {
     this.code = code;
   }
 }
-// Older rows did not distinguish a missing list from an unusable one. Require fresh positive
-// evidence to release those rows, even when the list is now absent.
-const legacyEvidence = authorization => authorization.evidence==='verified'||['valid','expiring'].includes(authorization.state);
 const definitiveCredentialFailure = error => error instanceof CredentialError && ['revoked','expired','mismatch'].includes(error.state);
 const outcomeDetails = result => {
   const warnings=result.warnings??result.result?.validationResults?.warningMessages??[];
@@ -98,7 +95,7 @@ export function createComplianceIssuance(dependencies) {
     if(!supplied?.documentMismatch&&(purpose==='stamp'||state==='revoked'||state==='expired'||state==='mismatch')){
       recordComplianceCredentialStatus(db,{state:state==='authorized'?'unknown':state,expiresAt,message,scope:supplied?.scope});
     }
-    if(['valid','expiring'].includes(state)||(purpose!=='stamp'&&state==='authorized'))return {state,expiresAt,message,evidence:supplied?.evidence};
+    if(['valid','expiring'].includes(state)||(purpose!=='stamp'&&state==='authorized'))return {stamp:supplied?.stamp};
     const reason=state==='revoked'?'الشهادة ملغاة أو موقوفة محليًا؛ أوقف استخدام الاعتماد':state==='expired'?'الشهادة منتهية؛ جددها قبل الإرسال':message||'حالة الشهادة غير مؤكدة؛ تعذر استخدام الاعتماد';
     throw new CredentialError(state,reason,supplied?.code);
   }
@@ -147,10 +144,12 @@ export function createComplianceIssuance(dependencies) {
     const retryableBlock=queued?.state==='blocked'&&[legacyCrlBlock,missingCrlBlock].includes(queued.last_error);
     if((queued?.state==='blocked'&&!retryableBlock)||queued?.state==='rejected')return{id:Number(invoiceId),state:queued.state,reason:queued.last_error||'',replayed:true};
     if(queued?.state==='retry'&&queued.next_attempt_at&&Date.parse(queued.next_attempt_at)>Date.now())return{id:Number(invoiceId),state:'retry',retryAt:queued.next_attempt_at,replayed:true};
+    // Prepare the stamp before allocating the invoice number and reserving its place in the chain.
+    let stamp;
     if(!acceptedClearance&&(!signedDocument||retryableBlock)){
       try {
-        const authorization=await checkCredential(db,purpose,current);
-        if(retryableBlock&&!resumeCrlBlockedWork(db,invoiceId,queued.operation,{allowLegacy:legacyEvidence(authorization)})){
+        ({ stamp } = await checkCredential(db,purpose,current));
+        if(retryableBlock&&!resumeCrlBlockedWork(db,invoiceId,queued.operation)){
           return {id:Number(invoiceId),state:'blocked',reason:queued.last_error,replayed:true};
         }
       } catch(error) {
@@ -185,19 +184,17 @@ export function createComplianceIssuance(dependencies) {
     if (prepared.operation === 'reporting') {
       let signed;
       try {
-        await checkCredential(db,'stamp',claimed.invoice);
-        signed = await signer({ invoiceXml: claimed.candidate.content, invoice: prepared.invoice, invoiceHash: prepared.hash, uuid: prepared.uuid });
+        signed = await signer({ invoiceXml: claimed.candidate.content, invoice: prepared.invoice, invoiceHash: prepared.hash, uuid: prepared.uuid, stamp });
         if (!signed || typeof signed.xml !== 'string' || !signed.xml || signed.invoiceHash !== prepared.hash || typeof signed.qr !== 'string' || !signed.qr) {
           throw new Error('نتيجة التوقيع لا تطابق بصمة المرشح أو لا تتضمن QR');
         }
         assertValidation(signed.xml, await validateXml(signed.xml, { operation: 'simplified-reporting', expectedPih: claimed.invoice.pih }));
         if (extractZatcaQr(signed.xml) !== signed.qr) throw new Error('رمز QR لا يطابق XML الموقع النهائي');
       } catch (error) {
-        const noEvidence=error.state==='unknown'||error.code==='revocation-unknown'||error.code==='crl-missing';
+        const noEvidence=error.state==='unknown'||['revocation-unknown','crl-missing','issuer-missing'].includes(error.code);
         if (db.prepare("SELECT state FROM regulatory_queue WHERE invoice_id=?").get(invoiceId)?.state === 'sending') {
-          const blocked=error.code==='crl-missing';
-          const reason=blocked?missingCrlBlock:definitiveCredentialFailure(error)?`credential:${error.state}: ${error.message}`:error.message;
-          releaseComplianceWork(db,invoiceId,{state:noEvidence&&!blocked?'retry':'blocked',reason});
+          const reason=definitiveCredentialFailure(error)?`credential:${error.state}: ${error.message}`:error.message;
+          releaseComplianceWork(db,invoiceId,{state:noEvidence?'retry':'blocked',reason});
         }
         if(noEvidence)return{id:Number(invoiceId),state:'draft',reason:missingStampEvidence,code:error.code||'revocation-unknown'};
         throw error;
@@ -293,9 +290,9 @@ export function createComplianceIssuance(dependencies) {
         ? '\u062a\u062c\u0627\u0648\u0632\u062a \u0627\u0644\u0641\u0627\u062a\u0648\u0631\u0629 \u0645\u0647\u0644\u0629 \u0627\u0644\u0625\u0628\u0644\u0627\u063a (24 \u0633\u0627\u0639\u0629)\u061b \u0631\u0627\u062c\u0639 \u0625\u062e\u0637\u0627\u0631 \u0627\u0644\u062a\u0639\u0637\u0644 \u0644\u062f\u0649 \u0627\u0644\u0647\u064a\u0626\u0629.'
         : null;
       try {
-        const authorization=await checkCredential(db,'reporting',invoice);
+        await checkCredential(db,'reporting',invoice);
         const queued=db.prepare('SELECT state,last_error FROM regulatory_queue WHERE invoice_id=?').get(invoiceId);
-        if(queued?.state==='blocked'&&!resumeCrlBlockedWork(db,invoiceId,'reporting',{allowLegacy:legacyEvidence(authorization)}))continue;
+        if(queued?.state==='blocked'&&!resumeCrlBlockedWork(db,invoiceId,'reporting'))continue;
         const claimed = claimComplianceWork(db, invoiceId, 'reporting');
         const signed = db.prepare("SELECT content,sha256 FROM invoice_documents WHERE invoice_id=? AND kind='signed_xml'").get(invoiceId);
         if (!signed || xmlDigest(signed.content) !== signed.sha256) {

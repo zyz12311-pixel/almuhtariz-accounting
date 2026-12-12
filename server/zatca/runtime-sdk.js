@@ -132,7 +132,10 @@ export async function signWithOfficialSdk({ invoiceXml, privateKeyPem, certifica
     return signWithKsp({ invoiceXml, keyName, certificatePem, environment, certificateScope, expectedPih });
   }
   if (certificateScope !== 'compliance') await requireCertificateRevocationEvidence(certificatePem, environment);
-  
+  return signWithSoftwareKey({ invoiceXml, privateKeyPem, certificatePem });
+}
+
+async function signWithSoftwareKey({ invoiceXml, privateKeyPem, certificatePem }) {
   // Fallback to SDK with private key (requires private key export)
   const runtime = await getOfficialSdkRuntime();
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'almuhtariz-sdk-sign-'));
@@ -173,7 +176,35 @@ export async function signWithOfficialSdk({ invoiceXml, privateKeyPem, certifica
 export async function signWithKsp({ invoiceXml, keyName, certificatePem, environment, certificateScope = 'operating', expectedPih }) {
   if (!keyName) throw new TypeError('معرف المفتاح في الوحدة الأمنية مطلوب');
   if (certificateScope !== 'compliance') await requireCertificateRevocationEvidence(certificatePem, environment);
-  
+  return signWithKspKey({ invoiceXml, keyName, certificatePem, expectedPih });
+}
+
+export async function prepareOperatingStamp({ keyName, privateKeyPem, certificatePem, environment }, verifyStatus) {
+  const proof = await verifyStatus();
+  if (proof.state !== 'valid') return proof;
+  const guarded = sign => async invoice => {
+    // Windows checks freshness at verification time without exposing an evidence expiry.
+    if (proof.source === 'windows-chain' || proof.validUntil <= Date.now()) {
+      const fresh = await verifyStatus();
+      if (fresh.state !== 'valid' || fresh.validUntil <= Date.now()) {
+        const message = fresh.state === 'revoked' ? 'الشهادة ملغاة وفق دليل تحقق محفوظ' :
+          fresh.state === 'expired' ? 'الشهادة منتهية الصلاحية' : 'تعذر إثبات حالة الشهادة قبل الختم الإلكتروني.';
+        const state = ['revoked', 'expired'].includes(fresh.state) ? fresh.state : 'unknown';
+        throw Object.assign(new Error(message), { state, code: fresh.code });
+      }
+    }
+    return sign(invoice);
+  };
+  if (keyName) {
+    return { ...proof, stamp: guarded(({ invoiceXml, expectedPih }) => signWithKspKey({ invoiceXml, keyName, certificatePem, expectedPih })) };
+  }
+  if (privateKeyPem && environment !== 'production') {
+    return { ...proof, stamp: guarded(({ invoiceXml }) => signWithSoftwareKey({ invoiceXml, privateKeyPem, certificatePem })) };
+  }
+  return { state: 'unavailable', message: 'مفتاح التوقيع غير متاح' };
+}
+
+async function signWithKspKey({ invoiceXml, keyName, certificatePem, expectedPih }) {
   const certificate = new X509Certificate(certificatePem.startsWith('-----') 
     ? certificatePem 
     : Buffer.from(certificatePem, 'base64'));

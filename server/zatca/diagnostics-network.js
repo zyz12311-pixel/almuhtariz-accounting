@@ -134,6 +134,9 @@ export async function requestDiagnosticLink(uri, { kind, limit, resolve = lookup
         (url.port && url.port !== ports[url.protocol]) || (kind === 'ocsp' && url.protocol === 'ldap:')) {
       throw new DiagnosticFailure('BLOCKED_URL', 'حُجب الرابط بسبب البروتوكول أو المنفذ أو بيانات الدخول');
     }
+    if (url.protocol === 'ldap:' && !url.hostname) {
+      throw new DiagnosticFailure('LDAP_NO_HOST', 'الرابط لا يحدد خادم LDAP. يمكن لمحرك شهادات Windows محاولة التحقق باستخدام إعدادات الجهاز');
+    }
     const deadline = AbortSignal.timeout(timeout);
     const signal = parentSignal ? AbortSignal.any([deadline, parentSignal]) : deadline;
     const records = await Promise.race([addressFor(url, resolve), new Promise((_, reject) => {

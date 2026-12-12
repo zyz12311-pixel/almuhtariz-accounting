@@ -34,7 +34,16 @@ public final class CheckCrl {
       }
       byte[] der = Base64.getDecoder().decode(System.getenv("ZATCA_CRL_LEAF"));
       X509Certificate leaf = (X509Certificate) factory.generateCertificate(new ByteArrayInputStream(der));
-      System.out.println(check(leaf, issuer, crl, now));
+      String state = check(leaf, issuer, crl, now);
+      System.out.println(state);
+      if ("valid".equals(state) && args.length == 3 && "--evidence".equals(args[2])) {
+        Instant until = crl.getNextUpdate().toInstant();
+        for (Instant limit : new Instant[] { crl.getThisUpdate().toInstant().plus(MAX_AGE),
+            issuer.getNotAfter().toInstant(), leaf.getNotAfter().toInstant() }) {
+          if (limit.isBefore(until)) until = limit;
+        }
+        System.out.println(until);
+      }
     } catch (Exception e) {
       System.out.println("unknown");
     }
