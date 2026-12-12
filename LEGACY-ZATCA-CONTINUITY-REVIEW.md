@@ -50,5 +50,5 @@
 - web/compliance.js لعرض حالة التحقق وأوقاته ومصدره للمالك.
 - tests/zatca-continuity.js وzatca-diagnostics.js وzatca-transport.js وzatca-windows-chain.js وzatca-continuity-ksp.mjs لتغطية حالات الإلغاء والتجربة المعزولة.
 - tests/zatca-onboarding-http-integration.js و.github/workflows/checks.yml لتشغيل اختباري Sandbox المنفصلين في فحوص Windows.
-- .github/workflows/windows-installer.yml لتشغيل بناء المراجعة على الطلب واختبار الترقية من الأرشيف المنشور 0.10.15301.
+- .github/workflows/windows-installer.yml لتشغيل بناء المراجعة على الطلب واختبار الترقية من الأرشيف المنشور 0.10.15301، وتحديد مهلة وسجل مستقل لكل عملية تثبيت ضمن اختبار Windows.
 

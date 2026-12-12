@@ -117,17 +117,38 @@ jobs:
           if (!(Test-Path $iscc)) { choco install innosetup -y --no-progress; if ($LASTEXITCODE -ne 0) { throw 'Inno Setup installation failed' } }
           & $iscc "/DAppBuildVersion=$env:APP_VERSION" installer/setup.iss
           if ($LASTEXITCODE -ne 0) { throw 'Installer compilation failed' }
-      - shell: pwsh
+      - name: Verify installer, installed files and startup
+        shell: pwsh
+        timeout-minutes: 20
         run: |
           $target = Join-Path $env:RUNNER_TEMP 'Almuhtariz-install-test'
           $installer = "dist/Al-Muhtariz-Accounting-Setup-$env:APP_VERSION.exe"
-          $arguments = '/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART',"/DIR=$target"
+          $setupArguments = '/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART',"/DIR=`"$target`""
+          function Invoke-TestSetup($phase, $expectedExitCode, $extraArgument) {
+            $log = Join-Path $env:RUNNER_TEMP "almuhtariz-$phase.log"
+            $arguments = $setupArguments + "/LOG=`"$log`""
+            if ($extraArgument) { $arguments += $extraArgument }
+            Write-Host "Starting installer test: $phase"
+            $process = Start-Process -FilePath $installer -ArgumentList $arguments -PassThru -WindowStyle Hidden
+            try {
+              if (!$process.WaitForExit(240000)) {
+                Stop-Process -Id $process.Id -Force -ErrorAction SilentlyContinue
+                throw "Installer test timed out: $phase"
+              }
+              if ($process.ExitCode -ne $expectedExitCode) {
+                throw "Installer test $phase exited with $($process.ExitCode), expected $expectedExitCode"
+              }
+              Write-Host "Installer test $phase exited with $($process.ExitCode)"
+            } catch {
+              if (Test-Path -LiteralPath $log) { Get-Content -LiteralPath $log -Tail 30 }
+              throw
+            } finally { $process.Dispose() }
+          }
           $badArchive = Join-Path $env:RUNNER_TEMP 'bad-sdk.zip'
           Set-Content -LiteralPath $badArchive -Value 'invalid SDK'
-          $bad = Start-Process $installer -ArgumentList ($arguments + "/ZatcaSdkArchive=`"$badArchive`"") -Wait -PassThru -WindowStyle Hidden
-          if ($bad.ExitCode -ne 7 -or (Test-Path "$target/runtime/node.exe")) { throw 'Invalid SDK was not rejected before installation' }
-          $p = Start-Process $installer -ArgumentList $arguments -Wait -PassThru -WindowStyle Hidden
-          if ($p.ExitCode -ne 0) { throw "Installer exit $($p.ExitCode)" }
+          Invoke-TestSetup 'invalid-sdk' 7 "/ZatcaSdkArchive=`"$badArchive`""
+          if (Test-Path "$target/runtime/node.exe") { throw 'Invalid SDK was not rejected before installation' }
+          Invoke-TestSetup 'clean-install' 0
           if (!(Test-Path "$target/installer/provision-official-sdk.ps1")) { throw 'Missing installed SDK provisioner' }
           if (!(Test-Path "$target/installer/provision-zatca-crl.mjs") -or !(Test-Path "$target/server/zatca/java/build/CheckCrl.class")) { throw 'Missing installed CRL provisioner or verifier' }
           $sourceCompliance = (Get-FileHash -Algorithm SHA256 -LiteralPath 'web/compliance.js').Hash
@@ -137,8 +158,8 @@ jobs:
           $existingSdk = New-Item -ItemType Directory -Force "$target/runtime/zatca-sdk"
           $sentinel = Join-Path $existingSdk.FullName 'existing-sdk.txt'
           Set-Content -LiteralPath $sentinel -Value 'preserve on upgrade'
-          $upgrade = Start-Process $installer -ArgumentList $arguments -Wait -PassThru -WindowStyle Hidden
-          if ($upgrade.ExitCode -ne 0 -or (Get-Content -LiteralPath $sentinel) -ne 'preserve on upgrade') { throw 'Upgrade failed to preserve the existing SDK' }
+          Invoke-TestSetup 'reinstall-preserving-sdk' 0
+          if ((Get-Content -LiteralPath $sentinel) -ne 'preserve on upgrade') { throw 'Upgrade failed to preserve the existing SDK' }
           $pkg = Get-Content "$target/package.json" -Raw | ConvertFrom-Json
           $desktopPkg = Get-Content "$target/resources/app/package.json" -Raw | ConvertFrom-Json
           if ($pkg.version -ne $env:APP_VERSION -or $desktopPkg.version -ne $env:APP_VERSION) { throw 'Installed version mismatch' }
@@ -151,8 +172,10 @@ jobs:
           $env:ZATCA_OPENSSL = (Resolve-Path 'C:/Program Files/Git/usr/bin/openssl.exe').Path
           $env:ZATCA_QA_INSTALL_ROOT = $target
           $env:ZATCA_QA_REINSTALLER = (Resolve-Path $installer).Path
+          Write-Host 'Verifying installed CRL provisioning and reinstall'
           node --no-warnings tests/zatca-revocation.js
           if ($LASTEXITCODE -ne 0) { throw 'Installed CRL provisioning and reinstall smoke test failed' }
+          Write-Host 'Verifying recovery of installed certificate requests'
           & "$target/runtime/node.exe" --no-warnings tests/zatca-failure-injection.js
           if ($LASTEXITCODE -ne 0) { throw 'Installed certificate request closure test failed' }
           $env:PORT = '19300'
