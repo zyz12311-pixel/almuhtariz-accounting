@@ -19,7 +19,8 @@ const root = await fs.mkdtemp(path.join(os.tmpdir(), 'almuhtariz-continuity-real
 const keyName = 'Almuhtariz-Isolated-Outage-' + randomUUID();
 const dbFile = path.join(root, 'test.db');
 const scopeId = randomUUID();
-const env = 'simulation';
+const env = process.argv.includes('--production') ? 'production' : 'simulation';
+const prefix = `ZATCA_${env.toUpperCase()}`;
 const calls = [];
 let app;
 let created = false;
@@ -39,16 +40,30 @@ async function http(method, endpoint, body) {
   });
   return { status: res.status, data: await res.json(), cookie: res.headers.getSetCookie()[0]?.split(';')[0] };
 }
-process.env.ZATCA_SIMULATION_ISSUER_CA = path.join(root, 'absent-issuer.pem');
-process.env.ZATCA_SIMULATION_CRL = path.join(root, 'absent-list.crl');
-delete process.env.ZATCA_SIMULATION_ONLINE_ISSUER_SHA256;
-globalThis.fetch = () => { throw new Error('The isolated test must never use the external gateway'); };
+process.env[`${prefix}_ISSUER_CA`] = path.join(root, 'absent-issuer.pem');
+process.env[`${prefix}_CRL`] = path.join(root, 'absent-list.crl');
+delete process.env[`${prefix}_ONLINE_ISSUER_SHA256`];
+// Exercise the ordinary createApp and createTransport paths. Intercept fetch
+// before creating the app; no request may leave this test process.
+globalThis.fetch = async (url, options) => {
+  const expected = 'https://gw-fatoora.zatca.gov.sa/e-invoicing/' +
+    (env === 'production' ? 'core' : 'simulation') + '/invoices/reporting/single';
+  assert.equal(String(url), expected, 'Unexpected external request in isolated test');
+  assert.equal(options.method, 'POST');
+  const { uuid, invoiceHash, invoice } = JSON.parse(options.body);
+  calls.push({uuid,hash:invoiceHash,xml:Buffer.from(invoice,'base64').toString('utf8')});
+  return new Response(JSON.stringify(calls.length===1 ? {errorCode:'QA_OUTAGE'} :
+    {reportingStatus:'REPORTED'}),{status:calls.length===1?503:200});
+};
 try {
   await generateKey(keyName, { production: true });
   created = true;
   const key = await getKeyMetadata(keyName);
   const pki = diagnosticPki({ publicKey: createPublicKey(key.publicKeyPem), hostless: true, directIssuer: true });
   assert.equal(await isKeyExportable(keyName), false);
+  // This pin belongs only to the generated fixture. Its AIA/CDP contain hostless
+  // LDAP URLs, so the isolated production-mode test cannot contact a CRL server.
+  if (env==='production') process.env[`${prefix}_ONLINE_ISSUER_SHA256`] = pki.pin;
   const credentials = { username:'owner',password:'isolated-fixture-password' };
   const ca = pki.leaf.toString();
   const stored = { issuer_id:scopeId,key_id:keyName,public_key_pem:key.publicKeyPem,certificate_pem:ca,
@@ -68,14 +83,6 @@ try {
   } finally { initial.close(); }
   const options = {
     dbFile, licensePath:path.join(root,'license.json'), releaseEnvironment:env, complianceSecretStore:store,
-    isolatedIssuanceTest: { async submit(request) {
-      assert.equal(request.environment,env);
-      assert.equal(request.operation,'reporting');
-      assert.equal(request.officialValidation.passed,true);
-      calls.push({ uuid:request.uuid, hash:request.invoiceHash, xml:request.xml });
-      return calls.length === 1 ? {state:'retry',httpStatus:503,reason:'test outage'} :
-        {state:'accepted',httpStatus:200,result:{reportingStatus:'REPORTED'}};
-    } },
   };
   async function start() {
     app = createApp(options);
@@ -104,6 +111,7 @@ try {
     createPublicKey(key.publicKeyPem),Buffer.from(signature,'base64')));
   const audit = app.db.prepare("SELECT count(*) AS n FROM audit_events WHERE event='compliance.stamp.verification_unavailable'").get();
   assert.equal(audit.n,1);
+  assert.equal(app.db.prepare("SELECT value FROM compliance_state WHERE key='credential_status'").get().value,'verification-unavailable');
   const before = await http('POST','/api/compliance/reporting/run',{});
   assert.equal(before.data.results[0].state,'retry');
   await close();
@@ -126,10 +134,11 @@ try {
   const nextInvoice = app.db.prepare('SELECT icv,pih FROM invoices WHERE id=?').get(next.data.id);
   assert.equal(nextInvoice.icv,invoice.icv+1);
   assert.equal(nextInvoice.pih,invoice.hash);
-  console.log('PASS: isolated Simulation POS outage, full official SDK and KSP, verified XML signature, audit record, restart, POS replay and identical reporting retry; POS sale ms='
+  console.log(`PASS: ordinary ${env} POS policy, isolated gateway fetch, full official SDK and KSP, verified XML signature, audit record, restart, POS replay and identical reporting retry; POS sale ms=`
     + [elapsed,nextElapsed].join(','));
 } finally {
   await close();
+  globalThis.fetch = fetchLocal;
   try { if (created) await deleteKey(keyName); } finally {
     assert.equal(path.dirname(root),path.resolve(os.tmpdir()));
     assert.ok(path.basename(root).startsWith('almuhtariz-continuity-real-'));

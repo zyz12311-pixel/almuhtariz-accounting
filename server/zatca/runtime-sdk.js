@@ -211,6 +211,17 @@ export async function prepareOperatingStamp({ keyName, privateKeyPem, certificat
   return { state: 'unavailable', message: 'مفتاح التوقيع غير متاح' };
 }
 
+// Draft operating-policy candidate: the caller must first authenticate the active
+// enrollment, environment, scope, certificate lifetime and actual protected key.
+// A classified source outage is NOT a valid revocation proof. The guarded stamp
+// rechecks it and records the real result; invalid evidence and known revocation
+// remain blocking. Production release requires regulatory review.
+export function prepareLinkedOperatingStamp(credential, verifyStatus) {
+  return prepareOperatingStamp(credential, verifyStatus, {
+    allowVerificationUnavailable: ['production', 'simulation'].includes(credential.environment),
+  });
+}
+
 async function signWithKspKey({ invoiceXml, keyName, certificatePem, expectedPih }) {
   const certificate = new X509Certificate(certificatePem.startsWith('-----') 
     ? certificatePem 

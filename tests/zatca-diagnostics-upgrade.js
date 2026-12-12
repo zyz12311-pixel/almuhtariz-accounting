@@ -114,6 +114,9 @@ function snapshot(db) {
     .filter(({ name }) => /^[a-z_][a-z_0-9]*$/i.test(name)).map(({ name }) => [name, db.prepare(`SELECT * FROM ${name} ORDER BY rowid`).all()]));
 }
 
+// This fixture deliberately has an untrusted synthetic issuer chain. Missing files
+// do not override an indeterminate/invalid chain; a classified source outage is
+// tested separately with the ordinary operating path and isolated gateway.
 async function checkInstalledContinuity(owner) {
   process.env.ZATCA_PRODUCTION_ISSUER_CA = path.join(qa,'absent-issuer.pem');
   process.env.ZATCA_PRODUCTION_CRL = path.join(qa,'absent-current.crl');
@@ -135,7 +138,7 @@ async function checkInstalledContinuity(owner) {
   const html = await fetch(`${app.base}/api/invoices/${first.data.id}/html?profile=pos`,{headers:{cookie:owner}}).then(response=>response.text());
   assert.match(html,/مسودة غير صادرة/);
   assert.doesNotMatch(html,/onclick="print\(\)"|id="qr"/);
-  console.log('PASS: installed production POS keeps one immutable draft on replay without a fiscal receipt or accounting entry when both CRL files are absent.');
+  console.log('PASS: installed production POS keeps one immutable draft on replay for the untrusted synthetic issuer chain without a fiscal receipt or accounting entry.');
 }
 
 function standardClearanceRequest() {

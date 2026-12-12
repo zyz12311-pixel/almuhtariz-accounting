@@ -10,7 +10,7 @@ import { claimComplianceWork, createInvoice, getInvoice, legacyCrlBlock, missing
 import { createComplianceIssuance } from '../server/zatca/issuance.js';
 import { createOnlineCrlFetcher } from '../server/zatca/online-revocation.js';
 import { certificateRevocationEvidence } from '../server/zatca/revocation.js';
-import { archivedSigningCertificate, prepareOperatingStamp } from '../server/zatca/runtime-sdk.js';
+import { archivedSigningCertificate, prepareOperatingStamp, prepareLinkedOperatingStamp } from '../server/zatca/runtime-sdk.js';
 import { renderInvoice } from '../server/render.js';
 import { invoiceIssued, pendingInvoiceMessage } from '../web/invoice-outcome.js';
 import { diagnosticPki } from './fixtures/zatca-diagnostic-pki.js';
@@ -45,7 +45,7 @@ const flow = createComplianceIssuance({
   },
   certificateStatus: async purpose => {
     if (purpose !== 'stamp') return purpose === 'reporting' ? reporting : clearance;
-    const prepared = await prepareOperatingStamp({ keyName: 'isolated-test-key', certificatePem: pki.leaf.toString(), environment: 'production' },
+    const prepared = await prepareLinkedOperatingStamp({ keyName: 'isolated-test-key', certificatePem: pki.leaf.toString(), environment: 'production' },
       async () => { stampChecks++; return stamp; });
     return { ...prepared, expiresAt: expiry };
   },
@@ -245,11 +245,27 @@ try {
   const outage = {state:'verification-unavailable',code:'TIMEOUT',source:'online-crl'};
   const stampOptions = { keyName:'isolated-test-key',certificatePem:pki.leaf.toString(),environment:'production' };
   assert.equal((await prepareOperatingStamp(stampOptions,async()=>outage)).stamp,undefined);
-  for (const state of ['invalid-evidence','unknown','not-yet-valid','expired','mismatch','unavailable','revoked']) {
-    const result = await prepareOperatingStamp(stampOptions,async()=>({state}),{allowVerificationUnavailable:true});
-    assert.equal(result.state,state);
-    assert.equal(result.stamp,undefined);
+  // The ordinary linked operating path uses the same policy regardless of transport.
+  for (const environment of ['production','simulation']) {
+    const linked = {...stampOptions,environment};
+    const outageStamp = await prepareLinkedOperatingStamp(linked,async()=>outage);
+    assert.equal(outageStamp.state,'verification-unavailable');
+    assert.equal(typeof outageStamp.stamp,'function');
+    for (const state of ['invalid-evidence','unknown','not-yet-valid','expired','mismatch','unavailable','revoked']) {
+      const result = await prepareLinkedOperatingStamp(linked,async()=>({state}));
+      assert.equal(result.state,state);
+      assert.equal(result.stamp,undefined);
+      let checks = 0;
+      const guarded = await prepareLinkedOperatingStamp(linked,async()=>++checks===1?outage:{state});
+      await assert.rejects(guarded.stamp({invoiceXml:'<Invoice/>'}), {state});
+      assert.equal(checks,2);
+    }
   }
+  const noProtectedKey = await prepareLinkedOperatingStamp({ ...stampOptions, keyName: null,
+    privateKeyPem:'must-not-use-production-software-key' }, async()=>outage);
+  assert.equal(noProtectedKey.state,'unavailable');
+  assert.equal(noProtectedKey.stamp,undefined);
+  console.log('PASS: linked operating policy permits classified source outage, never unknown or invalid evidence, and rechecks before signing');
   let attempts = 0;
   const measured = createOnlineCrlFetcher({ loadAnchors: () => [pki.root], request: async () => {
     attempts++;

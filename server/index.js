@@ -64,7 +64,7 @@ import {
   isSandboxOperatingExample,
   syncSqliteFromDpapi,
 } from './zatca/onboarding.js';
-import { getOfficialSdkRuntime, checkOfficialSdkConfiguration, prepareOperatingStamp } from './zatca/runtime-sdk.js';
+import { getOfficialSdkRuntime, checkOfficialSdkConfiguration, prepareLinkedOperatingStamp } from './zatca/runtime-sdk.js';
 import { certificateRevocationEvidence } from './zatca/revocation.js';
 import { preserveLegacyRevocation, recordProvenRevocation, revocationHistory, revocationScopeKey, verifyLegacyIndependence } from './zatca/revocation-history.js';
 import { archivedSigningCertificate } from './zatca/runtime-sdk.js';
@@ -369,9 +369,9 @@ export function createApp({ dbFile, licensePath, tls, complianceIssuance = null,
         }
       }
       const verifyStatus = () => evaluateRevocation(certificate, scope, stored, enrolledAt, purpose === 'stamp');
-      const proof = purpose === 'stamp' ? await prepareOperatingStamp({
+      const proof = purpose === 'stamp' ? await prepareLinkedOperatingStamp({
         keyName: stored.key_id, privateKeyPem: stored.private_key_pem, certificatePem: certificate.toString(), environment,
-      }, verifyStatus, { allowVerificationUnavailable: Boolean(isolatedIssuanceTest) }) : await verifyStatus();
+      }, verifyStatus) : await verifyStatus();
       const stamp = proof.stamp && (async args => {
         const current = await operatingCredential();
         if (current.state !== 'authorized' ||
@@ -385,8 +385,9 @@ export function createApp({ dbFile, licensePath, tls, complianceIssuance = null,
         return proof.stamp(args);
       });
       if(purpose!=='stamp'&&['valid','verification-unavailable'].includes(proof.state))return {state:'authorized',scope,expiresAt};
-      return {...proof,stamp,scope,expiresAt,message:['unknown','verification-unavailable','invalid-evidence'].includes(proof.state)?
-        'تعذر إثبات حالة الشهادة بدليل موثوق وسارٍ':proof.message};
+      return {...proof,stamp,scope,expiresAt,message:proof.state==='verification-unavailable'?
+        'تعذر الوصول إلى مصدر معلومات الإلغاء؛ حالة الإلغاء غير مؤكدة':
+        ['unknown','invalid-evidence'].includes(proof.state)?'تعذر إثبات حالة الشهادة بدليل موثوق وسارٍ':proof.message};
     };
     complianceIssuanceInstance = createComplianceIssuance({ signer, validateXml, transport, certificateStatus });
     refreshOperatingVerification = async () => {
