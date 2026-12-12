@@ -300,13 +300,13 @@ export function recordComplianceCredentialStatus(db,{state,expiresAt=null,messag
   return {state,expiresAt:expiry||null,checkedAt,message:details};
 });}
 
-export function resumeCrlBlockedWork(db,id,operation,{allowLegacy=false}={}) { return tx(db,()=>{
+export function resumeCrlBlockedWork(db,id,operation) { return tx(db,()=>{
   const result=db.prepare(`UPDATE regulatory_queue SET state='retry',next_attempt_at=NULL,last_error='',updated_at=?
-    WHERE invoice_id=? AND operation=? AND state='blocked' AND (last_error=? OR (?=1 AND last_error=?))
+    WHERE invoice_id=? AND operation=? AND state='blocked' AND last_error IN (?,?)
     AND NOT EXISTS (SELECT 1 FROM regulatory_attempts WHERE invoice_id=? AND (response_code IS NULL OR response_code<>429 OR outcome<>'retry'))
     AND NOT EXISTS (SELECT 1 FROM clearance_response_archive WHERE invoice_id=?)
     AND NOT EXISTS (SELECT 1 FROM invoice_documents WHERE invoice_id=? AND kind='cleared_xml')`)
-    .run(new Date().toISOString(),id,operation,missingCrlBlock,allowLegacy?1:0,legacyCrlBlock,id,id,id);
+    .run(new Date().toISOString(),id,operation,missingCrlBlock,legacyCrlBlock,id,id,id);
   return Boolean(result.changes);
 });}
 

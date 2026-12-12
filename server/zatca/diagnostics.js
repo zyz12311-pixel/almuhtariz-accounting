@@ -1,14 +1,17 @@
-import { spawn } from 'node:child_process';
+import { execFile } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import fs from 'node:fs/promises';
 import path from 'node:path';
+import { promisify } from 'node:util';
 import { decodeZatcaCertificate } from './node-crypto.js';
 import { DiagnosticFailure, networkFailure, requestDiagnosticLink } from './diagnostics-network.js';
 import { assertCrlEncoding, certificateDetails, checkDiagnosticCrl, checkIssuerChain, issuerCandidates, issuerTrust, maxCertificate, maxCrl,
   normalizedFingerprint, productionCertificate, windowsAnchors } from './diagnostics-certificate.js';
 import { assertLocalPath, localSources, readBounded } from './diagnostics-local.js';
+import { verifyWindowsCertificate } from './windows-certificate.js';
 
 const scanId = /^scan-[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/;
+const exec = promisify(execFile);
 const labels = { issuer: 'شهادة المُصدر', crl: 'قائمة الإلغاء', ocsp: 'OCSP', local: 'بحث محلي', other: 'AIA', certificate: 'شهادة الإنتاج' };
 const crlReasons = {
   CRL_FORMAT: 'الملف لا يحتوي على قائمة إلغاء واحدة بصيغة DER أو PEM', CRL_ISSUER: 'اسم المُصدر في القائمة لا يطابق شهادة المُصدر المتحققة',
@@ -45,11 +48,38 @@ export async function openDiagnosticFolder(id, env = process.env) {
   const root = diagnosticRoot(env);
   await assertLocalPath(root, env);
   const directory = await resultDirectory(root, id);
-  const explorer = path.join(env.SystemRoot || 'C:\\Windows', 'explorer.exe');
-  await new Promise((resolve, reject) => {
-    const child = spawn(explorer, [directory], { detached: true, stdio: 'ignore', windowsHide: true });
-    child.once('spawn', () => { child.unref(); resolve(); });
-    child.once('error', () => reject(new DiagnosticFailure('OPEN_FOLDER', 'تعذر فتح مجلد النتائج في مستكشف Windows')));
+  if (env.ALMUHTARIZ_DESKTOP_IPC === '1' && process.connected) {
+    await openInDesktop(id);
+    return;
+  }
+  const powershell = path.join(env.SystemRoot || 'C:\\Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
+  await exec(powershell, ['-NoProfile', '-NonInteractive', '-Command',
+    "Invoke-Item -LiteralPath $env:ALMUHTARIZ_DIAGNOSTIC_DIRECTORY -ErrorAction Stop"], {
+    env: { ...env, ALMUHTARIZ_DIAGNOSTIC_DIRECTORY: directory }, timeout: 8000, windowsHide: true,
+  });
+}
+
+function openInDesktop(id) {
+  return new Promise((resolve, reject) => {
+    const requestId = randomUUID();
+    const fail = () => finish(new DiagnosticFailure('OPEN_FOLDER', 'تعذر فتح مجلد النتائج في مستكشف Windows'));
+    const finish = error => {
+      clearTimeout(timer);
+      process.off('message', onReply);
+      process.off('disconnect', fail);
+      if (error) reject(error);
+      else resolve();
+    };
+    const onReply = reply => {
+      if (reply?.type === 'diagnostic-folder-result' && reply.requestId === requestId) {
+        if (reply.opened === true) finish();
+        else fail();
+      }
+    };
+    const timer = setTimeout(fail, 8000);
+    process.on('message', onReply);
+    process.once('disconnect', fail);
+    process.send({ type: 'open-diagnostic-folder', requestId, id }, error => { if (error) fail(); });
   });
 }
 
@@ -91,7 +121,8 @@ function summary(report) {
 }
 
 export function createZatcaDiagnostics({ store, env = process.env, requestLink = requestDiagnosticLink,
-  anchors = windowsAnchors, verifyCrl = checkDiagnosticCrl, verifyChain = checkIssuerChain, now = () => new Date() } = {}) {
+  anchors = windowsAnchors, verifyCrl = checkDiagnosticCrl, verifyChain = checkIssuerChain,
+  verifyWindows = verifyWindowsCertificate, now = () => new Date() } = {}) {
   let active = false;
   return async function run(body = {}) {
     if (active) throw new DiagnosticFailure('BUSY', 'يوجد فحص تشخيص قيد التنفيذ. أعد المحاولة بعد انتهائه');
@@ -130,6 +161,18 @@ export function createZatcaDiagnostics({ store, env = process.env, requestLink =
         if (leafState) report.certificateState = leafState;
         await save('production_csid.pem', leaf.toString());
         await collect({ directory, root, env, body, manual, leaf, details, current, leafState, pin, anchors, verifyCrl, verifyChain, requestLink, report, note, save });
+        if (body.network && !pin && !leafState && report.status !== 'full') {
+          const source = 'محرك شهادات Windows';
+          const result = await verifyWindows(leaf);
+          if (result.state === 'valid' || result.state === 'revoked') {
+            const revoked = result.state === 'revoked';
+            report.certificateState = revoked ? 'ملغاة وفق تحقق Windows' : 'سارية وفق تحقق Windows وقت الفحص';
+            note('certificate', source, revoked ? 'WINDOWS_CHAIN_REVOKED' : 'WINDOWS_CHAIN_VALID', report.certificateState);
+          } else {
+            const detail = result.flags ? ` (${result.flags})` : '';
+            note('certificate', source, result.code, `تعذر إثبات حالة الشهادة بمحرك Windows${detail}`);
+          }
+        }
       } catch (error) {
         if (!(error instanceof DiagnosticFailure)) throw error;
         note('certificate', 'مخزن اعتماد الإنتاج', error.code, error.message);

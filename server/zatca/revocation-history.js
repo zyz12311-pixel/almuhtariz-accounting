@@ -2,6 +2,7 @@ import { tx } from '../db.js';
 
 const migrationKey = 'revocation_history_initialized';
 const legacyKey = 'revocation_legacy_evidence';
+const verifiedSources = new Set(['local-crl', 'online-crl', 'windows-chain']);
 const fingerprint = value => {
   const hex = typeof value === 'string' ? value.replaceAll(':', '').toLowerCase() : '';
   return /^[a-f\d]{64}$/.test(hex) ? hex : null;
@@ -55,14 +56,14 @@ export function revocationHistory(db, scope) {
 
 export function recordProvenRevocation(db, scope, source) {
   const key = revocationScopeKey(scope);
-  if (!key || !['local-crl', 'online-crl', 'legacy-fingerprint'].includes(source)) return;
+  if (!key || (source !== 'legacy-fingerprint' && !verifiedSources.has(source))) return;
   preserveLegacyRevocation(db);
   add(db, provenPrefix(scope) + key, JSON.stringify({ source, recordedAt: new Date().toISOString() }));
 }
 
 export function verifyLegacyIndependence(db, scope, { proof, validFrom, expiresAt, enrolledAt, renewedKeyAt }) {
   const key = revocationScopeKey(scope);
-  if (!key || proof?.state !== 'valid' || !['local-crl', 'online-crl'].includes(proof.source)) return false;
+  if (!key || proof?.state !== 'valid' || !verifiedSources.has(proof.source)) return false;
   preserveLegacyRevocation(db);
   const history = revocationHistory(db, scope);
   if (history.state !== 'legacy-unattributed') return history.state === 'clear';

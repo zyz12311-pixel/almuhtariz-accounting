@@ -64,7 +64,7 @@ import {
   isSandboxOperatingExample,
   syncSqliteFromDpapi,
 } from './zatca/onboarding.js';
-import { getOfficialSdkRuntime, checkOfficialSdkConfiguration, signWithKsp } from './zatca/runtime-sdk.js';
+import { getOfficialSdkRuntime, checkOfficialSdkConfiguration, prepareOperatingStamp } from './zatca/runtime-sdk.js';
 import { certificateRevocationEvidence } from './zatca/revocation.js';
 import { preserveLegacyRevocation, recordProvenRevocation, revocationHistory, revocationScopeKey, verifyLegacyIndependence } from './zatca/revocation-history.js';
 import { archivedSigningCertificate } from './zatca/runtime-sdk.js';
@@ -263,57 +263,14 @@ export function createApp({ dbFile, licensePath, tls, complianceIssuance = null,
     // Use provided compliance issuance (e.g., for testing with mock transport)
     complianceIssuanceInstance = complianceIssuance;
   } else if (complianceSecretStore && getSetting(db, 'compliance').mode !== 'development') {
-    const signPrebuiltInvoiceXml = async (db, invoiceXml, invoiceId) => {
-      const profile = issuerProfile();
-      if (!profile) throw new HttpError(409, 'أنشئ ملف وحدة الإصدار المحلي أولاً');
-      const stored = await storedCredentialState(profile.local_id);
-      if(stored.revoked)throw new HttpError(409,'الشهادة موقوفة محلياً');
-      if (!stored.issuer_matches || !stored.has_certificate || !stored.has_private_key) {
-        throw new HttpError(400, 'الشهادة والمفتاح المطابقان غير مهيأين لوحدة الإصدار المحلية');
-      }
-      const credentials = await complianceSecretStore.load();
-      const certificatePem = credentials.certificate_pem;
-      const environment = getSetting(db,'compliance').mode;
-      const scope={environment,issuerId:profile.local_id,fingerprint:new crypto.X509Certificate(certificatePem).fingerprint256};
-      const history=revocationHistory(db,scope);
-      if(history.state==='revoked')throw new HttpError(409,'الشهادة ملغاة وفق دليل تحقق محفوظ');
-      if(history.state!=='clear')throw new HttpError(409,unresolvedRevocationMessage);
-      
-      let signed;
-      if (credentials.key_id) {
-        // New KSP format
-        signed = await signWithKsp({
-          invoiceXml,
-          keyName: credentials.key_id,
-          certificatePem,
-          environment,
-        });
-      } else if (credentials.private_key_pem && getSetting(db,'compliance').mode !== 'production') {
-        // Software signing is reserved for non-production environments.
-        const { signWithOfficialSdk } = await import('./zatca/runtime-sdk.js');
-        signed = await signWithOfficialSdk({
-          invoiceXml,
-          privateKeyPem: credentials.private_key_pem,
-          certificatePem,
-          environment,
-        });
-      } else {
-        throw new HttpError(409, 'مفتاح التوقيع غير متاح');
-      }
-
-      let qr = null;
-      try { qr = extractZatcaQr(signed.xml); } catch { /* QR may not exist if not inserted yet */ }
-
-      return { invoiceId, xml: signed.xml, qr, hash: signed.invoiceHash };
-    };
-
-    const signer = async ({ invoiceXml, invoice, invoiceHash, uuid }) => {
-      const result = await signPrebuiltInvoiceXml(db, invoiceXml, invoice.id);
-      if (result.hash !== invoiceHash) {
+    const signer = async ({ invoiceXml, invoice, invoiceHash, stamp }) => {
+      const signed = await stamp({ invoiceXml, invoice });
+      if (signed.invoiceHash !== invoiceHash) {
         throw new Error('بصمة الفاتورة الموقعة لا تطابق البصمة المحجوزة');
       }
-      return { xml: result.xml, qr: result.qr, invoiceHash: result.hash, invoiceId: result.invoiceId };
+      return { xml: signed.xml, qr: extractZatcaQr(signed.xml), invoiceHash: signed.invoiceHash };
     };
+
     const validateXml = async (xml, options) => {
       const { validateWithOfficialSdk } = await import('./zatca/runtime-sdk.js');
       if (options?.operation === 'simplified-reporting') {
@@ -382,10 +339,24 @@ export function createApp({ dbFile, licensePath, tls, complianceIssuance = null,
           return {state:'unavailable',message:'تعذر الوصول إلى مفتاح التوقيع أو التحقق من سياسة حمايته',scope,expiresAt};
         }
       }
-      const proof=await evaluateRevocation(certificate,scope,stored,enrolledAt,purpose==='stamp');
-      const evidence=proof.state==='valid'?'verified':proof.code;
-      if(purpose!=='stamp'&&['valid','unknown'].includes(proof.state))return {state:'authorized',scope,expiresAt,evidence};
-      return {...proof,scope,expiresAt,evidence,message:proof.state==='unknown'?'تعذر إثبات حالة الشهادة بقائمة إلغاء موقعة وسارية':proof.message};
+      const verifyStatus = () => evaluateRevocation(certificate, scope, stored, enrolledAt, purpose === 'stamp');
+      const proof = purpose === 'stamp' ? await prepareOperatingStamp({
+        keyName: stored.key_id, privateKeyPem: stored.private_key_pem, certificatePem: certificate.toString(), environment,
+      }, verifyStatus) : await verifyStatus();
+      const stamp = proof.stamp && (async args => {
+        const current = await operatingCredential();
+        if (current.state !== 'authorized' ||
+            current.scope.environment !== scope.environment || current.scope.issuerId !== scope.issuerId ||
+            current.scope.fingerprint !== scope.fingerprint || current.stored.key_id !== stored.key_id ||
+            args.invoice.environment !== scope.environment ||
+            (args.invoice.issuer_profile_id && args.invoice.issuer_profile_id !== scope.issuerId) ||
+            revocationHistory(db, scope).state !== 'clear') {
+          throw new HttpError(409, 'تغيّر اعتماد التشغيل أثناء إصدار الفاتورة');
+        }
+        return proof.stamp(args);
+      });
+      if(purpose!=='stamp'&&['valid','unknown'].includes(proof.state))return {state:'authorized',scope,expiresAt};
+      return {...proof,stamp,scope,expiresAt,message:proof.state==='unknown'?'تعذر إثبات حالة الشهادة بدليل موثوق وسارٍ':proof.message};
     };
     complianceIssuanceInstance = createComplianceIssuance({ signer, validateXml, transport, certificateStatus });
   }

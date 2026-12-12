@@ -105,33 +105,58 @@ const sdkParsed = verifyZatcaCsr(sdkFixture, sdkConfig);
 const almuhtarizWithSdkData = createZatcaCsr({ privateKeyPem: pair.privateKey, config: sdkConfig });
 const almuhtarizParsed = verifyZatcaCsr(almuhtarizWithSdkData.csrPem, sdkConfig);
 assert.deepEqual(almuhtarizParsed.config, sdkParsed.config, 'SDK and Almuhtariz fields must match');
-function parsePemAsn1(csr) {
-  const der = Buffer.from(csr.replace(/-----BEGIN CERTIFICATE REQUEST-----|-----END CERTIFICATE REQUEST-----|\s/g, ''), 'base64');
+function parseAsn1(der) {
   const parsed = asn1js.fromBER(der);
-  assert.equal(parsed.offset, der.length);
+  assert.equal(parsed.offset, der.byteLength);
   return parsed.result;
 }
-function nodeShape(node) {
-  if (!node || !node.idBlock) return [null, null, null];
-  const children = node.valueBlock?.value;
-  return [node.idBlock.tagClass, node.idBlock.tagNumber,
-    Array.isArray(children) ? children.map(nodeShape) : null];
+function parsePemAsn1(csr) {
+  return parseAsn1(Buffer.from(csr.replace(/-----BEGIN CERTIFICATE REQUEST-----|-----END CERTIFICATE REQUEST-----|\s/g, ''), 'base64'));
 }
-assert.deepEqual(nodeShape(parsePemAsn1(almuhtarizWithSdkData.csrPem)),
-  nodeShape(parsePemAsn1(sdkFixture)), 'PKCS#10 ASN.1 structure must match the SDK');
-function templateEncoding(csr) {
-  const info = parsePemAsn1(csr).valueBlock.value[0];
+function nodeShape(node) {
+  const { tagClass, tagNumber, isConstructed } = node.idBlock;
+  // ASN1js also tries to decode primitive payloads as BER. Only the identifier
+  // tells us whether decoded children belong to the enclosing ASN.1 structure.
+  return [tagClass, tagNumber, isConstructed ? node.valueBlock.value.map(nodeShape) : null];
+}
+const bitStringWithEmbeddedBer = parseAsn1(Buffer.from('0306000403010203', 'hex'));
+const bitStringWithOpaqueBytes = parseAsn1(Buffer.from('03060004ff010203', 'hex'));
+assert.deepEqual(nodeShape(bitStringWithEmbeddedBer), nodeShape(bitStringWithOpaqueBytes),
+  'Primitive BIT STRING shape must not depend on whether its payload looks like BER');
+assert.deepEqual(nodeShape(parseAsn1(Buffer.from('23050303001122', 'hex'))),
+  [1, 3, [[1, 3, null]]], 'Constructed BIT STRING must retain its children');
+
+const generatedRequest = parsePemAsn1(almuhtarizWithSdkData.csrPem);
+const sdkRequest = parsePemAsn1(sdkFixture);
+assert.deepEqual(nodeShape(generatedRequest), nodeShape(sdkRequest), 'PKCS#10 ASN.1 structure must match the SDK');
+function extensions(request) {
+  const info = request.valueBlock.value[0];
   const attributes = info.valueBlock.value[3];
   const extensionRequest = attributes.valueBlock.value[0];
-  const extensions = extensionRequest.valueBlock.value[1].valueBlock.value[0].valueBlock.value;
-  const template = extensions.find(ext => ext.valueBlock.value[0].getValue() === '1.3.6.1.4.1.311.20.2');
-  assert.ok(template, 'Certificate template extension must exist');
-  const decoded = asn1js.fromBER(template.valueBlock.value[1].getValue());
-  assert.ok(decoded.offset > 0);
-  return decoded.result.idBlock.tagNumber;
+  return extensionRequest.valueBlock.value[1].valueBlock.value[0].valueBlock.value;
 }
-assert.equal(templateEncoding(sdkFixture), 12, 'SDK uses ASN.1 UTF8String for the template');
-assert.equal(templateEncoding(almuhtarizWithSdkData.csrPem), 12, 'Almuhtariz must use SDK UTF8String encoding');
+function extensionShapes(request) {
+  return extensions(request).map(extension => {
+    const fields = extension.valueBlock.value;
+    return [fields[0].getValue(), nodeShape(parseAsn1(fields.at(-1).getValue()))];
+  });
+}
+function signatureShape(request) {
+  const signature = request.valueBlock.value[2];
+  assert.equal(signature.valueBlock.unusedBits, 0);
+  return nodeShape(parseAsn1(signature.valueBlock.valueHexView));
+}
+assert.deepEqual(extensionShapes(generatedRequest), extensionShapes(sdkRequest),
+  'CSR extensions must retain the SDK OIDs and their encoded ASN.1 structures');
+assert.deepEqual(signatureShape(generatedRequest), signatureShape(sdkRequest),
+  'ECDSA signature must retain the SDK ASN.1 structure');
+function templateEncoding(request) {
+  const template = extensions(request).find(ext => ext.valueBlock.value[0].getValue() === '1.3.6.1.4.1.311.20.2');
+  assert.ok(template, 'Certificate template extension must exist');
+  return parseAsn1(template.valueBlock.value.at(-1).getValue()).idBlock.tagNumber;
+}
+assert.equal(templateEncoding(sdkRequest), 12, 'SDK uses ASN.1 UTF8String for the template');
+assert.equal(templateEncoding(generatedRequest), 12, 'Almuhtariz must use SDK UTF8String encoding');
 assert.throws(() => createZatcaCsr({ privateKeyPem: pair.privateKey, config: { ...sdkConfig, invoiceType: '0000' } }),
   /جميعها صفر/);
 console.log('PASS: independent official SDK R3.4.8 CSR fixture matches Almuhtariz fields, ASN.1 structure and UTF8String certificate template');
