@@ -231,7 +231,41 @@ try {
 
   process.env.ZATCA_PRODUCTION_CRL = path.join(root,'absent.crl');
   process.env.ZATCA_PRODUCTION_ISSUER_CA = path.join(root,'absent.pem');
-  assert.deepEqual(await certificateRevocationEvidence(pki.leaf,'production',{online:false}),{state:'unknown',code:'crl-missing'});
+  assert.deepEqual(await certificateRevocationEvidence(pki.leaf,'production',{online:false}),
+    {state:'verification-unavailable',code:'crl-missing',source:'local-crl'});
+  const futureCert = diagnosticPki({ now: new Date(Date.now()+30*86400000) }).leaf;
+  assert.equal((await certificateRevocationEvidence(futureCert,'production',{online:false})).state,'not-yet-valid');
+  await fs.writeFile(process.env.ZATCA_PRODUCTION_ISSUER_CA,pki.ca.toString());
+  await fs.writeFile(process.env.ZATCA_PRODUCTION_CRL,pki.makeCrl({expired:true}));
+  assert.equal((await certificateRevocationEvidence(pki.leaf,'production',{online:false})).code,'crl-expired');
+  await fs.writeFile(process.env.ZATCA_PRODUCTION_CRL,pki.makeCrl({wrongSignature:true}));
+  assert.equal((await certificateRevocationEvidence(pki.leaf,'production',{online:false})).state,'invalid-evidence');
+  await fs.writeFile(process.env.ZATCA_PRODUCTION_CRL,pki.makeCrl({revoked:true}));
+  assert.equal((await certificateRevocationEvidence(pki.leaf,'production',{online:false})).state,'revoked');
+  const outage = {state:'verification-unavailable',code:'TIMEOUT',source:'online-crl'};
+  const stampOptions = { keyName:'isolated-test-key',certificatePem:pki.leaf.toString(),environment:'production' };
+  assert.equal((await prepareOperatingStamp(stampOptions,async()=>outage)).stamp,undefined);
+  for (const state of ['invalid-evidence','unknown','not-yet-valid','expired','mismatch','unavailable','revoked']) {
+    const result = await prepareOperatingStamp(stampOptions,async()=>({state}),{allowVerificationUnavailable:true});
+    assert.equal(result.state,state);
+    assert.equal(result.stamp,undefined);
+  }
+  let attempts = 0;
+  const measured = createOnlineCrlFetcher({ loadAnchors: () => [pki.root], request: async () => {
+    attempts++;
+    throw Object.assign(new Error('DNS timed out'), {code:'DNS_TIMEOUT'});
+  } });
+  const [one,two] = await Promise.all([1,2].map(() =>
+    measured(pki.leaf,'production',undefined,{details:true,scopeKey:'production-test-issuer'})));
+  assert.equal(one.state,'verification-unavailable');
+  assert.equal(one.code,'DNS_TIMEOUT');
+  assert.deepEqual(one,two);
+  const previousAttempts = attempts;
+  assert.deepEqual(await measured(pki.leaf,'production',undefined,{details:true,scopeKey:'production-test-issuer'}),one);
+  assert.equal(attempts,previousAttempts);
+  await measured(pki.leaf,'production',undefined,{details:true,scopeKey:'another-issuer'});
+  assert.ok(attempts>previousAttempts);
+  assert.equal((await forged(pki.leaf,'production',undefined,{details:true})).state,'invalid-evidence');
   console.log('PASS: absent CRL preserves unsigned drafts, authenticated reporting and standard clearance stay independent, confirmed outcomes remain immutable, and trusted online CRL evidence is verified');
 } finally {
   db.close();

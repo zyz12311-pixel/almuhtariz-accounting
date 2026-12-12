@@ -61,8 +61,8 @@ try {
   const scenarios = [
     { label: 'current HTTP CRL', state: 'valid' },
     { label: 'revoked by HTTP CRL', state: 'revoked' },
-    { label: 'unavailable HTTP CRL', state: 'unknown' },
-    { label: 'LDAP only, no reachable evidence', state: 'unknown', ldapOnly: true },
+    { label: 'unavailable HTTP CRL', state: 'verification-unavailable' },
+    { label: 'LDAP only, no reachable evidence', state: 'verification-unavailable', ldapOnly: true },
     { label: 'LDAP only, signed CRL in Windows CA store', state: 'valid', ldapOnly: true, windowsStore: true },
   ];
 
@@ -82,7 +82,7 @@ try {
     // runner. Application code continues to invoke the original PowerShell script.
     await addTestObject('Root', pki.ca.raw);
     if (scenario.windowsStore) await addTestObject('CA', pki.makeCrl());
-    if (revocationUrl && scenario.state !== 'unknown') crls.set(pathname, pki.makeCrl({ revoked: scenario.state === 'revoked' }));
+    if (revocationUrl && scenario.state !== 'verification-unavailable') crls.set(pathname, pki.makeCrl({ revoked: scenario.state === 'revoked' }));
 
     let checks = 0;
     const check = () => {
@@ -93,7 +93,7 @@ try {
     const context = scenario.label + ': ' + JSON.stringify(result);
     assert.equal(result.state, scenario.state, context);
     if (revocationUrl) assert.ok(requests.has(pathname), context);
-    if (scenario.state === 'unknown') {
+    if (scenario.state === 'verification-unavailable') {
       assert.equal(result.stamp, undefined, context);
       assert.equal(result.code, 'WINDOWS_CHAIN_UNVERIFIED', context);
       assert.match(result.flags || '', /RevocationStatusUnknown|OfflineRevocation/, context);

@@ -11,6 +11,13 @@ export function windowsRevocationReason(message, proof) {
   return message.endsWith(detail) ? message : message + detail;
 }
 
+export function windowsEvidenceFailure(result) {
+  const flags = result.flags?.split(/,\s*/) ?? [];
+  const unavailable = flags.length > 0 &&
+    flags.every(flag => flag === 'RevocationStatusUnknown' || flag === 'OfflineRevocation');
+  return { ...result, state: unavailable ? 'verification-unavailable' : 'invalid-evidence', source: 'windows-chain' };
+}
+
 const checkChain = `
   $ErrorActionPreference = 'Stop'
   $leaf = [Security.Cryptography.X509Certificates.X509Certificate2]::new(

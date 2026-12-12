@@ -6,9 +6,32 @@ import { fileURLToPath } from 'node:url';
 import path from 'node:path';
 import { promisify } from 'node:util';
 import { certificateDetails } from './diagnostics-certificate.js';
-import { verifyWindowsCertificate, windowsRevocationReason } from './windows-certificate.js';
+import { verifyWindowsCertificate, windowsEvidenceFailure, windowsRevocationReason } from './windows-certificate.js';
 
 const run = promisify(execFile);
+const windowsChecks = new Map();
+
+async function checkWindows(leaf, scopeKey) {
+  const key = JSON.stringify([scopeKey, leaf.fingerprint256]);
+  const previous = windowsChecks.get(key);
+  if (previous && previous.until > Date.now()) return previous.result;
+  const result = verifyWindowsCertificate(leaf).then(proof => ({ ...proof, checkedAt: new Date().toISOString() }));
+  const pending = { result, until: Infinity };
+  windowsChecks.set(key, pending);
+  const proof = await result;
+  if (windowsEvidenceFailure(proof).state === 'verification-unavailable') {
+    pending.until = Date.now() + 30_000;
+    if (windowsChecks.size > 32) {
+      for (const [id, entry] of windowsChecks) {
+        if (entry !== pending && entry.until !== Infinity) windowsChecks.delete(id);
+        if (windowsChecks.size <= 32) break;
+      }
+    }
+  } else {
+    windowsChecks.delete(key);
+  }
+  return proof;
+}
 
 export function installedRevocationFiles(environment, profile = process.env.LOCALAPPDATA) {
   if (!['production', 'simulation'].includes(environment) || !profile || !path.isAbsolute(profile)) return null;
@@ -38,32 +61,37 @@ async function fileIsMissing(file) {
   catch (error) { if (error.code === 'ENOENT') return true; throw error; }
 }
 
-export async function certificateRevocationEvidence(certificatePem, environment, { online = true } = {}) {
+export async function certificateRevocationEvidence(certificatePem, environment, { online = true, scopeKey = '' } = {}) {
   if (environment !== 'production' && environment !== 'simulation') return { state: 'valid', source: 'test-environment' };
   let windowsResult;
   try {
     const leaf = certificatePem instanceof X509Certificate ? certificatePem : new X509Certificate(certificatePem);
     if (leaf.validToDate <= new Date()) return { state: 'expired' };
-    if (leaf.validFromDate > new Date()) return { state: 'unknown', code: 'certificate-not-yet-valid' };
+    if (leaf.validFromDate > new Date()) return { state: 'not-yet-valid', code: 'certificate-not-yet-valid' };
     const prefix = `ZATCA_${environment.toUpperCase()}`;
     const explicitIssuer = process.env[`${prefix}_ISSUER_CA`];
     const explicitCrl = process.env[`${prefix}_CRL`];
     const files = explicitIssuer || explicitCrl ? { issuer: explicitIssuer, crl: explicitCrl } : installedRevocationFiles(environment);
     const { issuer, crl } = files || {};
-    let code = 'revocation-unknown';
+    let failure = { state: 'verification-unavailable', code: 'crl-missing' };
+    const invalidLocal = (code) => ({ state: 'invalid-evidence', source: 'local-crl', code });
+    if (files && ((issuer && !path.isAbsolute(issuer)) || (crl && !path.isAbsolute(crl)))) {
+      failure = invalidLocal('invalid-crl-path');
+    }
     if (files && (!issuer || path.isAbsolute(issuer)) && (!crl || path.isAbsolute(crl))) {
       try {
-        if (await fileIsMissing(crl)) code = 'crl-missing';
-        else if (await fileIsMissing(issuer)) code = 'issuer-missing';
+        if (await fileIsMissing(crl)) failure = { ...failure, source: 'local-crl' };
+        else if (await fileIsMissing(issuer)) failure = { ...failure, source: 'local-crl', code: 'issuer-missing' };
         else {
           const [state, expires] = (await runCrlVerifier(issuer, crl, { leaf, inspection: '--evidence' })).split(/\r?\n/);
-          if (state === 'valid') {
-            const validUntil = expires ? Date.parse(expires) : undefined;
+          const validUntil = Date.parse(expires);
+          if (state === 'valid' && Number.isFinite(validUntil) && validUntil > Date.now()) {
             return { state, source: 'local-crl', validUntil };
           }
           if (['revoked','expired'].includes(state)) return { state, source: 'local-crl' };
+          failure = invalidLocal(state === 'stale' ? 'crl-expired' : 'invalid-local-crl');
         }
-      } catch { /* Keep the state unknown when the local evidence is unreadable. */ }
+      } catch { failure = invalidLocal('local-crl-verifier-error'); }
     }
     const pin = process.env[`${prefix}_ONLINE_ISSUER_SHA256`];
     if (online && (environment === 'production' || pin)) {
@@ -72,23 +100,32 @@ export async function certificateRevocationEvidence(certificatePem, environment,
         const { aia, cdp } = certificateDetails(leaf);
         const usesDirectoryDiscovery = [...cdp, ...aia.map(entry => entry.uri)].some(uri => /^ldap:\/\/\//i.test(uri));
         if (usesDirectoryDiscovery) {
-          windowsResult = await verifyWindowsCertificate(leaf);
+          windowsResult = await checkWindows(leaf, scopeKey);
           if (windowsResult.state !== 'unknown') return windowsResult;
         }
       }
       const { onlineCrlEvidence } = await import('./online-revocation.js');
-      const result = await onlineCrlEvidence(leaf, environment, pin);
-      if (result) return result;
-      if (useWindows) return windowsResult ?? await verifyWindowsCertificate(leaf);
+      const result = await onlineCrlEvidence(leaf, environment, pin, { details: true, scopeKey });
+      if (result?.state === 'valid' || result?.state === 'revoked') return result;
+      if (useWindows) {
+        windowsResult ??= await checkWindows(leaf, scopeKey);
+        if (windowsResult.state !== 'unknown') return windowsResult;
+        const native = windowsEvidenceFailure(windowsResult);
+        if (native.state === 'invalid-evidence') return native;
+        if (failure.state === 'invalid-evidence') return failure;
+        return result?.state === 'invalid-evidence' ? result : native;
+      }
+      return failure.state === 'invalid-evidence' ? failure : result ?? failure;
     }
-    return { state: 'unknown', code };
+    return failure;
   } catch {
-    return windowsResult ?? { state: 'unknown', code: 'revocation-unknown' };
+    return { ...windowsResult, state: 'invalid-evidence', code: windowsResult?.code || 'revocation-verifier-error' };
   }
 }
 
 export async function certificateRevocationState(certificatePem, environment) {
-  return (await certificateRevocationEvidence(certificatePem, environment)).state;
+  const { state } = await certificateRevocationEvidence(certificatePem, environment);
+  return ['valid','revoked','expired'].includes(state) ? state : 'unknown';
 }
 
 export async function requireCertificateRevocationEvidence(certificate, environment) {

@@ -179,21 +179,28 @@ export async function signWithKsp({ invoiceXml, keyName, certificatePem, environ
   return signWithKspKey({ invoiceXml, keyName, certificatePem, expectedPih });
 }
 
-export async function prepareOperatingStamp({ keyName, privateKeyPem, certificatePem, environment }, verifyStatus) {
+export async function prepareOperatingStamp({ keyName, privateKeyPem, certificatePem, environment }, verifyStatus,
+  { allowVerificationUnavailable = false } = {}) {
+  const canStamp = proof => proof.state === 'valid' ||
+    (allowVerificationUnavailable && proof.state === 'verification-unavailable');
   const proof = await verifyStatus();
-  if (proof.state !== 'valid') return proof;
+  if (!canStamp(proof)) return proof;
   const guarded = sign => async invoice => {
+    let current = proof;
     // Windows checks freshness at verification time without exposing an evidence expiry.
-    if (proof.source === 'windows-chain' || proof.validUntil <= Date.now()) {
-      const fresh = await verifyStatus();
-      if (fresh.state !== 'valid' || fresh.validUntil <= Date.now()) {
-        const message = fresh.state === 'revoked' ? 'الشهادة ملغاة وفق دليل تحقق محفوظ' :
-          fresh.state === 'expired' ? 'الشهادة منتهية الصلاحية' : 'تعذر إثبات حالة الشهادة قبل الختم الإلكتروني.';
-        const state = ['revoked', 'expired'].includes(fresh.state) ? fresh.state : 'unknown';
-        throw Object.assign(new Error(message), { state, code: fresh.code, flags: fresh.flags });
+    if (proof.state !== 'valid' || proof.source === 'windows-chain' || proof.validUntil <= Date.now()) {
+      current = await verifyStatus();
+      const expiredProof = current.state === 'valid' && current.validUntil <= Date.now();
+      if (!canStamp(current) || expiredProof) {
+        const message = current.state === 'revoked' ? 'الشهادة ملغاة وفق دليل تحقق محفوظ' :
+          current.state === 'expired' ? 'الشهادة منتهية الصلاحية' : 'تعذر إثبات حالة الشهادة قبل الختم الإلكتروني.';
+        throw Object.assign(new Error(message), {
+          state: expiredProof ? 'unknown' : current.state, code: current.code, flags: current.flags, source: current.source,
+        });
       }
     }
-    return sign(invoice);
+    const signed = await sign(invoice);
+    return current.state === 'verification-unavailable' ? { ...signed, revocationAtStamp: current } : signed;
   };
   if (keyName) {
     return { ...proof, stamp: guarded(({ invoiceXml, expectedPih }) => signWithKspKey({ invoiceXml, keyName, certificatePem, expectedPih })) };

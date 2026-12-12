@@ -10,7 +10,7 @@ permissions:
   actions: read
 jobs:
   installer:
-    if: github.event_name != 'pull_request' || github.head_ref == 'fix/compliance-lifecycle-main' || github.head_ref == 'fix/zatca-linux-key-windows-build' || github.head_ref == 'fix/zatca-locked-csr-delete' || github.head_ref == 'fix/legacy-zatca-recovery'
+    if: github.event_name != 'pull_request' || github.head_ref == 'fix/compliance-lifecycle-main' || github.head_ref == 'fix/zatca-linux-key-windows-build' || github.head_ref == 'fix/zatca-locked-csr-delete' || github.head_ref == 'fix/legacy-zatca-recovery' || github.head_ref == 'fix/legacy-zatca-issuance-continuity'
     runs-on: windows-latest
     timeout-minutes: 40
     steps:
@@ -208,6 +208,31 @@ jobs:
           $target = Join-Path $env:RUNNER_TEMP 'Almuhtariz-install-test'
           $env:ALMUHTARIZ_QA_SETUP_BASELINE = Join-Path $previous 'Al-Muhtariz-Accounting-Setup-0.10.13701.exe'
           $env:ALMUHTARIZ_QA_BASELINE_VERSION = '0.10.13701'
+          $env:ALMUHTARIZ_QA_SETUP_CANDIDATE = (Resolve-Path "dist/Al-Muhtariz-Accounting-Setup-$env:APP_VERSION.exe").Path
+          $env:ALMUHTARIZ_DIAGNOSTICS_BUILD_ROOT = $target
+          $env:ALMUHTARIZ_DIAGNOSTICS_PLAYWRIGHT = (Resolve-Path 'node_modules/playwright/index.mjs').Path
+          $env:ALMUHTARIZ_DIAGNOSTICS_BROWSER = (Resolve-Path "${env:ProgramFiles(x86)}/Microsoft/Edge/Application/msedge.exe").Path
+          $env:ALMUHTARIZ_QA_DIAGNOSTIC_GATING = '1'
+          & "$target/runtime/node.exe" --no-warnings tests/zatca-diagnostics-upgrade.js
+          exit $LASTEXITCODE
+      - name: Upgrade from Windows installer 0.10.15301
+        if: github.ref_name == 'fix/legacy-zatca-issuance-continuity' || github.head_ref == 'fix/legacy-zatca-issuance-continuity'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $archive = Join-Path $env:RUNNER_TEMP 'Almuhtariz-0.10.15301.zip'
+          $previous = Join-Path $env:RUNNER_TEMP 'Almuhtariz-0.10.15301'
+          $url = 'https://api.github.com/repos/zyz12311-pixel/almuhtariz-accounting/actions/artifacts/16640650154/zip'
+          Invoke-WebRequest -Uri $url -Headers @{ Authorization = "Bearer $env:GH_TOKEN" } -OutFile $archive
+          Remove-Item Env:GH_TOKEN
+          if ((Get-FileHash -LiteralPath $archive).Hash -ne 'bedce866c52bbd890d066169331767b8b0cb095ebe89441401f31cbff51e4657') {
+            throw 'The 0.10.15301 installer artifact did not match its published SHA-256'
+          }
+          Expand-Archive -LiteralPath $archive -DestinationPath $previous
+          $target = Join-Path $env:RUNNER_TEMP 'Almuhtariz-install-test'
+          $env:ALMUHTARIZ_QA_SETUP_BASELINE = Join-Path $previous 'Al-Muhtariz-Accounting-Setup-0.10.15301.exe'
+          $env:ALMUHTARIZ_QA_BASELINE_VERSION = '0.10.15301'
           $env:ALMUHTARIZ_QA_SETUP_CANDIDATE = (Resolve-Path "dist/Al-Muhtariz-Accounting-Setup-$env:APP_VERSION.exe").Path
           $env:ALMUHTARIZ_DIAGNOSTICS_BUILD_ROOT = $target
           $env:ALMUHTARIZ_DIAGNOSTICS_PLAYWRIGHT = (Resolve-Path 'node_modules/playwright/index.mjs').Path

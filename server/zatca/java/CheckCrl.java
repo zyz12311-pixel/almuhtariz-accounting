@@ -35,7 +35,7 @@ public final class CheckCrl {
       byte[] der = Base64.getDecoder().decode(System.getenv("ZATCA_CRL_LEAF"));
       X509Certificate leaf = (X509Certificate) factory.generateCertificate(new ByteArrayInputStream(der));
       String state = check(leaf, issuer, crl, now);
-      System.out.println(state);
+      System.out.println("stale".equals(state) && args.length != 3 ? "unknown" : state);
       if ("valid".equals(state) && args.length == 3 && "--evidence".equals(args[2])) {
         Instant until = crl.getNextUpdate().toInstant();
         for (Instant limit : new Instant[] { crl.getThisUpdate().toInstant().plus(MAX_AGE),
@@ -63,8 +63,10 @@ public final class CheckCrl {
     if (!now.isBefore(leaf.getNotAfter().toInstant())) return "expired";
     leaf.checkValidity(Date.from(now));
     if (leaf.getBasicConstraints() >= 0 || !leaf.getIssuerX500Principal().equals(issuer.getSubjectX500Principal()) ||
-        !validIssuerCrl(issuer, crl, now, true)) return "unknown";
+        !validIssuerCrl(issuer, crl, now, false)) return "unknown";
     leaf.verify(issuer.getPublicKey());
+    if (!now.isBefore(crl.getNextUpdate().toInstant()) ||
+        !now.isBefore(crl.getThisUpdate().toInstant().plus(MAX_AGE))) return "stale";
     return crl.getRevokedCertificate(leaf) == null ? "valid" : "revoked";
   }
 

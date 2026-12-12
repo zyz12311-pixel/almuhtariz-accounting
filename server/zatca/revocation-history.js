@@ -54,11 +54,13 @@ export function revocationHistory(db, scope) {
   return { state: 'legacy-unattributed', ...legacy };
 }
 
-export function recordProvenRevocation(db, scope, source) {
+export function recordProvenRevocation(db, scope, source, authorityEvidence) {
   const key = revocationScopeKey(scope);
-  if (!key || (source !== 'legacy-fingerprint' && !verifiedSources.has(source))) return;
+  if (!key || (!['legacy-fingerprint','authority-auth-response'].includes(source) && !verifiedSources.has(source))) return;
   preserveLegacyRevocation(db);
-  add(db, provenPrefix(scope) + key, JSON.stringify({ source, recordedAt: new Date().toISOString() }));
+  add(db, provenPrefix(scope) + key, JSON.stringify({
+    source, recordedAt: new Date().toISOString(), ...(source === 'authority-auth-response' && { authorityEvidence }),
+  }));
 }
 
 export function verifyLegacyIndependence(db, scope, { proof, validFrom, expiresAt, enrolledAt, renewedKeyAt }) {
