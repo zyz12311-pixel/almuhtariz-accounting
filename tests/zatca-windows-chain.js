@@ -63,6 +63,7 @@ try {
     { label: 'revoked by HTTP CRL', state: 'revoked' },
     { label: 'unavailable HTTP CRL', state: 'verification-unavailable' },
     { label: 'LDAP only, no reachable evidence', state: 'verification-unavailable', ldapOnly: true },
+    { label: 'LDAP only, issuer absent from Windows', state: 'incomplete-chain', ldapOnly: true, missingIssuer: true },
     { label: 'LDAP only, signed CRL in Windows CA store', state: 'valid', ldapOnly: true, windowsStore: true },
   ];
 
@@ -80,7 +81,7 @@ try {
 
     // Enroll the synthetic issuer through native Windows stores on the disposable
     // runner. Application code continues to invoke the original PowerShell script.
-    await addTestObject('Root', pki.ca.raw);
+    if (!scenario.missingIssuer) await addTestObject('Root', pki.ca.raw);
     if (scenario.windowsStore) await addTestObject('CA', pki.makeCrl());
     if (revocationUrl && scenario.state !== 'verification-unavailable') crls.set(pathname, pki.makeCrl({ revoked: scenario.state === 'revoked' }));
 
@@ -98,6 +99,9 @@ try {
       assert.equal(result.code, 'WINDOWS_CHAIN_UNVERIFIED', context);
       assert.match(result.flags || '', /RevocationStatusUnknown|OfflineRevocation/, context);
       assert.doesNotMatch(result.flags, /PartialChain|UntrustedRoot/, context);
+    } else if (scenario.missingIssuer) {
+      assert.equal(result.stamp, undefined, context);
+      assert.match(result.flags || '', /PartialChain/, context);
     } else {
       assert.equal(result.source, 'windows-chain', context);
       if (scenario.state === 'revoked') assert.equal(result.stamp, undefined, context);

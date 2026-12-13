@@ -8,7 +8,7 @@ import { fileURLToPath } from 'node:url';
 import { DOMParser } from '@xmldom/xmldom';
 import { parseSdkResult } from './sdk-result.js';
 import { signInvoiceXmlWithKsp } from './signature.js';
-import { requireCertificateRevocationEvidence } from './revocation.js';
+import { requireCertificateRevocationEvidence, revocationSourceUnavailable } from './revocation.js';
 
 const run = promisify(execFile);
 export function archivedSigningCertificate(xml) {
@@ -179,46 +179,58 @@ export async function signWithKsp({ invoiceXml, keyName, certificatePem, environ
   return signWithKspKey({ invoiceXml, keyName, certificatePem, expectedPih });
 }
 
+function productionIssuerMatches(certificate) {
+  return /^PRZEINVOICESCA\d+-CA$/i.test(certificate.toLegacyObject().issuer.CN ?? '');
+}
+
 export async function prepareOperatingStamp({ keyName, privateKeyPem, certificatePem, environment }, verifyStatus,
-  { allowVerificationUnavailable = false } = {}) {
-  const canStamp = proof => proof.state === 'valid' ||
-    (allowVerificationUnavailable && proof.state === 'verification-unavailable');
+  { decideProof = proof => proof } = {}) {
+  const authorized = status => ['valid', 'unverified-offline-allowed'].includes(status.state);
   const proof = await verifyStatus();
-  if (!canStamp(proof)) return proof;
+  const status = decideProof(proof);
+  if (!authorized(status)) return status;
   const guarded = sign => async invoice => {
     let current = proof;
     // Windows checks freshness at verification time without exposing an evidence expiry.
     if (proof.state !== 'valid' || proof.source === 'windows-chain' || proof.validUntil <= Date.now()) {
       current = await verifyStatus();
+      const decision = decideProof(current);
       const expiredProof = current.state === 'valid' && current.validUntil <= Date.now();
-      if (!canStamp(current) || expiredProof) {
+      if (!authorized(decision) || expiredProof) {
         const message = current.state === 'revoked' ? 'الشهادة ملغاة وفق دليل تحقق محفوظ' :
-          current.state === 'expired' ? 'الشهادة منتهية الصلاحية' : 'تعذر إثبات حالة الشهادة قبل الختم الإلكتروني.';
+          current.state === 'expired' ? 'الشهادة منتهية الصلاحية' : decision.message || 'تعذر إثبات حالة الشهادة قبل الختم الإلكتروني.';
         throw Object.assign(new Error(message), {
-          state: expiredProof ? 'unknown' : current.state, code: current.code, flags: current.flags, source: current.source,
+          state: expiredProof ? 'unknown' : decision.state, code: decision.code, flags: decision.flags, source: decision.source,
         });
       }
     }
     const signed = await sign(invoice);
-    return current.state === 'verification-unavailable' ? { ...signed, revocationAtStamp: current } : signed;
+    return current.state === 'valid' ? signed : { ...signed, revocationAtStamp: current };
   };
   if (keyName) {
-    return { ...proof, stamp: guarded(({ invoiceXml, expectedPih }) => signWithKspKey({ invoiceXml, keyName, certificatePem, expectedPih })) };
+    return { ...status, stamp: guarded(({ invoiceXml, expectedPih }) => signWithKspKey({ invoiceXml, keyName, certificatePem, expectedPih })) };
   }
   if (privateKeyPem && environment !== 'production') {
-    return { ...proof, stamp: guarded(({ invoiceXml }) => signWithSoftwareKey({ invoiceXml, privateKeyPem, certificatePem })) };
+    return { ...status, stamp: guarded(({ invoiceXml }) => signWithSoftwareKey({ invoiceXml, privateKeyPem, certificatePem })) };
   }
   return { state: 'unavailable', message: 'مفتاح التوقيع غير متاح' };
 }
 
-// Draft operating-policy candidate: the caller must first authenticate the active
-// enrollment, environment, scope, certificate lifetime and actual protected key.
-// A classified source outage is NOT a valid revocation proof. The guarded stamp
-// rechecks it and records the real result; invalid evidence and known revocation
-// remain blocking. Production release requires regulatory review.
-export function prepareLinkedOperatingStamp(credential, verifyStatus) {
+export function linkedOperatingStampDecision(credential, proof, { activated = false } = {}) {
+  if (credential.environment === 'simulation' && proof.state === 'verification-unavailable') {
+    return { ...proof, state:'unverified-offline-allowed' };
+  }
+  if (credential.environment !== 'production' || !activated || !credential.keyName || !revocationSourceUnavailable(proof)) return proof;
+  // The issuer label applies only to the existing Production offline exception.
+  if (!productionIssuerMatches(new X509Certificate(credential.certificatePem))) {
+    return { ...proof, state:'mismatch', code:'issuer-mismatch', message:'اسم مُصدر الشهادة لا يطابق نمط اعتماد الإنتاج' };
+  }
+  return { ...proof, state:'unverified-offline-allowed' };
+}
+
+export function prepareLinkedOperatingStamp(credential, verifyStatus, options) {
   return prepareOperatingStamp(credential, verifyStatus, {
-    allowVerificationUnavailable: ['production', 'simulation'].includes(credential.environment),
+    decideProof:proof => linkedOperatingStampDecision(credential, proof, options),
   });
 }
 

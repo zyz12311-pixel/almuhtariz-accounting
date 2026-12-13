@@ -8,7 +8,7 @@ import { DiagnosticFailure, networkFailure, requestDiagnosticLink } from './diag
 import { assertCrlEncoding, certificateDetails, checkDiagnosticCrl, checkIssuerChain, issuerCandidates, issuerTrust, maxCertificate, maxCrl,
   normalizedFingerprint, productionCertificate, windowsAnchors } from './diagnostics-certificate.js';
 import { assertLocalPath, localSources, readBounded } from './diagnostics-local.js';
-import { verifyWindowsCertificate } from './windows-certificate.js';
+import { verifyWindowsCertificate, windowsEvidenceFailure } from './windows-certificate.js';
 
 const scanId = /^scan-[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/;
 const exec = promisify(execFile);
@@ -169,6 +169,12 @@ export function createZatcaDiagnostics({ store, env = process.env, requestLink =
             report.certificateState = revoked ? 'ملغاة وفق تحقق Windows' : 'سارية وفق تحقق Windows وقت الفحص';
             note('certificate', source, revoked ? 'WINDOWS_CHAIN_REVOKED' : 'WINDOWS_CHAIN_VALID', report.certificateState);
           } else {
+            const failure = windowsEvidenceFailure(result);
+            report.certificateState = {
+              'incomplete-chain':'سلسلة الثقة غير مكتملة',
+              'verification-unavailable':'تعذر الوصول إلى دليل الإلغاء',
+              'invalid-evidence':'لم يجتز دليل Windows التحقق',
+            }[failure.state];
             const detail = result.flags ? ` (${result.flags})` : '';
             note('certificate', source, result.code, `تعذر إثبات حالة الشهادة بمحرك Windows${detail}`);
           }

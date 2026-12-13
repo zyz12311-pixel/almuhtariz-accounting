@@ -54,11 +54,12 @@ function safeLogEntry(environment,operation,httpStatus,state,errorCode,errorMess
 
 function revokedAuthenticationResponse(body, status) {
   const code = body?.errorCode ?? body?.error_code ?? body?.code ?? body?.details?.errorCode;
-  if (typeof code !== 'string') return null;
-  const normalized = code.toLowerCase().replaceAll('_', '-');
-  const matches = ['authentication-certificate-revoked','csid-revoked'].includes(normalized) ||
-    ((status === 401 || status === 403) && normalized === 'certificate-revoked');
-  return matches ? {state:'blocked',reason:'credential:revoked: أكدت الهيئة إلغاء اعتماد المصادقة',
+  const errors = Array.isArray(body?.errors) ? body.errors.map(error=>error?.code) : [];
+  const normalized = [code,...errors].filter(value=>typeof value==='string')
+    .map(value=>value.toLowerCase().replaceAll('_', '-')).find(value=>
+      ['authentication-certificate-revoked','csid-revoked'].includes(value) ||
+      ((status === 401 || status === 403) && value === 'certificate-revoked'));
+  return normalized ? {state:'blocked',reason:'credential:revoked: أكدت الهيئة إلغاء اعتماد المصادقة',
     httpStatus:status,errorCode:normalized,credentialRevoked:true} : null;
 }
 

@@ -114,9 +114,8 @@ function snapshot(db) {
     .filter(({ name }) => /^[a-z_][a-z_0-9]*$/i.test(name)).map(({ name }) => [name, db.prepare(`SELECT * FROM ${name} ORDER BY rowid`).all()]));
 }
 
-// This fixture deliberately has an untrusted synthetic issuer chain. Missing files
-// do not override an indeterminate/invalid chain; a classified source outage is
-// tested separately with the ordinary operating path and isolated gateway.
+// This upgrade fixture deliberately uses a different issuer name. The KSP
+// integration covers an activated Production fixture with the expected name.
 async function checkInstalledContinuity(owner) {
   process.env.ZATCA_PRODUCTION_ISSUER_CA = path.join(qa,'absent-issuer.pem');
   process.env.ZATCA_PRODUCTION_CRL = path.join(qa,'absent-current.crl');
@@ -125,17 +124,16 @@ async function checkInstalledContinuity(owner) {
   assert.equal(item.status,200,JSON.stringify(item.data));
   const body = {request_id:randomUUID(),pos_id:1,lines:[{item_id:item.data.id,qty:1}]};
   const first = await app.call('POST','/api/pos/sales',body,owner);
-  assert.equal(first.status,200,JSON.stringify(first.data));
-  assert.equal(first.data.state,'draft',JSON.stringify(first.data));
-  assert.match(first.data.code,/^WINDOWS_CHAIN_(UNVERIFIED|TIMEOUT|ERROR)$/);
-  assert.ok(first.data.reason.includes(first.data.flags || first.data.code));
-  assert.equal(app.db.prepare('SELECT number FROM invoices WHERE id=?').get(first.data.id).number, null);
-  assert.equal(app.db.prepare('SELECT 1 FROM regulatory_queue WHERE invoice_id=?').get(first.data.id), undefined);
+  assert.equal(first.status,400,JSON.stringify(first.data));
+  assert.match(first.data.error,/اسم مُصدر/);
+  const invoiceId = app.db.prepare('SELECT invoice_id FROM pos_sale_requests WHERE request_id=?').get(body.request_id).invoice_id;
+  assert.equal(app.db.prepare('SELECT number FROM invoices WHERE id=?').get(invoiceId).number, null);
+  assert.equal(app.db.prepare('SELECT 1 FROM regulatory_queue WHERE invoice_id=?').get(invoiceId), undefined);
   const replay = await app.call('POST','/api/pos/sales',body,owner);
-  assert.equal(replay.data.id,first.data.id);
-  assert.equal(replay.data.state,'draft');
-  assert.equal(invoiceJournalCount(first.data.id),0);
-  const html = await fetch(`${app.base}/api/invoices/${first.data.id}/html?profile=pos`,{headers:{cookie:owner}}).then(response=>response.text());
+  assert.equal(replay.status,400);
+  assert.equal(app.db.prepare('SELECT invoice_id FROM pos_sale_requests WHERE request_id=?').get(body.request_id).invoice_id,invoiceId);
+  assert.equal(invoiceJournalCount(invoiceId),0);
+  const html = await fetch(`${app.base}/api/invoices/${invoiceId}/html?profile=pos`,{headers:{cookie:owner}}).then(response=>response.text());
   assert.match(html,/مسودة غير صادرة/);
   assert.doesNotMatch(html,/onclick="print\(\)"|id="qr"/);
   console.log('PASS: installed production POS keeps one immutable draft on replay for the untrusted synthetic issuer chain without a fiscal receipt or accounting entry.');

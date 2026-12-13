@@ -11,6 +11,10 @@ import { verifyWindowsCertificate, windowsEvidenceFailure, windowsRevocationReas
 const run = promisify(execFile);
 const windowsChecks = new Map();
 
+export function revocationSourceUnavailable(proof) {
+  return proof?.state === 'verification-unavailable' || proof?.state === 'incomplete-chain';
+}
+
 async function checkWindows(leaf, scopeKey) {
   const key = JSON.stringify([scopeKey, leaf.fingerprint256]);
   const previous = windowsChecks.get(key);
@@ -19,7 +23,7 @@ async function checkWindows(leaf, scopeKey) {
   const pending = { result, until: Infinity };
   windowsChecks.set(key, pending);
   const proof = await result;
-  if (windowsEvidenceFailure(proof).state === 'verification-unavailable') {
+  if (revocationSourceUnavailable(windowsEvidenceFailure(proof))) {
     pending.until = Date.now() + 30_000;
     if (windowsChecks.size > 32) {
       for (const [id, entry] of windowsChecks) {
@@ -99,7 +103,9 @@ export async function certificateRevocationEvidence(certificatePem, environment,
       if (useWindows) {
         const { aia, cdp } = certificateDetails(leaf);
         const usesDirectoryDiscovery = [...cdp, ...aia.map(entry => entry.uri)].some(uri => /^ldap:\/\/\//i.test(uri));
-        if (usesDirectoryDiscovery) {
+        // The native chain engine authenticates OCSP responses. The diagnostic
+        // reachability probe alone cannot establish certificate status.
+        if (usesDirectoryDiscovery || aia.some(entry => entry.type === 'ocsp')) {
           windowsResult = await checkWindows(leaf, scopeKey);
           if (windowsResult.state !== 'unknown') return windowsResult;
         }
@@ -113,6 +119,9 @@ export async function certificateRevocationEvidence(certificatePem, environment,
         const native = windowsEvidenceFailure(windowsResult);
         if (native.state === 'invalid-evidence') return native;
         if (failure.state === 'invalid-evidence') return failure;
+        // Keep the concrete Windows chain flags if a fallback verifier failed
+        // internally without inspecting or rejecting any specific evidence.
+        if (result?.code === 'ONLINE_VERIFICATION_ERROR') return native;
         return result?.state === 'invalid-evidence' ? result : native;
       }
       return failure.state === 'invalid-evidence' ? failure : result ?? failure;
