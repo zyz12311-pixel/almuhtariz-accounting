@@ -13,9 +13,11 @@ export function windowsRevocationReason(message, proof) {
 
 export function windowsEvidenceFailure(result) {
   const flags = result.flags?.split(/,\s*/) ?? [];
-  const unavailable = flags.length > 0 &&
-    flags.every(flag => flag === 'RevocationStatusUnknown' || flag === 'OfflineRevocation');
-  return { ...result, state: unavailable ? 'verification-unavailable' : 'invalid-evidence', source: 'windows-chain' };
+  const sourceFlags = ['RevocationStatusUnknown', 'OfflineRevocation'];
+  const onlyMissingEvidence = flags.length && flags.every(flag => flag === 'PartialChain' || sourceFlags.includes(flag));
+  const state = onlyMissingEvidence && flags.includes('PartialChain') ? 'incomplete-chain' :
+    onlyMissingEvidence || result.code === 'WINDOWS_CHAIN_TIMEOUT' ? 'verification-unavailable' : 'invalid-evidence';
+  return { ...result, state, source: 'windows-chain' };
 }
 
 const checkChain = `

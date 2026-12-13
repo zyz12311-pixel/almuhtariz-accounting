@@ -284,6 +284,7 @@ export function createApp({ dbFile, licensePath, tls, complianceIssuance = null,
 
   let complianceIssuanceInstance = null;
   let refreshOperatingVerification;
+  let operatingStatus;
   if (complianceIssuance) {
     // Use provided compliance issuance (e.g., for testing with mock transport)
     complianceIssuanceInstance = complianceIssuance;
@@ -369,9 +370,16 @@ export function createApp({ dbFile, licensePath, tls, complianceIssuance = null,
         }
       }
       const verifyStatus = () => evaluateRevocation(certificate, scope, stored, enrolledAt, purpose === 'stamp');
-      const proof = purpose === 'stamp' ? await prepareLinkedOperatingStamp({
+      if (purpose !== 'stamp') {
+        const proof = await verifyStatus();
+        // These operations authenticate to the authority. Local CRL evidence is
+        // required for creating a stamp, while known revocation still stops use.
+        if (['revoked','expired','unavailable'].includes(proof.state)) return {...proof,scope,expiresAt};
+        return {state:'authorized',scope,expiresAt};
+      }
+      const proof = await prepareLinkedOperatingStamp({
         keyName: stored.key_id, privateKeyPem: stored.private_key_pem, certificatePem: certificate.toString(), environment,
-      }, verifyStatus) : await verifyStatus();
+      }, verifyStatus);
       const stamp = proof.stamp && (async args => {
         const current = await operatingCredential();
         if (current.state !== 'authorized' ||
@@ -384,9 +392,9 @@ export function createApp({ dbFile, licensePath, tls, complianceIssuance = null,
         }
         return proof.stamp(args);
       });
-      if(purpose!=='stamp'&&['valid','verification-unavailable'].includes(proof.state))return {state:'authorized',scope,expiresAt};
       return {...proof,stamp,scope,expiresAt,message:proof.state==='verification-unavailable'?
         'تعذر الوصول إلى مصدر معلومات الإلغاء؛ حالة الإلغاء غير مؤكدة':
+        proof.state==='incomplete-chain'?'سلسلة الثقة غير مكتملة؛ يلزم دليل تحقق موثوق قبل الختم المحلي':
         ['unknown','invalid-evidence'].includes(proof.state)?'تعذر إثبات حالة الشهادة بدليل موثوق وسارٍ':proof.message};
     };
     complianceIssuanceInstance = createComplianceIssuance({ signer, validateXml, transport, certificateStatus });
@@ -395,6 +403,23 @@ export function createApp({ dbFile, licensePath, tls, complianceIssuance = null,
       if (closed || operating.state !== 'authorized' || operating.environment === 'sandbox') return;
       const { certificate, scope, stored, enrolledAt } = operating;
       await evaluateRevocation(certificate, scope, stored, enrolledAt, true);
+    };
+    operatingStatus = async issuerKey => {
+      const operating = await operatingCredential();
+      const verification = operating.scope ? readVerification(operating.scope) : null;
+      let authentication = operating.state;
+      if (authentication === 'authorized' && revocationHistory(db,operating.scope).state !== 'clear') authentication = 'unavailable';
+      if (authentication !== 'authorized') return { clearance:authentication, stamp:authentication, reporting:authentication };
+      let sdk = true;
+      try { await checkOfficialSdkConfiguration(); } catch { sdk = false; }
+      let stamp = 'unavailable';
+      if (sdk && issuerKey?.configured) {
+        // Evaluate readiness using local evidence and the bounded online cache
+        // through the periodic worker. An owner status read never starts a network check.
+        const last = verification?.state;
+        stamp = last === 'valid' ? 'check-at-stamp' : last || 'unknown';
+      }
+      return { clearance:sdk?'authorized':'sdk-unavailable', stamp, reporting:sdk?'authorized':'sdk-unavailable' };
     };
   }
 
@@ -1061,6 +1086,7 @@ export function createApp({ dbFile, licensePath, tls, complianceIssuance = null,
       ...jobs.auditStatus(db),
       production_diagnostics_available:productionDiagnosticsAvailable(),
       production_ready:false,
+      operations:operatingStatus ? await operatingStatus(issuerKey).catch(() => null) : null,
       official_sdk_validated:false,
       issuer_configured:Boolean(issuer?.company_vat_matches&&issuer.registration_status==='registered'&&stored.issuer_matches&&stored.has_certificate&&stored.has_private_key),
       issuer_status:issuer?(issuer.registration_status==='registered'?'registered':'local_profile_unregistered'):'unconfigured',

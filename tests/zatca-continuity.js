@@ -11,6 +11,7 @@ import { createComplianceIssuance } from '../server/zatca/issuance.js';
 import { createOnlineCrlFetcher } from '../server/zatca/online-revocation.js';
 import { certificateRevocationEvidence } from '../server/zatca/revocation.js';
 import { archivedSigningCertificate, prepareOperatingStamp, prepareLinkedOperatingStamp } from '../server/zatca/runtime-sdk.js';
+import { windowsEvidenceFailure } from '../server/zatca/windows-certificate.js';
 import { renderInvoice } from '../server/render.js';
 import { invoiceIssued, pendingInvoiceMessage } from '../web/invoice-outcome.js';
 import { diagnosticPki } from './fixtures/zatca-diagnostic-pki.js';
@@ -250,22 +251,27 @@ try {
     const linked = {...stampOptions,environment};
     const outageStamp = await prepareLinkedOperatingStamp(linked,async()=>outage);
     assert.equal(outageStamp.state,'verification-unavailable');
-    assert.equal(typeof outageStamp.stamp,'function');
-    for (const state of ['invalid-evidence','unknown','not-yet-valid','expired','mismatch','unavailable','revoked']) {
+    assert.equal(outageStamp.stamp,undefined);
+    for (const state of ['verification-unavailable','incomplete-chain','invalid-evidence','unknown','not-yet-valid','expired','mismatch','unavailable','revoked']) {
       const result = await prepareLinkedOperatingStamp(linked,async()=>({state}));
       assert.equal(result.state,state);
       assert.equal(result.stamp,undefined);
       let checks = 0;
-      const guarded = await prepareLinkedOperatingStamp(linked,async()=>++checks===1?outage:{state});
+      const guarded = await prepareLinkedOperatingStamp(linked,async()=>++checks===1?{state:'valid',source:'windows-chain'}:{state});
       await assert.rejects(guarded.stamp({invoiceXml:'<Invoice/>'}), {state});
       assert.equal(checks,2);
     }
   }
   const noProtectedKey = await prepareLinkedOperatingStamp({ ...stampOptions, keyName: null,
-    privateKeyPem:'must-not-use-production-software-key' }, async()=>outage);
+    privateKeyPem:'must-not-use-production-software-key' }, async()=>({state:'valid'}));
   assert.equal(noProtectedKey.state,'unavailable');
   assert.equal(noProtectedKey.stamp,undefined);
-  console.log('PASS: linked operating policy permits classified source outage, never unknown or invalid evidence, and rechecks before signing');
+  const classify = flags => windowsEvidenceFailure({state:'unknown',code:'WINDOWS_CHAIN_UNVERIFIED',flags}).state;
+  assert.equal(classify('PartialChain, RevocationStatusUnknown, OfflineRevocation'),'incomplete-chain');
+  assert.equal(classify('RevocationStatusUnknown, OfflineRevocation'),'verification-unavailable');
+  assert.equal(classify('PartialChain, NotSignatureValid, OfflineRevocation'),'invalid-evidence');
+  assert.equal(classify('UntrustedRoot'),'invalid-evidence');
+  console.log('PASS: linked stamping requires positive evidence; Windows partial chain, source outage and invalid evidence are distinct');
   let attempts = 0;
   const measured = createOnlineCrlFetcher({ loadAnchors: () => [pki.root], request: async () => {
     attempts++;

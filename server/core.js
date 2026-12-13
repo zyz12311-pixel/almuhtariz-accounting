@@ -291,7 +291,7 @@ export const missingCrlBlock = 'credential:unknown:crl-missing';
 export const legacyCrlBlock = 'credential:unknown: تعذر إثبات حالة الشهادة بقائمة إلغاء موقعة وسارية';
 
 export function recordComplianceCredentialStatus(db,{state,expiresAt=null,message='',scope=null,checkedAt=new Date().toISOString()}={}) { return tx(db,()=>{
-  if(!['valid','expiring','expired','not-yet-valid','revoked','unknown','verification-unavailable','invalid-evidence','mismatch','unavailable'].includes(state))throw Error('حالة شهادة الامتثال غير صالحة');
+  if(!['valid','expiring','expired','not-yet-valid','revoked','unknown','verification-unavailable','incomplete-chain','invalid-evidence','mismatch','unavailable'].includes(state))throw Error('حالة شهادة الامتثال غير صالحة');
   const expiry=expiresAt==null?'':new Date(expiresAt).toISOString(),details=String(message).slice(0,1000);
   const save=(key,value)=>db.prepare('INSERT INTO compliance_state(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value').run(key,String(value));
   preserveLegacyRevocation(db);

@@ -50,6 +50,7 @@ export function createOnlineCrlFetcher({
     const pending = fresh.then(result => {
       const checkedAt = new Date(clock()).toISOString();
       if (current(previous) && (previous.state === 'revoked' || result.state === 'verification-unavailable' ||
+          result.code === 'ISSUER_NOT_PUBLISHED' ||
           (result.state === 'valid' && result.issued < previous.issued))) return { ...previous, attemptedAt: checkedAt };
       return { ...result, checkedAt };
     });
@@ -79,7 +80,7 @@ async function collect(leaf, pin, { request, verify, verifyChain, loadAnchors, c
   const parentSignal = AbortSignal.timeout(16_000);
   const now = new Date(clock());
   const anchors = pin ? [] : (await loadAnchors()).filter(cert => cert.ca && cert.validFromDate <= now && now < cert.validToDate);
-  if (!pin && !anchors.length) return { state: 'invalid-evidence', code: 'TRUST_ANCHORS_UNAVAILABLE' };
+  if (!pin && !anchors.length) return { state: 'incomplete-chain', code: 'TRUST_ANCHORS_UNAVAILABLE' };
   let failure;
   const note = (code, unavailable = false) => {
     if (failure?.state !== 'invalid-evidence') {
@@ -100,7 +101,8 @@ async function collect(leaf, pin, { request, verify, verifyChain, loadAnchors, c
   try {
     const issuer = await findIssuer();
     if (!issuer || parentSignal.aborted) {
-      return failure ?? { state: 'verification-unavailable', code: parentSignal.aborted ? 'TIMEOUT' : 'ISSUER_NOT_PUBLISHED' };
+      return failure ?? (parentSignal.aborted ? { state: 'verification-unavailable', code: 'TIMEOUT' } :
+        { state: 'incomplete-chain', code: 'ISSUER_NOT_PUBLISHED' });
     }
     let best;
     await fs.writeFile(issuerPath, issuer.toString());

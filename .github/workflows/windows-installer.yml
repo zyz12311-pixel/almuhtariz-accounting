@@ -10,7 +10,7 @@ permissions:
   actions: read
 jobs:
   installer:
-    if: github.event_name != 'pull_request' || github.head_ref == 'fix/compliance-lifecycle-main' || github.head_ref == 'fix/zatca-linux-key-windows-build' || github.head_ref == 'fix/zatca-locked-csr-delete' || github.head_ref == 'fix/legacy-zatca-recovery' || github.head_ref == 'fix/legacy-zatca-issuance-continuity'
+    if: github.event_name != 'pull_request' || github.head_ref == 'fix/compliance-lifecycle-main' || github.head_ref == 'fix/zatca-linux-key-windows-build' || github.head_ref == 'fix/zatca-locked-csr-delete' || github.head_ref == 'fix/legacy-zatca-recovery' || github.head_ref == 'fix/legacy-zatca-issuance-continuity' || github.head_ref == 'fix/production-operational-unlock'
     runs-on: windows-latest
     timeout-minutes: 40
     steps:
@@ -288,24 +288,31 @@ jobs:
           $env:ALMUHTARIZ_QA_DIAGNOSTIC_GATING = '1'
           & "$target/runtime/node.exe" --no-warnings tests/zatca-diagnostics-upgrade.js
           exit $LASTEXITCODE
-      - name: Upgrade from Windows installer 0.10.15301
-        if: github.ref_name == 'fix/legacy-zatca-issuance-continuity' || github.head_ref == 'fix/legacy-zatca-issuance-continuity'
+      - name: Upgrade from the branch's published baseline installer
+        if: contains(fromJSON('["fix/legacy-zatca-issuance-continuity","fix/production-operational-unlock"]'), github.head_ref || github.ref_name)
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          $archive = Join-Path $env:RUNNER_TEMP 'Almuhtariz-0.10.15301.zip'
-          $previous = Join-Path $env:RUNNER_TEMP 'Almuhtariz-0.10.15301'
-          $url = 'https://api.github.com/repos/zyz12311-pixel/almuhtariz-accounting/actions/artifacts/16640650154/zip'
+          $branch = $env:GITHUB_HEAD_REF
+          if (!$branch) { $branch = $env:GITHUB_REF_NAME }
+          $version, $artifact, $digest = if ($branch -eq 'fix/production-operational-unlock') {
+            '0.10.16101', '16648228174', 'b7fd557d7c57b6a3be821995c7953a259d848106b54b49d7600b729f02248f69'
+          } else {
+            '0.10.15301', '16640650154', 'bedce866c52bbd890d066169331767b8b0cb095ebe89441401f31cbff51e4657'
+          }
+          $archive = Join-Path $env:RUNNER_TEMP "Almuhtariz-$version.zip"
+          $previous = Join-Path $env:RUNNER_TEMP "Almuhtariz-$version"
+          $url = "https://api.github.com/repos/zyz12311-pixel/almuhtariz-accounting/actions/artifacts/$artifact/zip"
           Invoke-WebRequest -Uri $url -Headers @{ Authorization = "Bearer $env:GH_TOKEN" } -OutFile $archive
           Remove-Item Env:GH_TOKEN
-          if ((Get-FileHash -LiteralPath $archive).Hash -ne 'bedce866c52bbd890d066169331767b8b0cb095ebe89441401f31cbff51e4657') {
-            throw 'The 0.10.15301 installer artifact did not match its published SHA-256'
+          if ((Get-FileHash -LiteralPath $archive).Hash -ne $digest) {
+            throw "The $version installer artifact did not match its published SHA-256"
           }
           Expand-Archive -LiteralPath $archive -DestinationPath $previous
           $target = Join-Path $env:RUNNER_TEMP 'Almuhtariz-install-test'
-          $env:ALMUHTARIZ_QA_SETUP_BASELINE = Join-Path $previous 'Al-Muhtariz-Accounting-Setup-0.10.15301.exe'
-          $env:ALMUHTARIZ_QA_BASELINE_VERSION = '0.10.15301'
+          $env:ALMUHTARIZ_QA_SETUP_BASELINE = Join-Path $previous "Al-Muhtariz-Accounting-Setup-$version.exe"
+          $env:ALMUHTARIZ_QA_BASELINE_VERSION = $version
           $env:ALMUHTARIZ_QA_SETUP_CANDIDATE = (Resolve-Path "dist/Al-Muhtariz-Accounting-Setup-$env:APP_VERSION.exe").Path
           $env:ALMUHTARIZ_DIAGNOSTICS_BUILD_ROOT = $target
           $env:ALMUHTARIZ_DIAGNOSTICS_PLAYWRIGHT = (Resolve-Path 'node_modules/playwright/index.mjs').Path

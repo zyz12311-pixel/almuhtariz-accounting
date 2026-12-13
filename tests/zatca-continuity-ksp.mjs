@@ -7,12 +7,12 @@ import path from 'node:path';
 import { createApp } from '../server/index.js';
 import { seedCompany, setSetting } from '../server/core.js';
 import { openDb } from '../server/db.js';
-import { hashPass } from '../server/lib.js';
+import { hashPass, nowRiyadh } from '../server/lib.js';
 import { certificateRevocationEvidence } from '../server/zatca/revocation.js';
 import { createZatcaCsrWithKsp, verifyZatcaCsr } from '../server/zatca/csr.js';
 import { archivedSigningCertificate, getOfficialSdkRuntime, validateWithOfficialSdk } from '../server/zatca/runtime-sdk.js';
 import { extractZatcaQr } from '../server/zatca/qr.js';
-import { deleteKey, generateKey, getKeyMetadata, isKeyExportable } from '../server/zatca/windows-ksp.js';
+import { deleteKey, generateKey, getKeyMetadata, isKeyExportable, sign } from '../server/zatca/windows-ksp.js';
 import { diagnosticPki } from './fixtures/zatca-diagnostic-pki.js';
 
 assert.equal(process.platform, 'win32');
@@ -25,6 +25,7 @@ const scopeId = randomUUID();
 const env = process.argv.includes('--production') ? 'production' : 'simulation';
 const prefix = `ZATCA_${env.toUpperCase()}`;
 const calls = [];
+const clearanceCalls = [];
 let app;
 let created = false;
 let cookie;
@@ -49,10 +50,17 @@ delete process.env[`${prefix}_ONLINE_ISSUER_SHA256`];
 // Exercise the ordinary createApp and createTransport paths. Intercept fetch
 // before creating the app; no request may leave this test process.
 globalThis.fetch = async (url, options) => {
-  const expected = 'https://gw-fatoora.zatca.gov.sa/e-invoicing/' +
-    (env === 'production' ? 'core' : 'simulation') + '/invoices/reporting/single';
-  assert.equal(String(url), expected, 'Unexpected external request in isolated test');
+  const base = 'https://gw-fatoora.zatca.gov.sa/e-invoicing/' +
+    (env === 'production' ? 'core' : 'simulation') + '/invoices/';
+  const reporting = base + 'reporting/single';
+  const clearance = base + 'clearance/single';
+  assert.ok([reporting,clearance].includes(String(url)), 'Unexpected external request in isolated test');
   assert.equal(options.method, 'POST');
+  if (String(url) === clearance) {
+    assert.equal(options.headers['Clearance-Status'],'1');
+    clearanceCalls.push(JSON.parse(options.body));
+    return Response.json({validationResults:{errorMessages:[{code:'ISOLATED_REJECTION',message:'Isolated clearance rejection'}]}},{status:422});
+  }
   const { uuid, invoiceHash, invoice } = JSON.parse(options.body);
   calls.push({uuid,hash:invoiceHash,xml:Buffer.from(invoice,'base64').toString('utf8')});
   if (calls.length===1) throw Object.assign(new TypeError('Isolated connection loss'),{code:'ECONNRESET'});
@@ -64,13 +72,15 @@ try {
   const key = await getKeyMetadata(keyName);
   const pki = diagnosticPki({ publicKey: createPublicKey(key.publicKeyPem), hostless: true, directIssuer: true });
   assert.equal(await isKeyExportable(keyName), false);
+  const challenge = Buffer.from(`local non-financial key test ${randomUUID()}`);
+  assert.ok(verify('sha256',challenge,pki.leaf.publicKey,await sign(keyName,challenge)));
   // This pin belongs only to the generated fixture. Its AIA/CDP contain hostless
   // LDAP URLs, so the isolated production-mode test cannot contact a CRL server.
   if (env==='production') process.env[`${prefix}_ONLINE_ISSUER_SHA256`] = pki.pin;
   const credentials = { username:'owner',password:'isolated-fixture-password' };
   const csrConfig = { commonName:'CONTINUITY-TEST', serialNumber:`1-TST|2-TST|3-${scopeId}`,
     organizationIdentifier:'300000000000003', organizationUnitName:'Riyadh', organizationName:'Outage test seller',
-    countryName:'SA', invoiceType:'0100', location:'RRRD2929', industry:'Trade',
+    countryName:'SA', invoiceType:'1100', location:'RRRD2929', industry:'Trade',
     template:env==='production' ? 'ZATCA-Code-Signing' : 'PREZATCA-Code-Signing' };
   const {csrPem} = await createZatcaCsrWithKsp({keyName,config:csrConfig});
   const csrFingerprint = verifyZatcaCsr(csrPem,csrConfig).publicKeyFingerprint;
@@ -165,15 +175,17 @@ try {
     assert.deepEqual(movement.map(row => row.delta_micro),[-1000000]);
     return { invoice,document };
   }
-  const {invoice,document} = await issue(sale);
-  const audit = app.db.prepare("SELECT entity_id,details FROM audit_events WHERE event='compliance.stamp.verification_unavailable'").all();
-  assert.equal(audit.length,1);
-  assert.equal(audit[0].entity_id,String(invoice.id));
-  const details = JSON.parse(audit[0].details);
-  assert.equal(details.environment,env);
-  assert.equal(details.issuer_id,scopeId);
-  assert.ok(details.code);
+  const draft = await http('POST','/api/pos/sales',sale);
+  assert.equal(draft.data.state,'draft',JSON.stringify(draft.data));
+  assert.equal(app.db.prepare("SELECT count(*) AS n FROM invoice_documents WHERE kind='signed_xml'").get().n,0);
   assert.equal(app.db.prepare("SELECT value FROM compliance_state WHERE key='credential_status'").get().value,'verification-unavailable');
+  const issuerFile = process.env[`${prefix}_ISSUER_CA`];
+  const crlFile = process.env[`${prefix}_CRL`];
+  await fs.writeFile(issuerFile,pki.ca.toString());
+  await fs.writeFile(crlFile,pki.makeCrl());
+  const {invoice,document} = await issue(sale);
+  assert.equal(invoice.id,draft.data.id);
+  await fs.unlink(crlFile);
   const before = await http('POST','/api/compliance/reporting/run',{});
   assert.equal(before.data.results[0].state,'retry');
   await close();
@@ -189,9 +201,11 @@ try {
   assert.equal(calls[1].xml,document.content);
   assert.equal(app.db.prepare("SELECT count(*) AS n FROM invoices WHERE status='issued'").get().n,1);
   assert.equal(app.db.prepare("SELECT count(*) AS n FROM journal_entries WHERE source_type='invoice' AND source_id=?").get(invoice.id).n,1);
+  await fs.writeFile(crlFile,pki.makeCrl());
   const {invoice:second} = await issue({...sale,request_id:randomUUID()},invoice);
   await issue({...sale,request_id:randomUUID()},second);
-  assert.equal(app.db.prepare("SELECT count(*) AS n FROM audit_events WHERE event='compliance.stamp.verification_unavailable'").get().n,3);
+  assert.equal(app.db.prepare("SELECT count(*) AS n FROM audit_events WHERE event='compliance.stamp.verification_unavailable'").get().n,0);
+  await fs.writeFile(crlFile,pki.makeCrl({wrongSignature:true}));
   const after = await http('POST','/api/compliance/reporting/run',{});
   assert.deepEqual(after.data.results.map(result => result.state),['accepted','accepted']);
   await http('POST','/api/pos/sales',sale);
@@ -199,6 +213,19 @@ try {
   assert.equal(app.db.prepare("SELECT count(*) AS n FROM invoices WHERE status='issued'").get().n,3);
   assert.equal(app.db.prepare("SELECT count(*) AS n FROM journal_entries WHERE source_type='invoice'").get().n,3);
   assert.equal(app.db.prepare('SELECT SUM(delta_micro) AS qty FROM stock_movements WHERE item_id=?').get(item.data.id).qty,7000000);
+  const party = app.db.prepare(`INSERT INTO parties(name_ar,vat_number,entity_type,street,building_number,district,city,postal_code,country_code)
+    VALUES(?,?,?,?,?,?,?,?,?)`).run('Isolated buyer','399999999800003','business','Test street','1234','Test district','Riyadh','12345','SA');
+  for (const crl of [false,true]) {
+    if (!crl) await fs.unlink(crlFile);
+    else await fs.writeFile(crlFile,pki.makeCrl({wrongSignature:true}));
+    const sale = await http('POST','/api/invoices',{request_id:randomUUID(),invoice_kind:'standard',party_id:Number(party.lastInsertRowid),
+      supply_date:nowRiyadh().date,
+      lines:[{description:'Isolated clearance item',qty:1,unit_price:'20.00',vat_rate:15}]});
+    assert.equal(sale.data.state,'rejected',JSON.stringify(sale.data));
+    assert.equal(app.db.prepare("SELECT count(*) AS n FROM journal_entries WHERE source_type='invoice' AND source_id=?").get(sale.data.id).n,0);
+  }
+  assert.equal(clearanceCalls.length,2);
+  console.log(`PASS: ${env} standard XML reached the intercepted authority with missing and invalid local CRL; rejected responses did not post`);
   const replaceCertificate = leaf => {
     current = {...stored,certificate_pem:leaf.toString(),public_key_pem:undefined,
       production_credential:{...stored.production_credential,binarySecurityToken:leaf.raw.toString('base64')}};
@@ -213,7 +240,6 @@ try {
   };
   await blocked('expired',() => replaceCertificate(diagnosticPki({publicKey:createPublicKey(key.publicKeyPem),expired:true}).leaf));
   await blocked('mismatch',() => replaceCertificate(diagnosticPki().leaf));
-  await fs.writeFile(process.env[`${prefix}_ISSUER_CA`],pki.ca.toString());
   await blocked('invalid-evidence',async () => {
     current = stored;
     await fs.writeFile(process.env[`${prefix}_CRL`],pki.makeCrl({wrongSignature:true}));

@@ -19,7 +19,7 @@ async function checkWindows(leaf, scopeKey) {
   const pending = { result, until: Infinity };
   windowsChecks.set(key, pending);
   const proof = await result;
-  if (windowsEvidenceFailure(proof).state === 'verification-unavailable') {
+  if (['verification-unavailable', 'incomplete-chain'].includes(windowsEvidenceFailure(proof).state)) {
     pending.until = Date.now() + 30_000;
     if (windowsChecks.size > 32) {
       for (const [id, entry] of windowsChecks) {
@@ -99,7 +99,9 @@ export async function certificateRevocationEvidence(certificatePem, environment,
       if (useWindows) {
         const { aia, cdp } = certificateDetails(leaf);
         const usesDirectoryDiscovery = [...cdp, ...aia.map(entry => entry.uri)].some(uri => /^ldap:\/\/\//i.test(uri));
-        if (usesDirectoryDiscovery) {
+        // The native chain engine authenticates OCSP responses. The diagnostic
+        // reachability probe alone cannot establish certificate status.
+        if (usesDirectoryDiscovery || aia.some(entry => entry.type === 'ocsp')) {
           windowsResult = await checkWindows(leaf, scopeKey);
           if (windowsResult.state !== 'unknown') return windowsResult;
         }

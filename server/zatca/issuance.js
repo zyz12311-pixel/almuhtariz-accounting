@@ -20,7 +20,8 @@ import { windowsRevocationReason } from './windows-certificate.js';
 const xmlDigest = xml => createHash('sha256').update(xml, 'utf8').digest('base64');
 const missingStampEvidence = 'تعذر إثبات حالة الشهادة قبل الختم الإلكتروني.';
 const unknownStamp = (id, error) => ({
-  id: Number(id), state: 'draft', reason: windowsRevocationReason(missingStampEvidence, error),
+  id: Number(id), state: 'draft', reason: windowsRevocationReason(error.state === 'incomplete-chain' ?
+    'سلسلة الثقة غير مكتملة؛ يلزم دليل تحقق موثوق قبل الختم المحلي.' : missingStampEvidence, error),
   code: error.code || 'revocation-unknown', ...(error.flags && { flags: error.flags }),
   ...(error.source && { source: error.source }),
 });
@@ -90,7 +91,7 @@ export function createComplianceIssuance(dependencies) {
       supplied={state:'unavailable',message:'تعذر قراءة اعتماد التشغيل للتحقق منه'};
     }
     let state=['valid','expiring','expired','not-yet-valid','revoked','mismatch','unavailable','authorized',
-      'verification-unavailable','invalid-evidence'].includes(supplied?.state)?supplied.state:'unknown';
+      'verification-unavailable','incomplete-chain','invalid-evidence'].includes(supplied?.state)?supplied.state:'unknown';
     const rawExpiry=supplied?.expiresAt??supplied?.expires_at??supplied?.validTo??null;
     let expiresAt=null;
     if(rawExpiry!==null){
@@ -104,8 +105,7 @@ export function createComplianceIssuance(dependencies) {
     if(!supplied?.documentMismatch&&(purpose==='stamp'||state==='revoked'||state==='expired'||state==='mismatch')){
       recordComplianceCredentialStatus(db,{state:state==='authorized'?'unknown':state,expiresAt,message,scope:supplied?.scope});
     }
-    if(['valid','expiring'].includes(state)||(purpose!=='stamp'&&state==='authorized')||
-        (purpose==='stamp'&&state==='verification-unavailable'&&typeof supplied.stamp==='function'&&expiresAt))return {stamp:supplied?.stamp};
+    if(['valid','expiring'].includes(state)||(purpose!=='stamp'&&state==='authorized'))return {stamp:supplied?.stamp};
     const reason=state==='revoked'?'الشهادة ملغاة أو موقوفة محليًا؛ أوقف استخدام الاعتماد':state==='expired'?'الشهادة منتهية؛ جددها قبل الإرسال':message||'حالة الشهادة غير مؤكدة؛ تعذر استخدام الاعتماد';
     throw new CredentialError(state,reason,supplied);
   }
@@ -163,7 +163,7 @@ export function createComplianceIssuance(dependencies) {
           return {id:Number(invoiceId),state:'blocked',reason:queued.last_error,replayed:true};
         }
       } catch(error) {
-        if(purpose==='stamp'&&['unknown','verification-unavailable','invalid-evidence','not-yet-valid'].includes(error.state))return unknownStamp(invoiceId,error);
+        if(purpose==='stamp'&&['unknown','verification-unavailable','incomplete-chain','invalid-evidence','not-yet-valid'].includes(error.state))return unknownStamp(invoiceId,error);
         if(purpose==='stamp'&&error.state==='unavailable')return{id:Number(invoiceId),state:'draft',reason:error.message,code:'credential-unavailable'};
         if(queued&&definitiveCredentialFailure(error))blockCredentialWork(db,invoiceId,queued.operation,`credential:${error.state}: ${error.message}`);
         throw error;
@@ -201,7 +201,7 @@ export function createComplianceIssuance(dependencies) {
         assertValidation(signed.xml, await validateXml(signed.xml, { operation: 'simplified-reporting', expectedPih: claimed.invoice.pih }));
         if (extractZatcaQr(signed.xml) !== signed.qr) throw new Error('رمز QR لا يطابق XML الموقع النهائي');
       } catch (error) {
-        const noEvidence=['unknown','verification-unavailable','invalid-evidence','not-yet-valid'].includes(error.state)||
+        const noEvidence=['unknown','verification-unavailable','incomplete-chain','invalid-evidence','not-yet-valid'].includes(error.state)||
           ['revocation-unknown','crl-missing','issuer-missing'].includes(error.code);
         if (db.prepare("SELECT state FROM regulatory_queue WHERE invoice_id=?").get(invoiceId)?.state === 'sending') {
           const reason=definitiveCredentialFailure(error)?`credential:${error.state}: ${error.message}`:windowsRevocationReason(error.message,error);
