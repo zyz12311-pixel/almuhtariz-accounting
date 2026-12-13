@@ -74,7 +74,9 @@ function requestHttp(url, records, limit, probe, signal) {
         response.destroy();
         if (probe) return resolve({ status });
         const redirect = status >= 300 && status < 400;
-        return reject(new DiagnosticFailure(redirect ? 'REDIRECT' : 'HTTP_STATUS', redirect ? `لم يُتبع تحويل HTTP (${status})` : `أعاد المضيف HTTP ${status}`));
+        const code = redirect ? 'REDIRECT' : status === 404 || status === 410 || status === 429 || status >= 500
+          ? 'HTTP_UNAVAILABLE' : 'HTTP_STATUS';
+        return reject(new DiagnosticFailure(code, redirect ? `لم يُتبع تحويل HTTP (${status})` : `أعاد المضيف HTTP ${status}`));
       }
       let length = 0;
       const chunks = [];
@@ -131,8 +133,11 @@ export async function requestDiagnosticLink(uri, { kind, limit, resolve = lookup
   try {
     const url = new URL(uri);
     if (!Object.hasOwn(ports, url.protocol) || url.username || url.password || url.hash ||
-        (url.port && url.port !== ports[url.protocol]) || (kind === 'ocsp' && url.protocol === 'ldap:')) {
-      throw new DiagnosticFailure('BLOCKED_URL', 'حُجب الرابط بسبب البروتوكول أو المنفذ أو بيانات الدخول');
+        (kind === 'ocsp' && url.protocol === 'ldap:')) {
+      throw new DiagnosticFailure('BLOCKED_URL', 'حُجب الرابط بسبب البروتوكول أو بيانات الدخول أو الجزء المرجعي');
+    }
+    if (url.port && url.port !== ports[url.protocol]) {
+      throw new DiagnosticFailure('BLOCKED_PORT', 'منفذ مصدر التحقق غير متاح عبر فاحص الروابط المباشر');
     }
     if (url.protocol === 'ldap:' && !url.hostname) {
       throw new DiagnosticFailure('LDAP_NO_HOST', 'الرابط لا يحدد خادم LDAP. يمكن لمحرك شهادات Windows محاولة التحقق باستخدام إعدادات الجهاز');

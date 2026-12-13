@@ -64,7 +64,7 @@ import {
   isSandboxOperatingExample,
   syncSqliteFromDpapi,
 } from './zatca/onboarding.js';
-import { getOfficialSdkRuntime, checkOfficialSdkConfiguration, prepareOperatingStamp } from './zatca/runtime-sdk.js';
+import { getOfficialSdkRuntime, checkOfficialSdkConfiguration, prepareLinkedOperatingStamp } from './zatca/runtime-sdk.js';
 import { certificateRevocationEvidence } from './zatca/revocation.js';
 import { preserveLegacyRevocation, recordProvenRevocation, revocationHistory, revocationScopeKey, verifyLegacyIndependence } from './zatca/revocation-history.js';
 import { archivedSigningCertificate } from './zatca/runtime-sdk.js';
@@ -81,8 +81,10 @@ const onboardingOperations = new Set();
 
 const unresolvedRenewal = new Set(['pending_confirmation','unknown_result','save_failed']);
 
-export function createApp({ dbFile, licensePath, tls, complianceIssuance = null, complianceSecretStore: suppliedComplianceSecretStore = null, reportingIntervalMs = 0, releaseEnvironment, complianceCredentialsPath }) {
+export function createApp({ dbFile, licensePath, tls, complianceIssuance = null, complianceSecretStore: suppliedComplianceSecretStore = null, reportingIntervalMs = 0, releaseEnvironment, complianceCredentialsPath, isolatedIssuanceTest = null }) {
   if(complianceIssuance&&['issue','reportReady','retryClearances','processQueue'].some(name=>typeof complianceIssuance[name]!=='function'))throw new TypeError('موفر إصدار الامتثال غير صالح');
+  if (isolatedIssuanceTest && (!suppliedComplianceSecretStore || complianceIssuance ||
+      typeof isolatedIssuanceTest.submit !== 'function')) throw new TypeError('Isolated issuance requires an explicit test store and transport');
   const complianceSecretStore=suppliedComplianceSecretStore??(
     process.platform==='win32'&&process.env.LOCALAPPDATA
       ?createWindowsDpapiStore(complianceCredentialsPath ?? path.join(process.env.LOCALAPPDATA,'Almuhtariz','zatca','credentials.dpapi'))
@@ -180,6 +182,21 @@ export function createApp({ dbFile, licensePath, tls, complianceIssuance = null,
     return {...profile,company_vat_matches:profile.company_vat_number===getSetting(db,'company').vat_number};
   };
   const unresolvedRevocationMessage='يوجد إلغاء مثبت سابقًا تعذر ربطه بشهادة محددة؛ يلزم إثبات استقلال الاعتماد الحالي وصحته';
+  const readVerification = scope => {
+    try {
+      const verification = JSON.parse(complianceValue('credential_verification') || 'null');
+      return verification && verification.scope === revocationScopeKey(scope) ? verification : null;
+    } catch { return null; }
+  };
+  const storeVerification = db.prepare("INSERT INTO compliance_state(key,value) VALUES('credential_verification',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value");
+  let closed = false;
+  function saveVerification(scope, proof) {
+    const previous = readVerification(scope);
+    const lastAttempt = proof.attemptedAt || proof.checkedAt || new Date().toISOString();
+    storeVerification.run(JSON.stringify({ scope:revocationScopeKey(scope), state:proof.state,
+      source:proof.source, code:proof.code, flags:proof.flags, last_attempt_at:lastAttempt,
+      last_success_at:proof.state==='valid' ? proof.checkedAt || lastAttempt : previous?.last_success_at ?? null }));
+  }
   const credentialStatus=(scope, currentExpiry)=>{
     let state=complianceValue('credential_status')||'unconfigured',expiresAt=complianceValue('credential_expires_at')||null;
     const history=scope&&revocationHistory(db,scope);
@@ -189,7 +206,8 @@ export function createApp({ dbFile, licensePath, tls, complianceIssuance = null,
       return {state:'unknown',expires_at:currentExpiry,checked_at:null,message:''};
     }
     if(expiresAt){const remaining=Date.parse(expiresAt)-Date.now();if(remaining<=0)state='expired';else if(state==='valid'&&remaining<=30*86400000)state='expiring';}
-    return {state,expires_at:expiresAt,checked_at:complianceValue('credential_checked_at')||null,message:complianceValue('credential_message')||''};
+    return {state,expires_at:expiresAt,checked_at:complianceValue('credential_checked_at')||null,message:complianceValue('credential_message')||'',
+      verification:scope ? readVerification(scope) : null};
   };
 
   const syncStatus = () => ({ mode: 'local', cloud_configured:syncInfo(db).configured, ...syncInfo(db), pending: db.prepare('SELECT COUNT(*) n FROM sync_outbox o LEFT JOIN sync_receipts r ON r.event_id=o.event_id WHERE r.event_id IS NULL').get().n });
@@ -246,8 +264,13 @@ export function createApp({ dbFile, licensePath, tls, complianceIssuance = null,
       return {state:'revoked'};
     }
     if(history.state==='unavailable')return {state:'unavailable',message:'تعذر تحديد هوية اعتماد التشغيل'};
-    const proof=await certificateRevocationEvidence(certificate,scope.environment,{online:online||history.state==='legacy-unattributed'});
-    if(proof.state==='revoked')recordProvenRevocation(db,scope,proof.source);
+    const checkedOnline = online || history.state === 'legacy-unattributed';
+    const proof=await certificateRevocationEvidence(certificate,scope.environment,{online:checkedOnline,scopeKey:revocationScopeKey(scope)});
+    if (closed) return {state:'unavailable',message:'الخادم مغلق'};
+    if(proof.state==='revoked'){
+      recordProvenRevocation(db,scope,proof.source);
+      if(checkedOnline)saveVerification(scope,proof);
+    }
     if(revocationHistory(db,scope).state==='revoked')return {state:'revoked'};
     if(history.state==='legacy-unattributed'){
       const independent=verifyLegacyIndependence(db,scope,{proof,validFrom:certificate.validFromDate.toISOString(),
@@ -255,20 +278,22 @@ export function createApp({ dbFile, licensePath, tls, complianceIssuance = null,
           Date.parse(stored.renewal.completed_at)>=Date.parse(stored.key_generated_at)?stored.key_generated_at:null});
       if(!independent)return {state:'unavailable',message:unresolvedRevocationMessage};
     }
+    if (checkedOnline) saveVerification(scope,proof);
     return proof;
   }
 
   let complianceIssuanceInstance = null;
+  let refreshOperatingVerification;
   if (complianceIssuance) {
     // Use provided compliance issuance (e.g., for testing with mock transport)
     complianceIssuanceInstance = complianceIssuance;
   } else if (complianceSecretStore && getSetting(db, 'compliance').mode !== 'development') {
     const signer = async ({ invoiceXml, invoice, invoiceHash, stamp }) => {
-      const signed = await stamp({ invoiceXml, invoice });
+      const signed = await stamp({ invoiceXml, invoice, expectedPih: invoice.pih });
       if (signed.invoiceHash !== invoiceHash) {
         throw new Error('بصمة الفاتورة الموقعة لا تطابق البصمة المحجوزة');
       }
-      return { xml: signed.xml, qr: extractZatcaQr(signed.xml), invoiceHash: signed.invoiceHash };
+      return { xml: signed.xml, qr: extractZatcaQr(signed.xml), invoiceHash: signed.invoiceHash, revocationAtStamp: signed.revocationAtStamp };
     };
 
     const validateXml = async (xml, options) => {
@@ -311,7 +336,7 @@ export function createApp({ dbFile, licensePath, tls, complianceIssuance = null,
         return {state:'revoked',scope,expiresAt};
       }
       if(validToDate<=new Date())return {state:'expired',scope,expiresAt};
-      if(validFromDate>new Date())return {state:'unavailable',scope,expiresAt,message:'لم تبدأ صلاحية شهادة التشغيل'};
+      if(validFromDate>new Date())return {state:'not-yet-valid',scope,expiresAt,message:'لم تبدأ صلاحية شهادة التشغيل'};
       return {state:'authorized',environment,stored,credentials,certificate,scope,expiresAt,enrolledAt:enrolled.requested_at};
     }
     const transport = {async submit(request){
@@ -320,7 +345,11 @@ export function createApp({ dbFile, licensePath, tls, complianceIssuance = null,
       if(revocationHistory(db,operating.scope).state!=='clear')return {state:'blocked',reason:unresolvedRevocationMessage};
       if(request.environment&&request.environment!==operating.environment)return {state:'blocked',reason:'credential:mismatch: بيئة المستند تخالف اعتماد التشغيل'};
       const {environment,credentials}=operating;
-      return createTransport({environment,binarySecurityToken:credentials.binarySecurityToken,secret:credentials.secret}).submit(request);
+      const result = isolatedIssuanceTest ? await isolatedIssuanceTest.submit(request) :
+        await createTransport({environment,binarySecurityToken:credentials.binarySecurityToken,secret:credentials.secret}).submit(request);
+      if (result?.credentialRevoked) recordProvenRevocation(db,operating.scope,'authority-auth-response',
+        { code:result.errorCode, httpStatus:result.httpStatus });
+      return result;
     }};
     const certificateStatus = async (purpose,invoice) => {
       const operating=await operatingCredential();
@@ -340,7 +369,7 @@ export function createApp({ dbFile, licensePath, tls, complianceIssuance = null,
         }
       }
       const verifyStatus = () => evaluateRevocation(certificate, scope, stored, enrolledAt, purpose === 'stamp');
-      const proof = purpose === 'stamp' ? await prepareOperatingStamp({
+      const proof = purpose === 'stamp' ? await prepareLinkedOperatingStamp({
         keyName: stored.key_id, privateKeyPem: stored.private_key_pem, certificatePem: certificate.toString(), environment,
       }, verifyStatus) : await verifyStatus();
       const stamp = proof.stamp && (async args => {
@@ -355,10 +384,18 @@ export function createApp({ dbFile, licensePath, tls, complianceIssuance = null,
         }
         return proof.stamp(args);
       });
-      if(purpose!=='stamp'&&['valid','unknown'].includes(proof.state))return {state:'authorized',scope,expiresAt};
-      return {...proof,stamp,scope,expiresAt,message:proof.state==='unknown'?'تعذر إثبات حالة الشهادة بدليل موثوق وسارٍ':proof.message};
+      if(purpose!=='stamp'&&['valid','verification-unavailable'].includes(proof.state))return {state:'authorized',scope,expiresAt};
+      return {...proof,stamp,scope,expiresAt,message:proof.state==='verification-unavailable'?
+        'تعذر الوصول إلى مصدر معلومات الإلغاء؛ حالة الإلغاء غير مؤكدة':
+        ['unknown','invalid-evidence'].includes(proof.state)?'تعذر إثبات حالة الشهادة بدليل موثوق وسارٍ':proof.message};
     };
     complianceIssuanceInstance = createComplianceIssuance({ signer, validateXml, transport, certificateStatus });
+    refreshOperatingVerification = async () => {
+      const operating = await operatingCredential();
+      if (closed || operating.state !== 'authorized' || operating.environment === 'sandbox') return;
+      const { certificate, scope, stored, enrolledAt } = operating;
+      await evaluateRevocation(certificate, scope, stored, enrolledAt, true);
+    };
   }
 
   // ---------- Official Compliance Document Checks (6 document types) ----------
@@ -2531,6 +2568,20 @@ const environment = await getOnboardingEnvironment(db, releaseEnvironment);
     }).catch(error=>console.error('ZATCA compliance queue worker failed:',error));
   },reportingIntervalMs):null;
   reportingTimer?.unref();
+  let refreshInProgress = false;
+  const refreshVerification = async () => {
+    if (closed || refreshInProgress) return;
+    refreshInProgress = true;
+    try { await refreshOperatingVerification(); }
+    catch(error) { console.warn('[Certificate verification]', error?.code || 'verification-error'); }
+    finally { refreshInProgress = false; }
+  };
+  const verificationTimer = reportingIntervalMs && refreshOperatingVerification ?
+    setInterval(refreshVerification, 30_000) : null;
+  if (verificationTimer) {
+    verificationTimer.unref();
+    server.once('listening', refreshVerification);
+  }
   // Automatic nightly backup at 03:00 Riyadh time.
   let lastBackupDate='';
   const backupTimer=setInterval(()=>{
@@ -2553,7 +2604,8 @@ const environment = await getOnboardingEnvironment(db, releaseEnvironment);
       }
     }catch{}
   },60000);backupTimer.unref();
-  server.on('close',()=>{clearInterval(syncTimer);clearInterval(backupTimer);if(reportingTimer)clearInterval(reportingTimer);});
+  server.on('close',()=>{closed=true;clearInterval(syncTimer);clearInterval(backupTimer);if(reportingTimer)clearInterval(reportingTimer);
+    if(verificationTimer)clearInterval(verificationTimer);});
   return { server, db };
 }
 

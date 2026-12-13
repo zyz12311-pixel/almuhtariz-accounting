@@ -22,13 +22,15 @@ const missingStampEvidence = 'تعذر إثبات حالة الشهادة قبل
 const unknownStamp = (id, error) => ({
   id: Number(id), state: 'draft', reason: windowsRevocationReason(missingStampEvidence, error),
   code: error.code || 'revocation-unknown', ...(error.flags && { flags: error.flags }),
+  ...(error.source && { source: error.source }),
 });
 class CredentialError extends Error {
-  constructor(state, message, code, flags) {
+  constructor(state, message, proof) {
     super(message);
     this.state = state;
-    this.code = code;
-    this.flags = flags;
+    this.code = proof?.code;
+    this.flags = proof?.flags;
+    this.source = proof?.source;
   }
 }
 const definitiveCredentialFailure = error => error instanceof CredentialError && ['revoked','expired','mismatch'].includes(error.state);
@@ -87,7 +89,8 @@ export function createComplianceIssuance(dependencies) {
     } catch {
       supplied={state:'unavailable',message:'تعذر قراءة اعتماد التشغيل للتحقق منه'};
     }
-    let state=['valid','expiring','expired','revoked','mismatch','unavailable','authorized'].includes(supplied?.state)?supplied.state:'unknown';
+    let state=['valid','expiring','expired','not-yet-valid','revoked','mismatch','unavailable','authorized',
+      'verification-unavailable','invalid-evidence'].includes(supplied?.state)?supplied.state:'unknown';
     const rawExpiry=supplied?.expiresAt??supplied?.expires_at??supplied?.validTo??null;
     let expiresAt=null;
     if(rawExpiry!==null){
@@ -101,9 +104,10 @@ export function createComplianceIssuance(dependencies) {
     if(!supplied?.documentMismatch&&(purpose==='stamp'||state==='revoked'||state==='expired'||state==='mismatch')){
       recordComplianceCredentialStatus(db,{state:state==='authorized'?'unknown':state,expiresAt,message,scope:supplied?.scope});
     }
-    if(['valid','expiring'].includes(state)||(purpose!=='stamp'&&state==='authorized'))return {stamp:supplied?.stamp};
+    if(['valid','expiring'].includes(state)||(purpose!=='stamp'&&state==='authorized')||
+        (purpose==='stamp'&&state==='verification-unavailable'&&typeof supplied.stamp==='function'&&expiresAt))return {stamp:supplied?.stamp};
     const reason=state==='revoked'?'الشهادة ملغاة أو موقوفة محليًا؛ أوقف استخدام الاعتماد':state==='expired'?'الشهادة منتهية؛ جددها قبل الإرسال':message||'حالة الشهادة غير مؤكدة؛ تعذر استخدام الاعتماد';
-    throw new CredentialError(state,reason,supplied?.code,supplied?.flags);
+    throw new CredentialError(state,reason,supplied);
   }
 
   async function finalizeAcceptedClearance(db, id, xml) {
@@ -159,7 +163,7 @@ export function createComplianceIssuance(dependencies) {
           return {id:Number(invoiceId),state:'blocked',reason:queued.last_error,replayed:true};
         }
       } catch(error) {
-        if(purpose==='stamp'&&error.state==='unknown')return unknownStamp(invoiceId,error);
+        if(purpose==='stamp'&&['unknown','verification-unavailable','invalid-evidence','not-yet-valid'].includes(error.state))return unknownStamp(invoiceId,error);
         if(purpose==='stamp'&&error.state==='unavailable')return{id:Number(invoiceId),state:'draft',reason:error.message,code:'credential-unavailable'};
         if(queued&&definitiveCredentialFailure(error))blockCredentialWork(db,invoiceId,queued.operation,`credential:${error.state}: ${error.message}`);
         throw error;
@@ -197,7 +201,8 @@ export function createComplianceIssuance(dependencies) {
         assertValidation(signed.xml, await validateXml(signed.xml, { operation: 'simplified-reporting', expectedPih: claimed.invoice.pih }));
         if (extractZatcaQr(signed.xml) !== signed.qr) throw new Error('رمز QR لا يطابق XML الموقع النهائي');
       } catch (error) {
-        const noEvidence=error.state==='unknown'||['revocation-unknown','crl-missing','issuer-missing'].includes(error.code);
+        const noEvidence=['unknown','verification-unavailable','invalid-evidence','not-yet-valid'].includes(error.state)||
+          ['revocation-unknown','crl-missing','issuer-missing'].includes(error.code);
         if (db.prepare("SELECT state FROM regulatory_queue WHERE invoice_id=?").get(invoiceId)?.state === 'sending') {
           const reason=definitiveCredentialFailure(error)?`credential:${error.state}: ${error.message}`:windowsRevocationReason(error.message,error);
           releaseComplianceWork(db,invoiceId,{state:noEvidence?'retry':'blocked',reason});
@@ -206,7 +211,7 @@ export function createComplianceIssuance(dependencies) {
         throw error;
       }
       try {
-        archiveSignedComplianceDocument(db,invoiceId,{content:signed.xml,qr:signed.qr});
+        archiveSignedComplianceDocument(db,invoiceId,{content:signed.xml,qr:signed.qr,revocationAtStamp:signed.revocationAtStamp});
       } catch (error) {
         releaseComplianceWork(db, invoiceId, { state: 'retry', reason: error.message });
         throw error;

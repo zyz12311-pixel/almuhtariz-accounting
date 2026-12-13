@@ -16,6 +16,14 @@ const submit=(operation='clearance')=>transport.submit({operation,uuid:'test-uui
 response={status:401,json:async()=>{throw new Error('invalid json')}};
 assert.equal((await submit()).state,'blocked');
 assert.equal((await submit()).httpStatus,401);
+assert.equal((await submit()).credentialRevoked,undefined);
+response=Response.json({code:'CSID_REVOKED'},{status:403});
+const revokedCredential = await submit();
+assert.equal(revokedCredential.state,'blocked');
+assert.equal(revokedCredential.credentialRevoked,true);
+assert.equal(revokedCredential.errorCode,'csid-revoked');
+response=Response.json({validationResults:{errorMessages:[{code:'certificate-revoked',message:'Invoice signer is revoked'}]}},{status:400});
+assert.equal((await submit()).credentialRevoked,undefined);
 
 response={status:503,json:async()=>({validationResults:{warningMessages:['تأخير مؤقت']}})};
 const unavailable=await submit();

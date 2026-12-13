@@ -49,6 +49,17 @@ try {
   const saved = await fs.readFile(path.join(resultPath(fetched), 'report.json'), 'utf8');
   assert.doesNotMatch(saved, /ISOLATED-SECRET-MUST-NOT-LEAK|test-request|binarySecurityToken/);
 
+  const timedOut = createZatcaDiagnostics({ store: { load: async () => pki.stored }, env, anchors: () => [],
+    requestLink: async () => { throw Object.assign(new Error('simulated endpoint timeout'), { code: 'ETIMEDOUT' }); },
+    verifyWindows: async () => ({ state: 'unknown', code: 'WINDOWS_CHAIN_TIMEOUT' }) });
+  const timeoutReport = await timedOut({ network: true });
+  assert.equal(timeoutReport.status, 'unavailable');
+  assert.deepEqual(timeoutReport.files, ['production_csid.pem']);
+  for (const kind of ['crl', 'ocsp']) {
+    assert.ok(timeoutReport.attempts.some(row => row.kind === kind && row.code === 'ETIMEDOUT'));
+  }
+  assert.ok(timeoutReport.attempts.some(row => row.code === 'WINDOWS_CHAIN_TIMEOUT'));
+
   for (const [crl, code] of [[pki.makeCrl({ expired: true }), 'CRL_EXPIRED'], [pki.makeCrl({ wrongSignature: true }), 'CRL_SIGNATURE'], [Buffer.from('unrelated'), 'CRL_FORMAT']]) {
     const invalid = await run({ issuer: b64(pki.ca.raw), issuerPin: pki.pin, crl: b64(crl) });
     assert.equal(invalid.status, 'partial');
@@ -105,6 +116,7 @@ try {
   assert.equal(publicDiagnosticAddress('2606:4700:4700::1111'), true);
   await assert.rejects(() => requestDiagnosticLink('https://pki.example.org/list', { kind: 'crl', resolve: async () => [{ address: '8.8.8.8', family: 4 }, { address: '127.0.0.1', family: 4 }] }), { code: 'BLOCKED_ADDRESS' });
   await assert.rejects(() => requestDiagnosticLink('https://user:password@pki.example.org/', { kind: 'issuer' }), { code: 'BLOCKED_URL' });
+  await assert.rejects(() => requestDiagnosticLink('http://127.0.0.1:18080/list', { kind: 'crl' }), { code: 'BLOCKED_PORT' });
   if (process.platform === 'win32') await assert.rejects(() => assertLocalPath('\\\\remote.invalid\\shared\\issuer.pem', env), { code: 'LOCAL_NETWORK_PATH' });
   console.log('PASS: diagnostics full, partial, retry, no consent, network loss, missing or mismatched credential, Windows root chain, signed CRL validity, revocation and public-only destinations');
 } finally {

@@ -291,7 +291,7 @@ export const missingCrlBlock = 'credential:unknown:crl-missing';
 export const legacyCrlBlock = 'credential:unknown: تعذر إثبات حالة الشهادة بقائمة إلغاء موقعة وسارية';
 
 export function recordComplianceCredentialStatus(db,{state,expiresAt=null,message='',scope=null,checkedAt=new Date().toISOString()}={}) { return tx(db,()=>{
-  if(!['valid','expiring','expired','revoked','unknown','mismatch','unavailable'].includes(state))throw Error('حالة شهادة الامتثال غير صالحة');
+  if(!['valid','expiring','expired','not-yet-valid','revoked','unknown','verification-unavailable','invalid-evidence','mismatch','unavailable'].includes(state))throw Error('حالة شهادة الامتثال غير صالحة');
   const expiry=expiresAt==null?'':new Date(expiresAt).toISOString(),details=String(message).slice(0,1000);
   const save=(key,value)=>db.prepare('INSERT INTO compliance_state(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value').run(key,String(value));
   preserveLegacyRevocation(db);
@@ -339,7 +339,7 @@ export function releaseComplianceWork(db,id,{state='blocked',reason=''}={}) { re
   return {id:Number(id),state};
 });}
 
-export function archiveSignedComplianceDocument(db,id,{content,qr}) { return tx(db,()=>{
+export function archiveSignedComplianceDocument(db,id,{content,qr,revocationAtStamp}) { return tx(db,()=>{
   const invoice=db.prepare("SELECT * FROM invoices WHERE id=? AND status='draft'").get(id);
   const queue=db.prepare("SELECT operation,state FROM regulatory_queue WHERE invoice_id=?").get(id);
   if(!invoice||queue?.operation!=='reporting'||queue.state!=='sending'||typeof content!=='string'||!content.trim()||typeof qr!=='string'||!qr)throw Error('المستند الموقع غير صالح للأرشفة');
@@ -350,6 +350,11 @@ export function archiveSignedComplianceDocument(db,id,{content,qr}) { return tx(
   db.prepare('INSERT INTO invoice_documents VALUES(?,?,?,?,?,?)').run(id,'signed_xml',content,sha256b64(content),nowIso,nowIso);
   db.prepare('UPDATE invoices SET qr=? WHERE id=?').run(qr,id);
   db.prepare("UPDATE regulatory_queue SET state='ready',last_error='',next_attempt_at=NULL,updated_at=? WHERE invoice_id=?").run(new Date().toISOString(),id);
+  if (revocationAtStamp?.state === 'verification-unavailable') {
+    appendAudit(db,{actor:invoice.created_by,event:'compliance.stamp.verification_unavailable',
+      entity_type:'invoice',entity_id:id,details:{environment:invoice.environment,issuer_id:invoice.issuer_profile_id,
+        source:revocationAtStamp.source,code:revocationAtStamp.code,flags:revocationAtStamp.flags}});
+  }
   return {id:Number(id),state:'ready'};
 });}
 

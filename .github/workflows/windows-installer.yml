@@ -10,7 +10,7 @@ permissions:
   actions: read
 jobs:
   installer:
-    if: github.event_name != 'pull_request' || github.head_ref == 'fix/compliance-lifecycle-main' || github.head_ref == 'fix/zatca-linux-key-windows-build' || github.head_ref == 'fix/zatca-locked-csr-delete' || github.head_ref == 'fix/legacy-zatca-recovery'
+    if: github.event_name != 'pull_request' || github.head_ref == 'fix/compliance-lifecycle-main' || github.head_ref == 'fix/zatca-linux-key-windows-build' || github.head_ref == 'fix/zatca-locked-csr-delete' || github.head_ref == 'fix/legacy-zatca-recovery' || github.head_ref == 'fix/legacy-zatca-issuance-continuity'
     runs-on: windows-latest
     timeout-minutes: 40
     steps:
@@ -117,17 +117,39 @@ jobs:
           if (!(Test-Path $iscc)) { choco install innosetup -y --no-progress; if ($LASTEXITCODE -ne 0) { throw 'Inno Setup installation failed' } }
           & $iscc "/DAppBuildVersion=$env:APP_VERSION" installer/setup.iss
           if ($LASTEXITCODE -ne 0) { throw 'Installer compilation failed' }
-      - shell: pwsh
+      - name: Verify installer, installed files and startup
+        shell: pwsh
+        timeout-minutes: 20
         run: |
           $target = Join-Path $env:RUNNER_TEMP 'Almuhtariz-install-test'
           $installer = "dist/Al-Muhtariz-Accounting-Setup-$env:APP_VERSION.exe"
-          $arguments = '/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART',"/DIR=$target"
+          $setupArguments = '/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART',"/DIR=`"$target`""
+          function Invoke-TestSetup($phase, $expectedExitCode, $extraArgument) {
+            $log = Join-Path $env:RUNNER_TEMP "almuhtariz-$phase.log"
+            $arguments = $setupArguments + "/LOG=`"$log`""
+            if ($extraArgument) { $arguments += $extraArgument }
+            Write-Host "Starting installer test: $phase"
+            $process = Start-Process -FilePath $installer -ArgumentList $arguments -PassThru -WindowStyle Hidden
+            try {
+              Write-Host "Installer test $phase process ID: $($process.Id)"
+              if (!$process.WaitForExit(240000)) {
+                if (!$process.HasExited) { $process.Kill($true) }
+                throw "Installer test timed out: $phase"
+              }
+              if ($process.ExitCode -ne $expectedExitCode) {
+                throw "Installer test $phase exited with $($process.ExitCode), expected $expectedExitCode"
+              }
+              Write-Host "Installer test $phase exited with $($process.ExitCode)"
+            } catch {
+              if (Test-Path -LiteralPath $log) { Get-Content -LiteralPath $log -Tail 30 }
+              throw
+            } finally { $process.Dispose() }
+          }
           $badArchive = Join-Path $env:RUNNER_TEMP 'bad-sdk.zip'
           Set-Content -LiteralPath $badArchive -Value 'invalid SDK'
-          $bad = Start-Process $installer -ArgumentList ($arguments + "/ZatcaSdkArchive=`"$badArchive`"") -Wait -PassThru -WindowStyle Hidden
-          if ($bad.ExitCode -ne 7 -or (Test-Path "$target/runtime/node.exe")) { throw 'Invalid SDK was not rejected before installation' }
-          $p = Start-Process $installer -ArgumentList $arguments -Wait -PassThru -WindowStyle Hidden
-          if ($p.ExitCode -ne 0) { throw "Installer exit $($p.ExitCode)" }
+          Invoke-TestSetup 'invalid-sdk' 7 "/ZatcaSdkArchive=`"$badArchive`""
+          if (Test-Path "$target/runtime/node.exe") { throw 'Invalid SDK was not rejected before installation' }
+          Invoke-TestSetup 'clean-install' 0
           if (!(Test-Path "$target/installer/provision-official-sdk.ps1")) { throw 'Missing installed SDK provisioner' }
           if (!(Test-Path "$target/installer/provision-zatca-crl.mjs") -or !(Test-Path "$target/server/zatca/java/build/CheckCrl.class")) { throw 'Missing installed CRL provisioner or verifier' }
           $sourceCompliance = (Get-FileHash -Algorithm SHA256 -LiteralPath 'web/compliance.js').Hash
@@ -137,13 +159,21 @@ jobs:
           $existingSdk = New-Item -ItemType Directory -Force "$target/runtime/zatca-sdk"
           $sentinel = Join-Path $existingSdk.FullName 'existing-sdk.txt'
           Set-Content -LiteralPath $sentinel -Value 'preserve on upgrade'
-          $upgrade = Start-Process $installer -ArgumentList $arguments -Wait -PassThru -WindowStyle Hidden
-          if ($upgrade.ExitCode -ne 0 -or (Get-Content -LiteralPath $sentinel) -ne 'preserve on upgrade') { throw 'Upgrade failed to preserve the existing SDK' }
+          Invoke-TestSetup 'reinstall-preserving-sdk' 0
+          if ((Get-Content -LiteralPath $sentinel) -ne 'preserve on upgrade') { throw 'Upgrade failed to preserve the existing SDK' }
           $pkg = Get-Content "$target/package.json" -Raw | ConvertFrom-Json
           $desktopPkg = Get-Content "$target/resources/app/package.json" -Raw | ConvertFrom-Json
           if ($pkg.version -ne $env:APP_VERSION -or $desktopPkg.version -ne $env:APP_VERSION) { throw 'Installed version mismatch' }
+          Write-Host 'Starting installed acceptance evidence verification'
           & "$target/runtime/node.exe" --no-warnings "$target/tools/seal-acceptance-evidence.js" --verify-installer-bundle
           if ($LASTEXITCODE -ne 0) { throw 'Installed acceptance evidence verification failed' }
+          Write-Host 'Finished installed acceptance evidence verification'
+      - name: Verify installed CRL provisioning and certificate request recovery
+        shell: pwsh
+        timeout-minutes: 12
+        run: |
+          $target = Join-Path $env:RUNNER_TEMP 'Almuhtariz-install-test'
+          $installer = "dist/Al-Muhtariz-Accounting-Setup-$env:APP_VERSION.exe"
           $env:ALMUHTARIZ_DATA = Join-Path $env:RUNNER_TEMP 'Almuhtariz-test-data'
           $env:ZATCA_JAVA = "$target/runtime/java/bin/java.exe"
           $env:ZATCA_XMLSEC_HELPER_DIR = "$target/server/zatca/java/build"
@@ -151,34 +181,77 @@ jobs:
           $env:ZATCA_OPENSSL = (Resolve-Path 'C:/Program Files/Git/usr/bin/openssl.exe').Path
           $env:ZATCA_QA_INSTALL_ROOT = $target
           $env:ZATCA_QA_REINSTALLER = (Resolve-Path $installer).Path
+          Write-Host 'Starting installed CRL provisioning and reinstall'
           node --no-warnings tests/zatca-revocation.js
           if ($LASTEXITCODE -ne 0) { throw 'Installed CRL provisioning and reinstall smoke test failed' }
+          Write-Host 'Finished installed CRL provisioning and reinstall'
+          Write-Host 'Starting recovery of installed certificate requests'
           & "$target/runtime/node.exe" --no-warnings tests/zatca-failure-injection.js
           if ($LASTEXITCODE -ne 0) { throw 'Installed certificate request closure test failed' }
+          Write-Host 'Finished recovery of installed certificate requests'
+      - name: Verify installed Java and server startup
+        shell: pwsh
+        timeout-minutes: 5
+        run: |
+          $target = Join-Path $env:RUNNER_TEMP 'Almuhtariz-install-test'
+          $env:ALMUHTARIZ_DATA = Join-Path $env:RUNNER_TEMP 'Almuhtariz-test-data'
+          $env:ZATCA_JAVA = "$target/runtime/java/bin/java.exe"
+          $javaHelpers = "$target/server/zatca/java/build"
+          $javaLibraries = (Get-ChildItem "$target/tools/zatca-lib" -Filter '*.jar').FullName -join ';'
           $env:PORT = '19300'
-          $cp = "$env:ZATCA_XMLSEC_HELPER_DIR;$env:ZATCA_XMLSEC_CLASSPATH"
+          $cp = "$javaHelpers;$javaLibraries"
+          Write-Host 'Starting installed Java smoke test'
           '<root b="2" a="1"/>' | & $env:ZATCA_JAVA -cp $cp C14n11 subtree
           if ($LASTEXITCODE -ne 0) { throw 'Installed Java smoke test failed' }
-          $server = Start-Process "$target/runtime/node.exe" -ArgumentList '--no-warnings',"$target/server/index.js" -WorkingDirectory $target -PassThru
+          Write-Host 'Finished installed Java smoke test'
+          $env:ZATCA_XMLSEC_HELPER_DIR = $javaHelpers
+          $env:ZATCA_XMLSEC_CLASSPATH = $javaLibraries
+          Write-Host 'Starting installed server health check'
+          $server = Start-Process "$target/runtime/node.exe" -ArgumentList '--no-warnings',"`"$target/server/index.js`"" -WorkingDirectory $target -PassThru -WindowStyle Hidden
           try {
             $ok = $false
             for ($i=0; $i -lt 30; $i++) {
+              if ($server.HasExited) { throw "Installed server exited with code $($server.ExitCode)" }
               try { $response = Invoke-WebRequest http://127.0.0.1:19301/ -TimeoutSec 3; if ($response.StatusCode -eq 200) { $ok=$true; break } } catch {}
               Start-Sleep -Seconds 1
             }
-            if ($ok) { $health = Invoke-RestMethod http://127.0.0.1:19301/api/health; if ($health.version -ne $env:APP_VERSION) { throw 'Server version mismatch' } }
+            if ($ok) { $health = Invoke-RestMethod http://127.0.0.1:19301/api/health -TimeoutSec 5; if ($health.version -ne $env:APP_VERSION) { throw 'Server version mismatch' } }
             if (!$ok -or !(Test-Path "$env:ALMUHTARIZ_DATA/smartz.db")) { throw 'Installed application failed startup' }
-          } finally { Stop-Process -Id $server.Id -ErrorAction SilentlyContinue }
-      - shell: pwsh
+            Write-Host 'Finished installed server health check'
+          } finally {
+            try {
+              if (!$server.HasExited) {
+                Write-Host "Stopping installed server and its child processes ($($server.Id))"
+                $server.Kill($true)
+                if (!$server.WaitForExit(15000)) { throw 'Installed server shutdown timed out' }
+              }
+              Write-Host 'Installed server stopped'
+            } finally { $server.Dispose() }
+          }
+      - name: Verify installed desktop startup and shutdown
+        shell: pwsh
+        timeout-minutes: 3
         run: |
           $target = Join-Path $env:RUNNER_TEMP 'Almuhtariz-install-test'
+          Write-Host 'Starting installed desktop window check'
           $desktop = Start-Process "$target/Almuhtariz.exe" -PassThru
           try {
             Start-Sleep -Seconds 15
             $desktop.Refresh()
             if ($desktop.HasExited -or $desktop.MainWindowHandle -eq 0) { throw 'Desktop window did not open' }
+            Write-Host 'Finished installed desktop window check'
           } finally {
-            if (!$desktop.HasExited) { $desktop.CloseMainWindow() | Out-Null; if (!$desktop.WaitForExit(15000)) { Stop-Process -Id $desktop.Id -Force; throw 'Desktop shutdown timed out' } }
+            try {
+              if (!$desktop.HasExited) {
+                Write-Host "Closing installed desktop window ($($desktop.Id))"
+                $desktop.CloseMainWindow() | Out-Null
+                if (!$desktop.WaitForExit(15000)) {
+                  if (!$desktop.HasExited) { $desktop.Kill($true) }
+                  throw 'Desktop shutdown timed out'
+                }
+              }
+              Write-Host 'Installed desktop stopped'
+            } finally { $desktop.Dispose() }
           }
       - name: Upgrade from Windows installer 0.10.13701
         shell: pwsh
@@ -208,6 +281,31 @@ jobs:
           $target = Join-Path $env:RUNNER_TEMP 'Almuhtariz-install-test'
           $env:ALMUHTARIZ_QA_SETUP_BASELINE = Join-Path $previous 'Al-Muhtariz-Accounting-Setup-0.10.13701.exe'
           $env:ALMUHTARIZ_QA_BASELINE_VERSION = '0.10.13701'
+          $env:ALMUHTARIZ_QA_SETUP_CANDIDATE = (Resolve-Path "dist/Al-Muhtariz-Accounting-Setup-$env:APP_VERSION.exe").Path
+          $env:ALMUHTARIZ_DIAGNOSTICS_BUILD_ROOT = $target
+          $env:ALMUHTARIZ_DIAGNOSTICS_PLAYWRIGHT = (Resolve-Path 'node_modules/playwright/index.mjs').Path
+          $env:ALMUHTARIZ_DIAGNOSTICS_BROWSER = (Resolve-Path "${env:ProgramFiles(x86)}/Microsoft/Edge/Application/msedge.exe").Path
+          $env:ALMUHTARIZ_QA_DIAGNOSTIC_GATING = '1'
+          & "$target/runtime/node.exe" --no-warnings tests/zatca-diagnostics-upgrade.js
+          exit $LASTEXITCODE
+      - name: Upgrade from Windows installer 0.10.15301
+        if: github.ref_name == 'fix/legacy-zatca-issuance-continuity' || github.head_ref == 'fix/legacy-zatca-issuance-continuity'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $archive = Join-Path $env:RUNNER_TEMP 'Almuhtariz-0.10.15301.zip'
+          $previous = Join-Path $env:RUNNER_TEMP 'Almuhtariz-0.10.15301'
+          $url = 'https://api.github.com/repos/zyz12311-pixel/almuhtariz-accounting/actions/artifacts/16640650154/zip'
+          Invoke-WebRequest -Uri $url -Headers @{ Authorization = "Bearer $env:GH_TOKEN" } -OutFile $archive
+          Remove-Item Env:GH_TOKEN
+          if ((Get-FileHash -LiteralPath $archive).Hash -ne 'bedce866c52bbd890d066169331767b8b0cb095ebe89441401f31cbff51e4657') {
+            throw 'The 0.10.15301 installer artifact did not match its published SHA-256'
+          }
+          Expand-Archive -LiteralPath $archive -DestinationPath $previous
+          $target = Join-Path $env:RUNNER_TEMP 'Almuhtariz-install-test'
+          $env:ALMUHTARIZ_QA_SETUP_BASELINE = Join-Path $previous 'Al-Muhtariz-Accounting-Setup-0.10.15301.exe'
+          $env:ALMUHTARIZ_QA_BASELINE_VERSION = '0.10.15301'
           $env:ALMUHTARIZ_QA_SETUP_CANDIDATE = (Resolve-Path "dist/Al-Muhtariz-Accounting-Setup-$env:APP_VERSION.exe").Path
           $env:ALMUHTARIZ_DIAGNOSTICS_BUILD_ROOT = $target
           $env:ALMUHTARIZ_DIAGNOSTICS_PLAYWRIGHT = (Resolve-Path 'node_modules/playwright/index.mjs').Path

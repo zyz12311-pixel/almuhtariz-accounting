@@ -29,6 +29,15 @@ jobs:
       - name: Compliance UI browser smoke
         shell: pwsh
         run: node --no-warnings tests/compliance-ui-browser-smoke.js
+      - name: Sandbox onboarding with a matching certificate
+        env:
+          AL_MUHTARIZ_TEST_SANDBOX: '1'
+        run: node --no-warnings tests/zatca-onboarding-http-integration.js
+      - name: Sandbox onboarding rejects and retains a mismatched certificate response
+        env:
+          AL_MUHTARIZ_TEST_SANDBOX: '1'
+          AL_MUHTARIZ_TEST_SANDBOX_MISMATCH: '1'
+        run: node --no-warnings tests/zatca-onboarding-http-integration.js
   test-zatca-crl:
     runs-on: windows-latest
     steps:

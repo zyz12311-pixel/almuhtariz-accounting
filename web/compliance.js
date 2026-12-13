@@ -1,5 +1,7 @@
 const stateLabels={blocked:'محجوب',ready:'جاهز',sending:'قيد الإرسال',accepted:'مقبول',rejected:'مرفوض',retry:'إعادة محاولة'};
-const credentialLabels={valid:'سارية',expiring:'قريبة الانتهاء',expired:'منتهية',revoked:'ملغاة',unknown:'غير مؤكدة',unconfigured:'غير مهيأة'};
+const credentialLabels={valid:'سارية',expiring:'قريبة الانتهاء',expired:'منتهية',revoked:'ملغاة',unknown:'غير مؤكدة',
+ 'verification-unavailable':'تعذّر الوصول إلى دليل الإلغاء','invalid-evidence':'دليل الإلغاء غير صالح',
+ 'not-yet-valid':'لم يبدأ السريان',mismatch:'غير مطابقة',unavailable:'الاعتماد غير متاح',unconfigured:'غير مهيأة'};
 const issuerScopeLabels={central_server:'الخادم المركزي للمنشأة',independent_branch:'خادم فرع مستقل'};
 const issuerKeyStateLabels={generated:'مولد ومحفوظ داخل DPAPI',missing:'لم يولّد بعد',identity_required:'أنشئ ملف الوحدة أولاً',identity_mismatch:'المخزن لا يطابق هوية الوحدة',invalid:'المفتاح المحفوظ غير صالح',unavailable:'DPAPI غير متاح على هذا الخادم'};
 const csidTypeLabels={compliance:'CSID الامتثال',production:'CSID الإنتاج'};
@@ -189,6 +191,12 @@ export async function renderCompliance({api,shell,esc,loadSignal}){
       ${issuer&&issuerKey?.state==='missing'&&issuer.company_vat_matches&&!state.certificate_migration_required?'<button type="button" class="p" id="compliance-generate-key">توليد مفتاح ECDSA داخل مخزن DPAPI</button>':''}
       <p id="compliance-key-result" role="status">${esc(issuerKey?.error||'')}</p>
       <p>${esc(state.credential.message||'لا توجد شهادة مهيأة أو حالة صلاحية موثقة.')}</p>
+      ${state.credential.verification ? `<dl class="compliance-facts">
+        <div><dt>نتيجة التحقق من الإلغاء</dt><dd>${esc(credentialLabels[state.credential.verification.state]||'غير مؤكدة')}</dd></div>
+        <div><dt>مصدر التحقق</dt><dd>${esc(state.credential.verification.source||'—')}</dd></div>
+        <div><dt>آخر محاولة تحقق</dt><dd>${esc(dateLabel(state.credential.verification.last_attempt_at))}</dd></div>
+        <div><dt>آخر تحقق ناجح</dt><dd>${esc(dateLabel(state.credential.verification.last_success_at))}</dd></div>
+      </dl><p dir="auto">${esc(state.credential.verification.flags||state.credential.verification.code||'')}</p>` : ''}
   ${state.certificate_migration_required?'<div class="compliance-alert" role="status"><strong>بيانات قديمة غير محمية في قاعدة البيانات</strong><span>انقلها إلى مخزن DPAPI قبل أي إعداد آخر. لن تظهر قيم الشهادة أو المفتاح.</span><button type="button" id="compliance-migrate-legacy">نقل إلى مخزن DPAPI</button></div>':''}
       <p id="compliance-migration-result" role="status"></p>
       <div class="compliance-actions">

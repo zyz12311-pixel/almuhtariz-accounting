@@ -52,6 +52,16 @@ function safeLogEntry(environment,operation,httpStatus,state,errorCode,errorMess
   };
 }
 
+function revokedAuthenticationResponse(body, status) {
+  const code = body?.errorCode ?? body?.error_code ?? body?.code ?? body?.details?.errorCode;
+  if (typeof code !== 'string') return null;
+  const normalized = code.toLowerCase().replaceAll('_', '-');
+  const matches = ['authentication-certificate-revoked','csid-revoked'].includes(normalized) ||
+    ((status === 401 || status === 403) && normalized === 'certificate-revoked');
+  return matches ? {state:'blocked',reason:'credential:revoked: أكدت الهيئة إلغاء اعتماد المصادقة',
+    httpStatus:status,errorCode:normalized,credentialRevoked:true} : null;
+}
+
 export function createTransport({environment='simulation',binarySecurityToken,secret,fetchImpl=globalThis.fetch}){
   if(!Object.hasOwn(BASES,environment))throw Error('بيئة الهيئة غير صالحة');
   if(environment!=='simulation'&&(!binarySecurityToken||!secret))throw Error('شهادة الجهاز وبيانات مصادقته غير مهيأة');
@@ -71,13 +81,20 @@ export function createTransport({environment='simulation',binarySecurityToken,se
       return{state,reason:(operation==='clearance'?'transport: ':'')+(timeout?'انتهت مهلة الاتصال بالهيئة؛ يجب تسوية نتيجة الطلب قبل إعادته':'انقطع الاتصال بالهيئة؛ يجب تسوية نتيجة الطلب قبل إعادته'),errorCode:error.code||error.name};
      }
      if(response.status===401||response.status===403){
+      let body;
+      try { body=await response.json(); } catch { /* Ordinary authentication failure. */ }
+      const revoked = revokedAuthenticationResponse(body,response.status);
+      if (revoked) return revoked;
       const entry=safeLogEntry(environment,operation,response.status,'blocked',null,`auth: رفضت الهيئة المصادقة (${response.status})`);
       recordConnectionLog(entry);
       return{state:'blocked',reason:`auth: رفضت الهيئة المصادقة (${response.status})؛ تحقق من الشهادة وبياناتها`,httpStatus:response.status};
      }
      if(response.status===409){
-      let details={};
-      try{details=extractZatcaDetails(await response.json());}catch{}
+      let body;
+      try{body=await response.json();}catch{}
+      const revoked = revokedAuthenticationResponse(body,response.status);
+      if (revoked) return revoked;
+      const details=extractZatcaDetails(body);
       const state = operation === 'clearance' ? 'blocked' : 'rejected';
       const reason = (state === 'blocked' ? 'transport: ' : '') + (details.errorMessage||`رفضت الهيئة الطلب بسبب تعارض (HTTP 409)${details.errorCode?'; ZATCA: '+details.errorCode:''}`);
       const entry=safeLogEntry(environment,operation,response.status,state,details.errorCode,reason);
@@ -97,6 +114,10 @@ export function createTransport({environment='simulation',binarySecurityToken,se
      }
      const details=extractZatcaDetails(result);
      const errors=messages(details.validationErrors||result.validationResults?.errorMessages),warnings=messages(details.warningMessages||result.validationResults?.warningMessages);
+     if (response.status>=400 && response.status<500) {
+       const revoked = revokedAuthenticationResponse(result,response.status);
+       if (revoked) return revoked;
+     }
      if(response.status===429||response.status>=500)return{state:response.status===429||operation==='reporting'?'retry':'blocked',reason:(operation==='clearance'&&response.status>=500?'transport: ':'')+`استجابة مؤقتة من الهيئة (${response.status})`,httpStatus:response.status,result,warnings};
      if(response.status<200||response.status>=300){
       const entry=safeLogEntry(environment,operation,response.status,'rejected',details.errorCode,details.errorMessage||`رفضت الهيئة الطلب (HTTP ${response.status})`);
