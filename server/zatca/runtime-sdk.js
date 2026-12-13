@@ -8,7 +8,7 @@ import { fileURLToPath } from 'node:url';
 import { DOMParser } from '@xmldom/xmldom';
 import { parseSdkResult } from './sdk-result.js';
 import { signInvoiceXmlWithKsp } from './signature.js';
-import { requireCertificateRevocationEvidence } from './revocation.js';
+import { requireCertificateRevocationEvidence, revocationSourceUnavailable } from './revocation.js';
 
 const run = promisify(execFile);
 export function archivedSigningCertificate(xml) {
@@ -179,16 +179,22 @@ export async function signWithKsp({ invoiceXml, keyName, certificatePem, environ
   return signWithKspKey({ invoiceXml, keyName, certificatePem, expectedPih });
 }
 
-export async function prepareOperatingStamp({ keyName, privateKeyPem, certificatePem, environment }, verifyStatus) {
+export function productionIssuerMatches(certificate) {
+  return /^PRZEINVOICESCA\d+-CA$/i.test(certificate.toLegacyObject().issuer.CN ?? '');
+}
+
+export async function prepareOperatingStamp({ keyName, privateKeyPem, certificatePem, environment }, verifyStatus,
+  { allowOffline = false } = {}) {
+  const authorized = proof => proof.state === 'valid' || (allowOffline && revocationSourceUnavailable(proof));
   const proof = await verifyStatus();
-  if (proof.state !== 'valid') return proof;
+  if (!authorized(proof)) return proof;
   const guarded = sign => async invoice => {
     let current = proof;
     // Windows checks freshness at verification time without exposing an evidence expiry.
-    if (proof.source === 'windows-chain' || proof.validUntil <= Date.now()) {
+    if (proof.state !== 'valid' || proof.source === 'windows-chain' || proof.validUntil <= Date.now()) {
       current = await verifyStatus();
       const expiredProof = current.state === 'valid' && current.validUntil <= Date.now();
-      if (current.state !== 'valid' || expiredProof) {
+      if (!authorized(current) || expiredProof) {
         const message = current.state === 'revoked' ? 'الشهادة ملغاة وفق دليل تحقق محفوظ' :
           current.state === 'expired' ? 'الشهادة منتهية الصلاحية' : 'تعذر إثبات حالة الشهادة قبل الختم الإلكتروني.';
         throw Object.assign(new Error(message), {
@@ -196,10 +202,12 @@ export async function prepareOperatingStamp({ keyName, privateKeyPem, certificat
         });
       }
     }
-    return sign(invoice);
+    const signed = await sign(invoice);
+    return current.state === 'valid' ? signed : { ...signed, revocationAtStamp: current };
   };
+  const status = proof.state === 'valid' ? proof : { ...proof, state:'unverified-offline-allowed' };
   if (keyName) {
-    return { ...proof, stamp: guarded(({ invoiceXml, expectedPih }) => signWithKspKey({ invoiceXml, keyName, certificatePem, expectedPih })) };
+    return { ...status, stamp: guarded(({ invoiceXml, expectedPih }) => signWithKspKey({ invoiceXml, keyName, certificatePem, expectedPih })) };
   }
   if (privateKeyPem && environment !== 'production') {
     return { ...proof, stamp: guarded(({ invoiceXml }) => signWithSoftwareKey({ invoiceXml, privateKeyPem, certificatePem })) };
@@ -207,8 +215,14 @@ export async function prepareOperatingStamp({ keyName, privateKeyPem, certificat
   return { state: 'unavailable', message: 'مفتاح التوقيع غير متاح' };
 }
 
-export function prepareLinkedOperatingStamp(credential, verifyStatus) {
-  return prepareOperatingStamp(credential, verifyStatus);
+export function prepareLinkedOperatingStamp(credential, verifyStatus, { activated = false } = {}) {
+  const production = credential.environment === 'production';
+  if (production && !productionIssuerMatches(new X509Certificate(credential.certificatePem))) {
+    return { state:'mismatch', code:'issuer-mismatch', message:'اسم مُصدر الشهادة لا يطابق نمط اعتماد الإنتاج' };
+  }
+  // The issuer label is a sanity check. Only the already-linked, activated
+  // production credential is eligible for this review branch's offline policy.
+  return prepareOperatingStamp(credential, verifyStatus, { allowOffline:production && activated && Boolean(credential.keyName) });
 }
 
 async function signWithKspKey({ invoiceXml, keyName, certificatePem, expectedPih }) {

@@ -11,6 +11,10 @@ import { verifyWindowsCertificate, windowsEvidenceFailure, windowsRevocationReas
 const run = promisify(execFile);
 const windowsChecks = new Map();
 
+export function revocationSourceUnavailable(proof) {
+  return proof?.state === 'verification-unavailable' || proof?.state === 'incomplete-chain';
+}
+
 async function checkWindows(leaf, scopeKey) {
   const key = JSON.stringify([scopeKey, leaf.fingerprint256]);
   const previous = windowsChecks.get(key);
@@ -19,7 +23,7 @@ async function checkWindows(leaf, scopeKey) {
   const pending = { result, until: Infinity };
   windowsChecks.set(key, pending);
   const proof = await result;
-  if (['verification-unavailable', 'incomplete-chain'].includes(windowsEvidenceFailure(proof).state)) {
+  if (revocationSourceUnavailable(windowsEvidenceFailure(proof))) {
     pending.until = Date.now() + 30_000;
     if (windowsChecks.size > 32) {
       for (const [id, entry] of windowsChecks) {

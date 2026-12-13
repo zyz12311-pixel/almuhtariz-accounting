@@ -289,9 +289,10 @@ export function recordComplianceOutcome(db,id,{state,startedAt,reason='',respons
 
 export const missingCrlBlock = 'credential:unknown:crl-missing';
 export const legacyCrlBlock = 'credential:unknown: تعذر إثبات حالة الشهادة بقائمة إلغاء موقعة وسارية';
+export const incompleteChainBlock = 'credential:incomplete-chain';
 
 export function recordComplianceCredentialStatus(db,{state,expiresAt=null,message='',scope=null,checkedAt=new Date().toISOString()}={}) { return tx(db,()=>{
-  if(!['valid','expiring','expired','not-yet-valid','revoked','unknown','verification-unavailable','incomplete-chain','invalid-evidence','mismatch','unavailable'].includes(state))throw Error('حالة شهادة الامتثال غير صالحة');
+  if(!['valid','expiring','expired','not-yet-valid','revoked','unknown','verification-unavailable','incomplete-chain','invalid-evidence','mismatch','unavailable','unverified-offline-allowed'].includes(state))throw Error('حالة شهادة الامتثال غير صالحة');
   const expiry=expiresAt==null?'':new Date(expiresAt).toISOString(),details=String(message).slice(0,1000);
   const save=(key,value)=>db.prepare('INSERT INTO compliance_state(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value').run(key,String(value));
   preserveLegacyRevocation(db);
@@ -302,11 +303,11 @@ export function recordComplianceCredentialStatus(db,{state,expiresAt=null,messag
 
 export function resumeCrlBlockedWork(db,id,operation) { return tx(db,()=>{
   const result=db.prepare(`UPDATE regulatory_queue SET state='retry',next_attempt_at=NULL,last_error='',updated_at=?
-    WHERE invoice_id=? AND operation=? AND state='blocked' AND last_error IN (?,?)
+    WHERE invoice_id=? AND operation=? AND state='blocked' AND (last_error IN (?,?) OR (operation='reporting' AND last_error=?))
     AND NOT EXISTS (SELECT 1 FROM regulatory_attempts WHERE invoice_id=? AND (response_code IS NULL OR response_code<>429 OR outcome<>'retry'))
     AND NOT EXISTS (SELECT 1 FROM clearance_response_archive WHERE invoice_id=?)
     AND NOT EXISTS (SELECT 1 FROM invoice_documents WHERE invoice_id=? AND kind='cleared_xml')`)
-    .run(new Date().toISOString(),id,operation,missingCrlBlock,legacyCrlBlock,id,id,id);
+    .run(new Date().toISOString(),id,operation,missingCrlBlock,legacyCrlBlock,incompleteChainBlock,id,id,id);
   return Boolean(result.changes);
 });}
 
@@ -350,10 +351,10 @@ export function archiveSignedComplianceDocument(db,id,{content,qr,revocationAtSt
   db.prepare('INSERT INTO invoice_documents VALUES(?,?,?,?,?,?)').run(id,'signed_xml',content,sha256b64(content),nowIso,nowIso);
   db.prepare('UPDATE invoices SET qr=? WHERE id=?').run(qr,id);
   db.prepare("UPDATE regulatory_queue SET state='ready',last_error='',next_attempt_at=NULL,updated_at=? WHERE invoice_id=?").run(new Date().toISOString(),id);
-  if (revocationAtStamp?.state === 'verification-unavailable') {
+  if (['verification-unavailable','incomplete-chain'].includes(revocationAtStamp?.state)) {
     appendAudit(db,{actor:invoice.created_by,event:'compliance.stamp.verification_unavailable',
       entity_type:'invoice',entity_id:id,details:{environment:invoice.environment,issuer_id:invoice.issuer_profile_id,
-        source:revocationAtStamp.source,code:revocationAtStamp.code,flags:revocationAtStamp.flags}});
+        state:revocationAtStamp.state,source:revocationAtStamp.source,code:revocationAtStamp.code,flags:revocationAtStamp.flags}});
   }
   return {id:Number(id),state:'ready'};
 });}

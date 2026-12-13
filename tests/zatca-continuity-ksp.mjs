@@ -7,6 +7,7 @@ import path from 'node:path';
 import { createApp } from '../server/index.js';
 import { seedCompany, setSetting } from '../server/core.js';
 import { openDb } from '../server/db.js';
+import { appendAudit } from '../server/audit.js';
 import { hashPass, nowRiyadh } from '../server/lib.js';
 import { certificateRevocationEvidence } from '../server/zatca/revocation.js';
 import { createZatcaCsrWithKsp, verifyZatcaCsr } from '../server/zatca/csr.js';
@@ -64,19 +65,18 @@ globalThis.fetch = async (url, options) => {
   const { uuid, invoiceHash, invoice } = JSON.parse(options.body);
   calls.push({uuid,hash:invoiceHash,xml:Buffer.from(invoice,'base64').toString('utf8')});
   if (calls.length===1) throw Object.assign(new TypeError('Isolated connection loss'),{code:'ECONNRESET'});
+  if (env==='production' && calls.length===4) return Response.json({errors:[{code:'CSID_REVOKED'}]},{status:403});
   return Response.json({reportingStatus:'REPORTED'});
 };
 try {
   await generateKey(keyName, { production: true });
   created = true;
   const key = await getKeyMetadata(keyName);
-  const pki = diagnosticPki({ publicKey: createPublicKey(key.publicKeyPem), hostless: true, directIssuer: true });
+  const pki = diagnosticPki({ publicKey: createPublicKey(key.publicKeyPem), hostless: true, directIssuer: true,issuerName:'PRZEINVOICESCA1-CA' });
   assert.equal(await isKeyExportable(keyName), false);
   const challenge = Buffer.from(`local non-financial key test ${randomUUID()}`);
   assert.ok(verify('sha256',challenge,pki.leaf.publicKey,await sign(keyName,challenge)));
-  // This pin belongs only to the generated fixture. Its AIA/CDP contain hostless
-  // LDAP URLs, so the isolated production-mode test cannot contact a CRL server.
-  if (env==='production') process.env[`${prefix}_ONLINE_ISSUER_SHA256`] = pki.pin;
+  // Hostless LDAP links leave revocation to the normal Windows engine in Production.
   const credentials = { username:'owner',password:'isolated-fixture-password' };
   const csrConfig = { commonName:'CONTINUITY-TEST', serialNumber:`1-TST|2-TST|3-${scopeId}`,
     organizationIdentifier:'300000000000003', organizationUnitName:'Riyadh', organizationName:'Outage test seller',
@@ -104,6 +104,7 @@ try {
     set.run('csr_pem',csrPem);
     set.run('csr_fingerprint',csrFingerprint);
     set.run('csr_config',JSON.stringify(csrConfig));
+    if(env==='production') appendAudit(initial,{actor:1,event:'compliance.production_activated',entity_type:'compliance_flow',entity_id:'production',details:{confirmed_by:1}});
   } finally { initial.close(); }
   const options = {
     dbFile, licensePath:path.join(root,'license.json'), releaseEnvironment:env, complianceSecretStore:store,
@@ -128,14 +129,15 @@ try {
     assert.fail(`Expected a periodic verification result. Last result: ${JSON.stringify(readVerification())}`);
   };
   const checkUnavailable = state => {
-    assert.equal(state.state,'verification-unavailable');
+    assert.equal(state.state,env==='production'?'incomplete-chain':'verification-unavailable');
+    if(env==='production') assert.match(state.flags,/PartialChain/);
     assert.equal(state.last_success_at,null);
   };
   const startup = await waitForVerification(() => true);
   checkUnavailable(startup);
   checkUnavailable(await waitForVerification(state => state.last_attempt_at > startup.last_attempt_at));
   assert.equal(calls.length,0);
-  assert.equal((await certificateRevocationEvidence(pki.leaf,env)).state,'verification-unavailable');
+  checkUnavailable({...await certificateRevocationEvidence(pki.leaf,env),last_success_at:null});
   assert.equal((await certificateRevocationEvidence(pki.leaf,'sandbox')).source,'test-environment');
   const item = await http('POST','/api/items',{name_ar:'Outage test item',item_kind:'product',track_stock:true,
     opening_qty:10,opening_unit_cost:25,unit_price:'100.00',vat_rate:15});
@@ -175,17 +177,22 @@ try {
     assert.deepEqual(movement.map(row => row.delta_micro),[-1000000]);
     return { invoice,document };
   }
-  const draft = await http('POST','/api/pos/sales',sale);
-  assert.equal(draft.data.state,'draft',JSON.stringify(draft.data));
-  assert.equal(app.db.prepare("SELECT count(*) AS n FROM invoice_documents WHERE kind='signed_xml'").get().n,0);
-  assert.equal(app.db.prepare("SELECT value FROM compliance_state WHERE key='credential_status'").get().value,'verification-unavailable');
   const issuerFile = process.env[`${prefix}_ISSUER_CA`];
   const crlFile = process.env[`${prefix}_CRL`];
-  await fs.writeFile(issuerFile,pki.ca.toString());
-  await fs.writeFile(crlFile,pki.makeCrl());
+  if (env==='simulation') {
+    const draft = await http('POST','/api/pos/sales',sale);
+    assert.equal(draft.data.state,'draft',JSON.stringify(draft.data));
+    assert.equal(app.db.prepare("SELECT count(*) AS n FROM invoice_documents WHERE kind='signed_xml'").get().n,0);
+    await fs.writeFile(issuerFile,pki.ca.toString());
+    await fs.writeFile(crlFile,pki.makeCrl());
+  }
   const {invoice,document} = await issue(sale);
-  assert.equal(invoice.id,draft.data.id);
-  await fs.unlink(crlFile);
+  if (env==='production') {
+    assert.equal(app.db.prepare("SELECT value FROM compliance_state WHERE key='credential_status'").get().value,'unverified-offline-allowed');
+    const advisory=JSON.parse(app.db.prepare("SELECT details FROM audit_events WHERE event='compliance.stamp.verification_unavailable'").get().details);
+    assert.equal(advisory.state,'incomplete-chain');
+    assert.match(advisory.flags,/PartialChain/);
+  } else await fs.unlink(crlFile);
   const before = await http('POST','/api/compliance/reporting/run',{});
   assert.equal(before.data.results[0].state,'retry');
   await close();
@@ -201,15 +208,14 @@ try {
   assert.equal(calls[1].xml,document.content);
   assert.equal(app.db.prepare("SELECT count(*) AS n FROM invoices WHERE status='issued'").get().n,1);
   assert.equal(app.db.prepare("SELECT count(*) AS n FROM journal_entries WHERE source_type='invoice' AND source_id=?").get(invoice.id).n,1);
-  await fs.writeFile(crlFile,pki.makeCrl());
+  if(env==='simulation') await fs.writeFile(crlFile,pki.makeCrl());
   const {invoice:second} = await issue({...sale,request_id:randomUUID()},invoice);
   await issue({...sale,request_id:randomUUID()},second);
-  assert.equal(app.db.prepare("SELECT count(*) AS n FROM audit_events WHERE event='compliance.stamp.verification_unavailable'").get().n,0);
+  assert.equal(app.db.prepare("SELECT count(*) AS n FROM audit_events WHERE event='compliance.stamp.verification_unavailable'").get().n,env==='production'?3:0);
+  await fs.writeFile(issuerFile,pki.ca.toString());
   await fs.writeFile(crlFile,pki.makeCrl({wrongSignature:true}));
-  const after = await http('POST','/api/compliance/reporting/run',{});
-  assert.deepEqual(after.data.results.map(result => result.state),['accepted','accepted']);
   await http('POST','/api/pos/sales',sale);
-  assert.equal(calls.length,4);
+  assert.equal(calls.length,2);
   assert.equal(app.db.prepare("SELECT count(*) AS n FROM invoices WHERE status='issued'").get().n,3);
   assert.equal(app.db.prepare("SELECT count(*) AS n FROM journal_entries WHERE source_type='invoice'").get().n,3);
   assert.equal(app.db.prepare('SELECT SUM(delta_micro) AS qty FROM stock_movements WHERE item_id=?').get(item.data.id).qty,7000000);
@@ -244,8 +250,12 @@ try {
     current = stored;
     await fs.writeFile(process.env[`${prefix}_CRL`],pki.makeCrl({wrongSignature:true}));
   });
-  await blocked('revoked',() => fs.writeFile(process.env[`${prefix}_CRL`],pki.makeCrl({revoked:true})));
-  await fs.unlink(process.env[`${prefix}_CRL`]);
+  const after = await http('POST','/api/compliance/reporting/run',{});
+  assert.deepEqual(after.data.results.map(result => result.state),['accepted',env==='production'?'blocked':'accepted']);
+  if (env==='simulation') await blocked('revoked',() => fs.writeFile(crlFile,pki.makeCrl({revoked:true})));
+  await fs.unlink(crlFile);
+  await close();
+  await start();
   await blocked('revoked',() => {});
   assert.equal(calls.length,4);
   assert.equal(app.db.prepare("SELECT count(*) AS n FROM journal_entries WHERE source_type='invoice'").get().n,3);

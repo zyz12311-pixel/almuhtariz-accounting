@@ -1,6 +1,7 @@
 const stateLabels={blocked:'محجوب',ready:'جاهز',sending:'قيد الإرسال',accepted:'مقبول',rejected:'مرفوض',retry:'إعادة محاولة'};
 const credentialLabels={valid:'سارية',expiring:'قريبة الانتهاء',expired:'منتهية',revoked:'ملغاة',unknown:'غير مؤكدة',
  'verification-unavailable':'تعذّر الوصول إلى دليل الإلغاء','incomplete-chain':'سلسلة الثقة غير مكتملة','invalid-evidence':'دليل الإلغاء غير صالح',
+ 'unverified-offline-allowed':'جاهز محليًا في وضع الاختبار؛ حالة الإلغاء غير مؤكدة',
  'not-yet-valid':'لم يبدأ السريان',mismatch:'غير مطابقة',unavailable:'الاعتماد غير متاح',unconfigured:'غير مهيأة'};
 const issuerScopeLabels={central_server:'الخادم المركزي للمنشأة',independent_branch:'خادم فرع مستقل'};
 const issuerKeyStateLabels={generated:'مولد ومحفوظ داخل DPAPI',missing:'لم يولّد بعد',identity_required:'أنشئ ملف الوحدة أولاً',identity_mismatch:'المخزن لا يطابق هوية الوحدة',invalid:'المفتاح المحفوظ غير صالح',unavailable:'DPAPI غير متاح على هذا الخادم'};
@@ -117,7 +118,7 @@ export async function renderCompliance({api,shell,esc,loadSignal}){
         <div><dt>الختم المحلي</dt><dd>${esc(label(operations.stamp))}</dd></div>
         <div><dt>الإبلاغ</dt><dd>${esc(label(operations.reporting))} · بانتظار الإبلاغ ${esc(state.reporting_ready || 0)}</dd></div>
         <div><dt>التحقق من الإلغاء</dt><dd>${esc(label(verification?.state))}</dd></div>
-      </dl></section>`;
+      </dl>${operations.stamp==='unverified-offline-allowed' ? '<p>تعذّر التحقق من الإلغاء قبل الختم. يُرسل المستند إلى الهيئة للإبلاغ، وتُسجّل نتيجة ردها عند وصولها.</p>' : ''}</section>`;
   }
 
   const metric=(label,value,detail)=>'<article class="card compliance-metric"><span>'+label+'</span><strong>'+esc(value)+'</strong><small>'+detail+'</small></article>';

@@ -64,7 +64,7 @@ import {
   isSandboxOperatingExample,
   syncSqliteFromDpapi,
 } from './zatca/onboarding.js';
-import { getOfficialSdkRuntime, checkOfficialSdkConfiguration, prepareLinkedOperatingStamp } from './zatca/runtime-sdk.js';
+import { getOfficialSdkRuntime, checkOfficialSdkConfiguration, prepareLinkedOperatingStamp, productionIssuerMatches } from './zatca/runtime-sdk.js';
 import { certificateRevocationEvidence } from './zatca/revocation.js';
 import { preserveLegacyRevocation, recordProvenRevocation, revocationHistory, revocationScopeKey, verifyLegacyIndependence } from './zatca/revocation-history.js';
 import { archivedSigningCertificate } from './zatca/runtime-sdk.js';
@@ -379,7 +379,7 @@ export function createApp({ dbFile, licensePath, tls, complianceIssuance = null,
       }
       const proof = await prepareLinkedOperatingStamp({
         keyName: stored.key_id, privateKeyPem: stored.private_key_pem, certificatePem: certificate.toString(), environment,
-      }, verifyStatus);
+      }, verifyStatus, { activated:productionDiagnosticsAvailable() });
       const stamp = proof.stamp && (async args => {
         const current = await operatingCredential();
         if (current.state !== 'authorized' ||
@@ -390,10 +390,15 @@ export function createApp({ dbFile, licensePath, tls, complianceIssuance = null,
             revocationHistory(db, scope).state !== 'clear') {
           throw new HttpError(409, 'تغيّر اعتماد التشغيل أثناء إصدار الفاتورة');
         }
-        return proof.stamp(args);
+        const signed = await proof.stamp(args);
+        if (revocationHistory(db,scope).state === 'revoked') {
+          throw Object.assign(new Error('ثبت إلغاء الشهادة قبل اعتماد الختم'),{state:'revoked'});
+        }
+        return signed;
       });
       return {...proof,stamp,scope,expiresAt,message:proof.state==='verification-unavailable'?
         'تعذر الوصول إلى مصدر معلومات الإلغاء؛ حالة الإلغاء غير مؤكدة':
+        proof.state==='unverified-offline-allowed'?'الختم المحلي متاح في وضع الاختبار؛ حالة الإلغاء غير مؤكدة':
         proof.state==='incomplete-chain'?'سلسلة الثقة غير مكتملة؛ يلزم دليل تحقق موثوق قبل الختم المحلي':
         ['unknown','invalid-evidence'].includes(proof.state)?'تعذر إثبات حالة الشهادة بدليل موثوق وسارٍ':proof.message};
     };
@@ -417,7 +422,10 @@ export function createApp({ dbFile, licensePath, tls, complianceIssuance = null,
         // Evaluate readiness using local evidence and the bounded online cache
         // through the periodic worker. An owner status read never starts a network check.
         const last = verification?.state;
-        stamp = last === 'valid' ? 'check-at-stamp' : last || 'unknown';
+        stamp = operating.environment === 'production' && !productionIssuerMatches(operating.certificate) ? 'mismatch' :
+          last === 'valid' ? 'check-at-stamp' : last || 'unknown';
+        if (operating.environment === 'production' && productionDiagnosticsAvailable() && operating.stored.key_id &&
+            ['verification-unavailable','incomplete-chain'].includes(stamp)) stamp = 'unverified-offline-allowed';
       }
       return { clearance:sdk?'authorized':'sdk-unavailable', stamp, reporting:sdk?'authorized':'sdk-unavailable' };
     };
