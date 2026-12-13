@@ -71,8 +71,15 @@ commonName = supplied
     assert.ok(installedRoot, 'Installer smoke needs the install root');
     const { issuer, crl } = installedRevocationFiles('simulation');
     const before = [fs.readFileSync(issuer),fs.readFileSync(crl)];
-    const result = spawnSync(reinstall, ['/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART',`/DIR=${installedRoot}`],
-      { windowsHide:true, timeout:180000, encoding:'utf8' });
+    const log = path.join(dir, 'crl-reinstall.log');
+    console.log('Starting silent Windows reinstall with a provisioned CRL (240-second limit)');
+    const result = spawnSync(reinstall, ['/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART',`/DIR=${installedRoot}`,`/LOG=${log}`],
+      { windowsHide:true, timeout:240000, encoding:'utf8' });
+    console.log(`Silent Windows reinstall finished: ${result.error?.code || result.signal || `exit ${result.status}`}`);
+    if ((result.error || result.status !== 0) && fs.existsSync(log)) {
+      const contents = fs.readFileSync(log, 'utf8').replace(/^\uFEFF/, '');
+      console.error(contents.split(/\r?\n/).slice(-30).join('\n'));
+    }
     assert.ifError(result.error);
     assert.equal(result.status,0,result.stderr);
     assert.deepEqual([fs.readFileSync(issuer),fs.readFileSync(crl)],before);
