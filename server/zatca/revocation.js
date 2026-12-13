@@ -115,6 +115,9 @@ export async function certificateRevocationEvidence(certificatePem, environment,
         const native = windowsEvidenceFailure(windowsResult);
         if (native.state === 'invalid-evidence') return native;
         if (failure.state === 'invalid-evidence') return failure;
+        // Keep the concrete Windows chain flags if a fallback verifier failed
+        // internally without inspecting or rejecting any specific evidence.
+        if (result?.code === 'ONLINE_VERIFICATION_ERROR') return native;
         return result?.state === 'invalid-evidence' ? result : native;
       }
       return failure.state === 'invalid-evidence' ? failure : result ?? failure;
