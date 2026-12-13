@@ -64,7 +64,7 @@ import {
   isSandboxOperatingExample,
   syncSqliteFromDpapi,
 } from './zatca/onboarding.js';
-import { getOfficialSdkRuntime, checkOfficialSdkConfiguration, prepareLinkedOperatingStamp, productionIssuerMatches } from './zatca/runtime-sdk.js';
+import { getOfficialSdkRuntime, checkOfficialSdkConfiguration, prepareLinkedOperatingStamp, linkedOperatingStampDecision } from './zatca/runtime-sdk.js';
 import { certificateRevocationEvidence } from './zatca/revocation.js';
 import { preserveLegacyRevocation, recordProvenRevocation, revocationHistory, revocationScopeKey, verifyLegacyIndependence } from './zatca/revocation-history.js';
 import { archivedSigningCertificate } from './zatca/runtime-sdk.js';
@@ -418,14 +418,13 @@ export function createApp({ dbFile, licensePath, tls, complianceIssuance = null,
       let sdk = true;
       try { await checkOfficialSdkConfiguration(); } catch { sdk = false; }
       let stamp = 'unavailable';
-      if (sdk && issuerKey?.configured) {
-        // Evaluate readiness using local evidence and the bounded online cache
-        // through the periodic worker. An owner status read never starts a network check.
-        const last = verification?.state;
-        stamp = operating.environment === 'production' && !productionIssuerMatches(operating.certificate) ? 'mismatch' :
-          last === 'valid' ? 'check-at-stamp' : last || 'unknown';
-        if (operating.environment === 'production' && productionDiagnosticsAvailable() && operating.stored.key_id &&
-            ['verification-unavailable','incomplete-chain'].includes(stamp)) stamp = 'unverified-offline-allowed';
+      const signingKeyConfigured = issuerKey?.configured && (operating.environment !== 'production' || operating.stored.key_id);
+      if (sdk && signingKeyConfigured) {
+        // Use the last saved verification result. The stamping path checks the current evidence.
+        const status = linkedOperatingStampDecision({
+          environment:operating.environment, keyName:operating.stored.key_id, certificatePem:operating.stored.certificate_pem,
+        }, verification?.state ? verification : { state:'unknown' }, { activated:productionDiagnosticsAvailable() });
+        stamp = status.state === 'valid' ? 'check-at-stamp' : status.state;
       }
       return { clearance:sdk?'authorized':'sdk-unavailable', stamp, reporting:sdk?'authorized':'sdk-unavailable' };
     };

@@ -267,9 +267,11 @@ try {
   for (const environment of ['production','simulation','sandbox']) {
     const linked = {...stampOptions,environment};
     const outageStamp = await prepareLinkedOperatingStamp(linked,async()=>outage);
-    assert.equal(outageStamp.state,'verification-unavailable');
-    assert.equal(outageStamp.stamp,undefined);
+    assert.equal(outageStamp.state,environment==='simulation'?'unverified-offline-allowed':'verification-unavailable');
+    assert.equal(typeof outageStamp.stamp,environment==='simulation'?'function':'undefined');
+    assert.equal(outageStamp.code,outage.code);
     for (const state of ['verification-unavailable','incomplete-chain','invalid-evidence','unknown','not-yet-valid','expired','mismatch','unavailable','revoked']) {
+      if (environment==='simulation' && state==='verification-unavailable') continue;
       const result = await prepareLinkedOperatingStamp(linked,async()=>({state}));
       assert.equal(result.state,state);
       assert.equal(result.stamp,undefined);
@@ -279,6 +281,11 @@ try {
       assert.equal(checks,2);
     }
   }
+  const softwareSimulation = await prepareLinkedOperatingStamp({
+    ...stampOptions,environment:'simulation',keyName:null,privateKeyPem:'isolated-test-key',
+  },async()=>outage);
+  assert.equal(softwareSimulation.state,'unverified-offline-allowed');
+  assert.equal(typeof softwareSimulation.stamp,'function');
   const noProtectedKey = await prepareLinkedOperatingStamp({ ...stampOptions, keyName: null,
     privateKeyPem:'must-not-use-production-software-key' }, async()=>({state:'valid'}));
   assert.equal(noProtectedKey.state,'unavailable');
@@ -294,7 +301,22 @@ try {
     assert.equal(allowed.state,'unverified-offline-allowed');
     assert.equal(typeof allowed.stamp,'function');
   }
-  assert.equal((await prepareLinkedOperatingStamp({...stampOptions,certificatePem:pki.leaf.toString()},async()=>outage,{activated:true})).state,'mismatch');
+  const alternateIssuer = {...stampOptions,certificatePem:pki.leaf.toString()};
+  assert.equal((await prepareLinkedOperatingStamp(alternateIssuer,async()=>outage,{activated:true})).code,'issuer-mismatch');
+  assert.equal((await prepareLinkedOperatingStamp(alternateIssuer,async()=>({state:'revoked'}),{activated:true})).state,'revoked');
+  await fs.writeFile(process.env.ZATCA_PRODUCTION_CRL,pki.makeCrl());
+  const trusted = await certificateRevocationEvidence(pki.leaf,'production',{online:false});
+  assert.equal(trusted.state,'valid');
+  assert.equal(trusted.source,'local-crl');
+  assert.ok(trusted.validUntil > Date.now());
+  const verifiedAlternate = await prepareLinkedOperatingStamp(alternateIssuer,async()=>trusted);
+  assert.equal(verifiedAlternate.state,'valid');
+  assert.equal(typeof verifiedAlternate.stamp,'function');
+  let alternateChecks = 0;
+  const alternateAfterRecheck = await prepareLinkedOperatingStamp(alternateIssuer,
+    async()=>++alternateChecks===1?{state:'valid',source:'windows-chain'}:outage,{activated:true});
+  await assert.rejects(alternateAfterRecheck.stamp({invoiceXml:'<Invoice/>'}), {state:'mismatch',code:'issuer-mismatch'});
+  assert.equal(alternateChecks,2);
   let attemptsBeforeRevocation = 0;
   const guardedOutage = await prepareLinkedOperatingStamp(stampOptions,async()=>++attemptsBeforeRevocation===1?incomplete:{state:'revoked'}, {activated:true});
   await assert.rejects(guardedOutage.stamp({invoiceXml:'<Invoice/>'}), {state:'revoked'});

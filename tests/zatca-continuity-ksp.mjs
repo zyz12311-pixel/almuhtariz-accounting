@@ -85,7 +85,8 @@ try {
   const {csrPem} = await createZatcaCsrWithKsp({keyName,config:csrConfig});
   const csrFingerprint = verifyZatcaCsr(csrPem,csrConfig).publicKeyFingerprint;
   const ca = pki.leaf.toString();
-  const stored = { issuer_id:scopeId,key_id:keyName,public_key_pem:key.publicKeyPem,certificate_pem:ca,
+  const stored = { issuer_id:scopeId,key_id:keyName,key_provider:key.keyProvider,key_algorithm:key.keyAlgorithm,
+    key_curve:key.keyCurve,key_fingerprint:key.fingerprint,public_key_pem:key.publicKeyPem,certificate_pem:ca,
     production_credential:{environment:env,requestID:'test-csid',binarySecurityToken:pki.leaf.raw.toString('base64'),secret:'isolated-test'} };
   let current = stored;
   const store = { has:()=>true,load:async()=>structuredClone(current),save:async()=>assert.fail('Test credentials must stay unchanged') };
@@ -136,6 +137,12 @@ try {
   const startup = await waitForVerification(() => true);
   checkUnavailable(startup);
   checkUnavailable(await waitForVerification(state => state.last_attempt_at > startup.last_attempt_at));
+  const checkOperations = async stamp => {
+    const status = await http('GET','/api/compliance/status');
+    assert.equal(status.status,200);
+    assert.deepEqual(status.data.operations,{clearance:'authorized',stamp,reporting:'authorized'});
+  };
+  await checkOperations('unverified-offline-allowed');
   assert.equal(calls.length,0);
   checkUnavailable({...await certificateRevocationEvidence(pki.leaf,env),last_success_at:null});
   assert.equal((await certificateRevocationEvidence(pki.leaf,'sandbox')).source,'test-environment');
@@ -179,20 +186,12 @@ try {
   }
   const issuerFile = process.env[`${prefix}_ISSUER_CA`];
   const crlFile = process.env[`${prefix}_CRL`];
-  if (env==='simulation') {
-    const draft = await http('POST','/api/pos/sales',sale);
-    assert.equal(draft.data.state,'draft',JSON.stringify(draft.data));
-    assert.equal(app.db.prepare("SELECT count(*) AS n FROM invoice_documents WHERE kind='signed_xml'").get().n,0);
-    await fs.writeFile(issuerFile,pki.ca.toString());
-    await fs.writeFile(crlFile,pki.makeCrl());
-  }
   const {invoice,document} = await issue(sale);
-  if (env==='production') {
-    assert.equal(app.db.prepare("SELECT value FROM compliance_state WHERE key='credential_status'").get().value,'unverified-offline-allowed');
-    const advisory=JSON.parse(app.db.prepare("SELECT details FROM audit_events WHERE event='compliance.stamp.verification_unavailable'").get().details);
-    assert.equal(advisory.state,'incomplete-chain');
-    assert.match(advisory.flags,/PartialChain/);
-  } else await fs.unlink(crlFile);
+  assert.equal(app.db.prepare("SELECT value FROM compliance_state WHERE key='credential_status'").get().value,'unverified-offline-allowed');
+  const advisory=JSON.parse(app.db.prepare("SELECT details FROM audit_events WHERE event='compliance.stamp.verification_unavailable'").get().details);
+  assert.equal(advisory.state,startup.state);
+  if (env==='production') assert.match(advisory.flags,/PartialChain/);
+  checkUnavailable(readVerification());
   const before = await http('POST','/api/compliance/reporting/run',{});
   assert.equal(before.data.results[0].state,'retry');
   await close();
@@ -208,10 +207,17 @@ try {
   assert.equal(calls[1].xml,document.content);
   assert.equal(app.db.prepare("SELECT count(*) AS n FROM invoices WHERE status='issued'").get().n,1);
   assert.equal(app.db.prepare("SELECT count(*) AS n FROM journal_entries WHERE source_type='invoice' AND source_id=?").get(invoice.id).n,1);
-  if(env==='simulation') await fs.writeFile(crlFile,pki.makeCrl());
+  if (env==='simulation') {
+    await fs.writeFile(issuerFile,pki.ca.toString());
+    await fs.writeFile(crlFile,pki.makeCrl());
+  }
   const {invoice:second} = await issue({...sale,request_id:randomUUID()},invoice);
+  if (env==='simulation') {
+    await checkOperations('check-at-stamp');
+    await fs.unlink(crlFile);
+  }
   await issue({...sale,request_id:randomUUID()},second);
-  assert.equal(app.db.prepare("SELECT count(*) AS n FROM audit_events WHERE event='compliance.stamp.verification_unavailable'").get().n,env==='production'?3:0);
+  assert.equal(app.db.prepare("SELECT count(*) AS n FROM audit_events WHERE event='compliance.stamp.verification_unavailable'").get().n,env==='production'?3:2);
   await fs.writeFile(issuerFile,pki.ca.toString());
   await fs.writeFile(crlFile,pki.makeCrl({wrongSignature:true}));
   await http('POST','/api/pos/sales',sale);
